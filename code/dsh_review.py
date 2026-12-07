@@ -330,4 +330,3 @@ class ReviewQueue:
 
 def default_adapter() -> DSHSessionAdapter:
     return UnavailableDSHAdapter()
-
