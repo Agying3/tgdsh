@@ -65,3 +65,6 @@ py -3 -m unittest -v test_telethon_runtime.py
 `status`/`stop`；它不会输入凭据、建立 Telegram 连接或调用 DSH 会话 API。
 
 DSH 会话 API 不是上述 runner 接口的一部分；其可用性见 [README-dsh.md](README-dsh.md)。
+Windows npm 包的安装、`DSH_HOME`、profile、SDK stdio 边界和只读证据见
+[WINDOWS-DSH-NPM.md](WINDOWS-DSH-NPM.md)。该部署仍不会把 DSH 会话 API 接入
+Python 审核队列。
