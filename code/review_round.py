@@ -34,10 +34,20 @@ def connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute(SCHEMA)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
+    if "ccmax_fit" not in columns:
+        conn.execute("ALTER TABLE llm_reviews ADD COLUMN ccmax_fit TEXT")
     return conn
 
 
+def queue_candidates(conn: sqlite3.Connection, queue) -> int:
+    """Persist all strictly-qualified candidates for resumable DSH review."""
+    return queue.enqueue_many(candidates(conn))
+
+
 def candidates(conn: sqlite3.Connection) -> list[dict]:
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
     rows = conn.execute(
         """SELECT j.group_peer, j.message_id, j.sender_peer, j.answers_json, m.sender, m.text,
                   m.message_time, m.context_json
@@ -80,7 +90,7 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Export or apply the model review of JEV candidates")
-    ap.add_argument("mode", choices=("export", "apply", "list"))
+    ap.add_argument("mode", choices=("export", "apply", "list", "queue", "run", "status", "report"))
     ap.add_argument("--db", default=DEFAULT_DB)
     ap.add_argument("--out")
     ap.add_argument("--in", dest="inp")
@@ -89,6 +99,26 @@ def main() -> int:
 
     conn = connect(args.db)
     try:
+        if args.mode in ("queue", "run", "status", "report"):
+            from dsh_review import ReviewQueue, default_adapter
+
+            queue = ReviewQueue(args.db)
+            try:
+                added = queue_candidates(conn, queue) if args.mode in ("queue", "run") else 0
+                result = {"dsh_interface": "unavailable_unverified", "enqueued": added}
+                if args.mode == "run":
+                    results = queue.run(default_adapter())
+                    result.update({"processed": results, "queue": queue.status()})
+                elif args.mode == "report":
+                    targets = queue.target_report()
+                    result.update({"targets": targets,
+                                   "counts": {key: len(value) for key, value in targets.items()}})
+                else:
+                    result["queue"] = queue.status()
+                print(json.dumps(result, ensure_ascii=False, indent=1))
+                return 0
+            finally:
+                queue.close()
         pending = candidates(conn)
         if args.mode == "list":
             for c in pending:
@@ -123,9 +153,17 @@ def main() -> int:
                 rejected += 1
                 continue
             item = {"text": row["text"], "context": json.loads(row["context_json"] or "[]")}
-            raw = json.dumps({k: verdict[k] for k in ("decision", "reason", "evidence")}, ensure_ascii=False)
             try:
-                checked = review_notify.review_candidate(item, json.loads(row["answers_json"] or "{}"), lambda *_: raw)
+                from dsh_review import validate_verdict
+
+                score = review_notify.purchase_score(json.loads(row["answers_json"] or "{}"))
+                if score is None or score <= 0.5:
+                    raise ValueError("score gate")
+                if str(verdict.get("decision") or "").lower() in ("lead", "yes"):
+                    evidence = str(verdict.get("evidence") or "")
+                    if not evidence or evidence not in item["text"]:
+                        raise ValueError("evidence is not from target message")
+                checked = validate_verdict(verdict, item["text"], score)
             except Exception as exc:  # noqa: BLE001 - a bad verdict is a data error, not a crash
                 print(f"reject {key}: {type(exc).__name__}", file=sys.stderr)
                 rejected += 1
@@ -137,7 +175,7 @@ def main() -> int:
             conn.execute(
                 "INSERT OR REPLACE INTO llm_reviews(group_peer,message_id,sender_peer,purchase_intent_score,decision,reason,evidence,reviewer,ccmax_fit) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
-                (*key, checked["purchase_intent_score"], checked["decision"], checked["reason"], checked["evidence"], args.reviewer, verdict.get("ccmax_fit")),
+                (*key, checked["purchase_intent_score"], checked["decision"], checked["reason"], checked["evidence"], args.reviewer, checked["ccmax_fit"]),
             )
             applied += 1
         conn.commit()
