@@ -78,6 +78,8 @@ class DSHReviewQueueTests(unittest.TestCase):
         self.queue.db.execute("UPDATE review_queue SET status='running'")
         self.queue.close()
         self.queue = dr.ReviewQueue(self.db)
+        self.assertEqual(self.queue.status()["running"], 1)
+        self.assertEqual(self.queue.recover_running(), 1)
         self.assertEqual(self.queue.status()["pending"], 1)
         self.assertEqual(self.queue.pending()[0]["last_error"], "recovered_after_restart")
 

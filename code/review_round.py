@@ -90,7 +90,7 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Export or apply the model review of JEV candidates")
-    ap.add_argument("mode", choices=("export", "apply", "list", "queue", "run", "status", "report"))
+    ap.add_argument("mode", choices=("export", "apply", "list", "queue", "run", "status", "report", "recover"))
     ap.add_argument("--db", default=DEFAULT_DB)
     ap.add_argument("--out")
     ap.add_argument("--in", dest="inp")
@@ -99,7 +99,7 @@ def main() -> int:
 
     conn = connect(args.db)
     try:
-        if args.mode in ("queue", "run", "status", "report"):
+        if args.mode in ("queue", "run", "status", "report", "recover"):
             from dsh_review import ReviewQueue, default_adapter
 
             queue = ReviewQueue(args.db)
@@ -109,6 +109,8 @@ def main() -> int:
                 if args.mode == "run":
                     results = queue.run(default_adapter())
                     result.update({"processed": results, "queue": queue.status()})
+                elif args.mode == "recover":
+                    result.update({"recovered": queue.recover_running(), "queue": queue.status()})
                 elif args.mode == "report":
                     targets = queue.target_report()
                     result.update({"targets": targets,
