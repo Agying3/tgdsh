@@ -139,11 +139,11 @@ itself. DSH resolves its existing credentials and profile
 configuration from the shared `DSH_HOME`. The account/key configuration must be
 completed in DSH itself.
 
-The current review payload supplies only the stored `context` list; the queue
-limits it to 20 entries and `review_round.candidates` currently limits it to five.
-It does not establish the requested 20 messages before and 20 after the target.
-The adapter passes available entries as data and cannot reconstruct missing
-messages; the collector/review integration must supply both sides separately.
+The review payload may provide `context_before` and `context_after` separately;
+the adapter keeps up to 20 entries from each side in their original order. The
+older single `context` list remains supported and keeps its own 20-entry limit.
+The adapter does not reconstruct missing messages or invent the requested
+before/after context; collector/review integration must supply both sides.
 
 Run the protocol smoke without making a model request:
 

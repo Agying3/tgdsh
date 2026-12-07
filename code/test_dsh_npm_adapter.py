@@ -78,7 +78,8 @@ class DshNpmAdapterTests(unittest.TestCase):
         ]
         adapter, process = self.make_adapter(frames, resume=True)
         result = adapter.review({"group_peer": "-1", "message_id": "1", "sender_peer": "2",
-                                 "text": "采购 CCMax", "purchase_intent_score": 0.75})
+                                 "text": "采购 CCMax", "purchase_intent_score": 0.75,
+                                 "context_before": ["前一条"], "context_after": ["后一条"]})
         self.assertEqual(result["decision"], "uncertain")
         self.assertTrue(adapter.available)
         requests = [json.loads(line) for line in process.stdin.lines]
@@ -86,6 +87,10 @@ class DshNpmAdapterTests(unittest.TestCase):
                          ["initialize", "session/resume", "session/query", "session/wait"])
         self.assertEqual(requests[2]["params"]["sessionId"], "review-stable")
         self.assertIn('"sender_peer": "2"', requests[2]["params"]["contentBlocks"][0]["text"])
+        prompt = requests[2]["params"]["contentBlocks"][0]["text"]
+        self.assertIn('"context_before": ["前一条"]', prompt)
+        self.assertIn('"context_after": ["后一条"]', prompt)
+        self.assertIn("两侧独立计数", prompt)
 
     def test_initialize_identity_mismatch_is_unavailable(self):
         adapter, _ = self.make_adapter([
@@ -136,6 +141,23 @@ class DshNpmAdapterTests(unittest.TestCase):
         self.assertEqual(result["context"], source["context"][:20])
         self.assertEqual(result["group_peer"], "-1")
         self.assertEqual(len(source["context"]), 25)
+
+    def test_before_and_after_context_are_bounded_independently(self):
+        source = {
+            "text": "target",
+            "context_before": [f"before-{i}" for i in range(25)],
+            "context_after": [f"after-{i}" for i in range(25)],
+        }
+        result = prepare_review_candidate(source)
+        self.assertEqual(result["context_before"], source["context_before"][:20])
+        self.assertEqual(result["context_after"], source["context_after"][:20])
+        self.assertEqual(len(result["context_before"]) + len(result["context_after"]), 40)
+
+    def test_legacy_context_payload_remains_compatible(self):
+        result = prepare_review_candidate({"text": "target", "context": ["one", "two"]})
+        self.assertEqual(result["context"], ["one", "two"])
+        self.assertNotIn("context_before", result)
+        self.assertNotIn("context_after", result)
 
     def test_verdict_requires_schema_and_literal_evidence(self):
         checked = validate_structured_verdict({"decision": "lead", "ccmax_fit": "yes",
