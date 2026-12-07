@@ -163,6 +163,17 @@ class JsonRpcLineClient:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
+        # Close all inherited pipe handles after the child exits.  On Windows
+        # leaving a Popen text wrapper alive can emit an OSError during Python
+        # finalization after a failed initialize or timeout.
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(self.process, stream_name, None)
+            close = getattr(stream, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except OSError:
+                    pass
 
 
 class DshNpmAdapter:

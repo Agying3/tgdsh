@@ -15,6 +15,7 @@ def frame(value):
 class FakeInput:
     def __init__(self):
         self.lines = []
+        self.closed = False
 
     def write(self, value):
         self.lines.append(value)
@@ -22,6 +23,9 @@ class FakeInput:
 
     def flush(self):
         pass
+
+    def close(self):
+        self.closed = True
 
 
 class FakeProcess:
@@ -104,6 +108,9 @@ class DshNpmAdapterTests(unittest.TestCase):
             adapter.start()
         self.assertTrue(process.terminated)
         self.assertFalse(adapter.available)
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
 
     def test_missing_provider_model_gates_before_process_start(self):
         called = []
