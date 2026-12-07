@@ -4,9 +4,10 @@ Read-only public-group collection for Claude/CCmax/API procurement signals. The 
 
 ## Windows user runtime
 
-The Windows entry point currently provides configuration and status only. `start` and `stop`
-return exit code 2 until the runtime and pipeline branches provide Windows-compatible
-locking and user-data paths. It does not start DSH or access a DSH conversation/session API.
+The Windows entry point delegates `start`, `stop`, and `status` to the single resident
+`telethon_runtime.py` process. It never starts the retired periodic collector. Until the
+Telegram runtime branch is merged into this checkout, `start`/`stop` return exit code 2 with
+an explicit missing-runtime message. It does not start DSH or access a DSH conversation/session API.
 
 ```powershell
 cd code
@@ -26,13 +27,12 @@ database, Telethon session, temporary captures, process marker, stop marker, and
 under `%LOCALAPPDATA%\DSHTargetBot\data` or its parent, never in the checkout. Credentials
 will be read from the process environment and are not written by `init`. The session file is an
 account credential; protect and back it up accordingly.
-`config.json` may be edited to change the scan interval, group file, message limit, and
-worker count; these values are reserved for integration and do not yet launch a worker.
-Do not point runtime paths into the repository. The Telegram runtime needs Windows-safe
-locking, configuration and session permissions, and a noninteractive authorized-session
-startup. The analysis pipeline needs explicit output/state/audit paths under the user data
-directory. The eventual runner must coordinate a single instance, propagate collector and
-observer failures, and implement cooperative stop and reliable process identity.
+`config.json` matches the resident runtime configuration and defaults to a 1020-second
+(17-minute) scan interval. It may be edited for the group file, message limit, and user-data
+paths. Do not point runtime paths into the repository.
+The resident runtime owns one Telethon client, scans groups and handles verified operator
+messages in the same process; the Windows entry only supplies its config path and lifecycle
+delegation.
 
 Offline Windows runtime tests: `python -m unittest -v test_windows_runtime.py`.
 
