@@ -120,6 +120,43 @@ optional. The runtime sends only rows addressed to `@Agying3` from the
 the row `unknown`; it is never retried automatically. `runtime.lock`, `runtime.pid`,
 and `runtime.stop` provide single-instance and graceful-stop behavior.
 
+### DSH npm SDK adapter
+
+The optional `dsh_npm_adapter.py` talks only to the installed `dsh --profile sdk`
+newline-delimited JSON-RPC stdio process. It initializes once, reuses the stable
+`telegram-review` session, resumes that session after restart, and waits for the
+session's durable assistant event before returning a verdict. It has no HTTP
+fallback. DSH startup, protocol, provider, timeout, and response errors leave the
+review queue pending. The default Windows home is shared with Web DSH at
+`%LOCALAPPDATA%\DSHTargetBot\dsh-home`; pass `dsh_home` explicitly only when
+both DSH frontends are intentionally meant to use another home.
+
+Pass non-secret `provider` and `model` explicitly to the adapter from deployment
+configuration. Runtime integration must gate activation on both
+`DSH_REVIEW_PROVIDER` and `DSH_REVIEW_MODEL`; that integration is not part of
+this adapter commit. The adapter does not select a route or read provider keys
+itself. DSH resolves its existing credentials and profile
+configuration from the shared `DSH_HOME`. The account/key configuration must be
+completed in DSH itself.
+
+The current review payload supplies only the stored `context` list; the queue
+limits it to 20 entries and `review_round.candidates` currently limits it to five.
+It does not establish the requested 20 messages before and 20 after the target.
+The adapter passes available entries as data and cannot reconstruct missing
+messages; the collector/review integration must supply both sides separately.
+
+Run the protocol smoke without making a model request:
+
+```powershell
+python smoke_dsh_npm.py --provider <configured-route> --model <configured-model>
+```
+
+It uses a temporary DSH home, verifies the `initialize` server identity, sends
+`shutdown`, and deletes the temporary profile after exit. It does not issue
+`session/query` or contact Telegram. `test_dsh_npm_adapter.py` exercises initialize,
+resume, query receipt, `session/wait`, assistant event parsing, JSON-RPC errors,
+the missing-route gate, and the shared Windows DSH home using a mock stdio server.
+
 ## Telegram Web read-only path (isolated profile copy)
 
 When no Telegram API credentials or Telethon session exist, the same pipeline can read
