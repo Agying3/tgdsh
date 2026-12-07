@@ -1,0 +1,23 @@
+# Runtime data and Telegram credentials
+.runtime/
+.env
+.env.*
+*.session
+*.session-journal
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.pid
+*.lock
+*.stop
+code/command-entry.enabled
+
+# Worktrees and Python artifacts
+.worktrees/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/

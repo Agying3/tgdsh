@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Second-pass review of JEV candidates by the assistant model.
+
+JEV gives a cheap first pass. Anything whose purchase score is strictly above
+0.5 is exported with its original text and nearby public context, reviewed by
+the model, and the verdict is validated (evidence must be a literal excerpt of
+the message) before it is stored. Export and apply are separate so the model
+never writes to the database directly.
+
+Usage:
+    python3 review_round.py export --out /tmp/review-packet.jsonl
+    python3 review_round.py apply --in /tmp/review-verdicts.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import review_notify
+
+DEFAULT_DB = "telegram-observation.sqlite3"
+SCHEMA = """CREATE TABLE IF NOT EXISTS llm_reviews (
+    group_peer TEXT NOT NULL, message_id TEXT NOT NULL, sender_peer TEXT NOT NULL,
+    purchase_intent_score REAL NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('lead','not_lead','uncertain')),
+    reason TEXT NOT NULL, evidence TEXT NOT NULL, reviewer TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(group_peer, message_id, sender_peer))"""
+
+
+def connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute(SCHEMA)
+    return conn
+
+
+def candidates(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        """SELECT j.group_peer, j.message_id, j.sender_peer, j.answers_json, m.sender, m.text,
+                  m.message_time, m.context_json
+           FROM jev_results j
+           JOIN messages m ON m.group_peer = j.group_peer AND m.message_id = j.message_id
+           LEFT JOIN llm_reviews r ON r.group_peer = j.group_peer AND r.message_id = j.message_id
+                                    AND r.sender_peer = j.sender_peer
+           WHERE r.message_id IS NULL"""
+    ).fetchall()
+    out = []
+    for row in rows:
+        answers = json.loads(row["answers_json"] or "{}")
+        score = review_notify.purchase_score(answers)
+        if score is None or score <= 0.5:
+            continue
+        try:
+            context = json.loads(row["context_json"] or "[]")
+        except ValueError:
+            context = []
+        out.append(
+            {
+                "group_peer": row["group_peer"],
+                "message_id": row["message_id"],
+                "sender_peer": row["sender_peer"],
+                "sender": row["sender"],
+                "time": row["message_time"],
+                "text": row["text"],
+                "context": [c for c in context if isinstance(c, str)][:5],
+                "purchase_intent_score": score,
+                "jev": {
+                    "lead_type": (answers.get("lead_type") or {}).get("choice"),
+                    "product_need": (answers.get("product_need") or {}).get("choice"),
+                    "relevance": (answers.get("relevance") or {}).get("noul"),
+                    "fit": (answers.get("fit") or {}).get("choice"),
+                },
+            }
+        )
+    return sorted(out, key=lambda x: -x["purchase_intent_score"])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Export or apply the model review of JEV candidates")
+    ap.add_argument("mode", choices=("export", "apply", "list"))
+    ap.add_argument("--db", default=DEFAULT_DB)
+    ap.add_argument("--out")
+    ap.add_argument("--in", dest="inp")
+    ap.add_argument("--reviewer", default="deepseek-v4.1-flash")
+    args = ap.parse_args()
+
+    conn = connect(args.db)
+    try:
+        pending = candidates(conn)
+        if args.mode == "list":
+            for c in pending:
+                print(json.dumps({k: c[k] for k in ("group_peer", "message_id", "sender_peer", "sender", "time", "purchase_intent_score", "jev")}, ensure_ascii=False))
+            print(f"pending={len(pending)}", file=sys.stderr)
+            return 0
+        if args.mode == "export":
+            if not args.out:
+                ap.error("--out is required for export")
+            Path(args.out).write_text(
+                "\n".join(json.dumps(c, ensure_ascii=False) for c in pending) + ("\n" if pending else ""), encoding="utf-8"
+            )
+            print(f"exported={len(pending)} to {args.out}", file=sys.stderr)
+            return 0
+
+        if not args.inp:
+            ap.error("--in is required for apply")
+        applied = rejected = 0
+        for line in Path(args.inp).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            verdict = json.loads(line)
+            key = (str(verdict["group_peer"]), str(verdict["message_id"]), str(verdict["sender_peer"]))
+            row = conn.execute(
+                "SELECT answers_json, text, context_json FROM jev_results j JOIN messages m "
+                "ON m.group_peer=j.group_peer AND m.message_id=j.message_id "
+                "WHERE j.group_peer=? AND j.message_id=? AND j.sender_peer=?",
+                key,
+            ).fetchone()
+            if row is None:
+                row = (None, verdict.get("text") or "", None)
+                rejected += 1
+                continue
+            item = {"text": row["text"], "context": json.loads(row["context_json"] or "[]")}
+            raw = json.dumps({k: verdict[k] for k in ("decision", "reason", "evidence")}, ensure_ascii=False)
+            try:
+                checked = review_notify.review_candidate(item, json.loads(row["answers_json"] or "{}"), lambda *_: raw)
+            except Exception as exc:  # noqa: BLE001 - a bad verdict is a data error, not a crash
+                print(f"reject {key}: {type(exc).__name__}", file=sys.stderr)
+                rejected += 1
+                continue
+            if checked is None:
+                print(f"reject {key}: score gate", file=sys.stderr)
+                rejected += 1
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO llm_reviews(group_peer,message_id,sender_peer,purchase_intent_score,decision,reason,evidence,reviewer,ccmax_fit) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (*key, checked["purchase_intent_score"], checked["decision"], checked["reason"], checked["evidence"], args.reviewer, verdict.get("ccmax_fit")),
+            )
+            applied += 1
+        conn.commit()
+        print(f"applied={applied} rejected={rejected}", file=sys.stderr)
+        return 0 if rejected == 0 else 1
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
