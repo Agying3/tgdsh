@@ -137,22 +137,35 @@ def build_payload(db: str, round_id: str, decisions: tuple[str, ...] = ("lead",)
     marks = ",".join("?" for _ in decisions)
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     try:
-        rows = conn.execute(
-            f"""SELECT r.message_id, r.sender_peer, r.decision, r.reason, r.purchase_intent_score,
-                       m.sender, m.group_peer, m.message_time, m.text,
-                       (SELECT group_name FROM groups g WHERE g.group_peer = m.group_peer) AS gname,
-                       (SELECT answers_json FROM jev_results j WHERE j.group_peer = m.group_peer
-                          AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer LIMIT 1) AS answers
-                FROM llm_reviews r JOIN messages m
-                  ON m.group_peer = r.group_peer AND m.message_id = r.message_id
-                WHERE r.decision IN ({marks})
-                ORDER BY r.purchase_intent_score DESC""",
-            decisions,
-        ).fetchall()
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "review_queue" not in tables or "llm_reviews" not in tables:
+            rows = []
+        else:
+            review_columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
+            if "ccmax_fit" not in review_columns:
+                rows = []
+            else:
+                rows = conn.execute(
+                    f"""SELECT r.message_id, r.sender_peer, r.decision, r.ccmax_fit, r.reason, r.purchase_intent_score,
+                               m.sender, m.group_peer, m.message_time, m.text,
+                               (SELECT group_name FROM groups g WHERE g.group_peer = m.group_peer) AS gname,
+                               (SELECT answers_json FROM jev_results j WHERE j.group_peer = m.group_peer
+                                  AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer LIMIT 1) AS answers
+                        FROM llm_reviews r JOIN messages m
+                          ON m.group_peer = r.group_peer AND m.message_id = r.message_id
+                         AND m.sender_peer = r.sender_peer
+                        JOIN review_queue q
+                          ON q.group_peer = r.group_peer AND q.message_id = r.message_id
+                         AND q.sender_peer = r.sender_peer AND q.status = 'completed'
+                        WHERE r.decision IN ({marks}) AND r.purchase_intent_score > 0.5
+                          AND (r.decision <> 'lead' OR r.ccmax_fit = 'yes')
+                        ORDER BY r.purchase_intent_score DESC""",
+                    decisions,
+                ).fetchall()
     finally:
         conn.close()
     lines = [f"TG 线索复核 {round_id}：{len(rows)} 条 lead"]
-    for i, (mid, sp, decision, reason, score, sender, gp, when, text, gname, answers) in enumerate(rows, 1):
+    for i, (mid, sp, decision, fit, reason, score, sender, gp, when, text, gname, answers) in enumerate(rows, 1):
         body = TAIL_CLOCK.sub("", clean(text))[:220].replace("\n", " / ").rstrip(" /")
         product = ""
         try:
