@@ -1,55 +1,21 @@
-# TG 找目标机器人 · 交付说明
+# tgdsh 项目状态
 
-## 1. 这套系统在做什么
-只读采集 Telegram 公开群 → 规则抓买家 → 模型只做排序/标签 → 通过 Telegram Web 私聊把候选推给**固定一个账号**（peer 7378507277）。不群发、不发言、不私聊群成员。
+## 产品目标
 
-## 2. 架构与数据流
-```
-poll_loop.py                 17 分钟一轮的窗口（flock 单实例，exit 3 = 已在运行）
- └─ auto_scan.py             一轮流水线
-     ├─ web_collector.py     只读采集：点文件夹/搜索 → 打开群 → 读 DOM 气泡 → 写 sqlite
-     ├─ buyer_extract.py     纯规则买家提取（动词组 × 资源组，负词排除）
-     ├─ buyer_push.py        去重（同一人同一文本 24h 一次）→ 排序 → 拼人话 → 入 __lead__ 发件箱
-     ├─ keyword_gate.py      关键词直通，强制进复核（低分也送）
-     ├─ observer.py          JEV 初审（阈值 0.35），产出候选
-     ├─ auto_review.py       DSV4.1F 复核：decision + ccmax_fit + evidence（必须原文子串）
-     ├─ review_round.py      export/apply：把 verdict 写回 llm_reviews
-     ├─ command_entry.py     push-new / flush --send / confirm-pushed / 私聊命令入口
-     └─ emit_heartbeat       每轮一条人话摘要
-```
-- 每轮：采集 → 规则提取推送 → 关键词直通 → JEV → 模型复核（只排序）→ 心跳。
-- 私聊侧另有 `poll_loop` 每 15–20 秒读一次固定 peer，先回 `1`（幂等）再给答案。
+使用一个已登录的 Telegram 普通用户账号，从配置的群文件夹中只读收集新消息。每 17 分钟将消息批量交给 JEV 初筛；只有 `purchase_intent_score > 0.50` 的候选才交给同一个长期复用的 DSH 会话，结合所在群前后各最多 20 条消息复核。确认的 CCmax 中转潜在买家只汇报给指定运营账号。
 
-## 3. 依赖与环境变量（只列名称）
-- Python 3.13；`websockets`（CDP）、`zstandard` 可选。
-- `TCCXY2_API_KEY`：复核模型（`https://api.tccxy.top/v1`，model `deepseek-v4.1-flash`）的 key。
-- `TYPESAFE_API_KEY`（可选）：JEV 分类。
-- `TELEGRAM_PROXY`（可选）：采集浏览器代理。
-- 需 Chromium + 一份**已登录 Telegram Web 的 profile**（不进包）。
+机器人不联系潜在客户、不在群内发言。当前方案基于 Telegram Web，不以 Telegram API/MTProto 为运行条件。自然语言运营指令只能映射到预设白名单动作。
 
-## 4. 本机怎么跑
-```
-cd code
-bash start_scan_browser.sh                 # 起 headless Chromium + CDP 9333
-python3 poll_loop.py start --max-seconds 28800 --auto-scan-minutes 17
-```
-- 采集浏览器用独立 profile 副本 `tg-scan-profile`，桌面登录态不受影响。
-- 停止：`python3 poll_loop.py stop`（下一轮检查点退出并关浏览器）。
+## 交付状态
 
-## 5. 安全边界
-- 只向固定 peer `7378507277` 发送；`GROUP_SEND_ENABLED=False`，无群发路径。
-- 采集严格只读（DOM 读取），不发群消息、不私聊群成员。
-- 发件箱状态机：`pending|sending|sent|unknown|failed`；`unknown` 永不自动重发。
-- 「只推一次」：`REPORT_CAP=1` + `lead_states`（reported/contacted/ignored 不再出现）+ 24h 去重表。
+**当前仍在开发，尚未达到部署验收标准。** 主分支已经包含需求基线、Windows Telegram Web 独立浏览器入口和 DSH 审核 adapter 的部分代码；网页采集修复及常驻处理队列仍在开发分支，尚需完成集成、测试和独立审查。
 
-## 6. 已知问题与待办
-1. 词表误伤：`出/cc/max` 曾误判，已收紧；仍需样本回归。
-2. 去重：跨群刷屏已按「sender + 前 40 字」合并，仍可能漏掉改写版本。
-3. 文件夹点击：`groups` 标签在合并文本 `AllUnread11Personalgr oups9` 中，尚未稳定命中，目前退化为总列表滚动。
-4. 心跳重复：曾每轮两条，已删重复调用；需持续观察。
-5. `ccmax_fit` 判据：只要官 key 且未拒中转 → `unclear`（试探推）；明确拒中转/一手源头 → `no`。
-6. 群覆盖率：`enabled` 过滤未完全生效，`failed_groups` 仍含已禁用 peer。
-7. `review_round.apply` 对无 JEV 记录的关键词直通行做兜底（score 0.5）。
+最新已记录的一次联合测试为 83 项中 81 项通过、2 项失败。之后的修复尚待新的完整测试结果确认。真实 Telegram 登录、群文件夹和 JEV/DSH 在线调用也未完成验证。
 
-## 7. 绝不含
-真实密钥、cookie、Telegram 登录态、`.sqlite3` 生产库、日志与锁文件。`groups.json` 仅保留 peer 与群名。样例数据已脱敏。
+查看[实现与验收状态](docs/实现与验收状态.md)获取准确进度；查看[需求说明](docs/TG群潜在客户识别机器人-需求说明.md)了解开发范围和验收条件。
+
+## 安全与配置
+
+- 曾在聊天中暴露的 JEV 密钥必须轮换，不能复用或提交到 Git。
+- Telegram 登录态、模型凭据、消息数据库和运行状态都应保存在当前 Windows 用户的本地私有目录，不放入源码仓库。
+- DSH 模型/provider 使用用户本机配置；没有在线调用证据时，不宣称真实模型已验证。
