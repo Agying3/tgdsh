@@ -131,13 +131,16 @@ review queue pending. The default Windows home is shared with Web DSH at
 `%LOCALAPPDATA%\DSHTargetBot\dsh-home`; pass `dsh_home` explicitly only when
 both DSH frontends are intentionally meant to use another home.
 
-Pass non-secret `provider` and `model` explicitly to the adapter from deployment
-configuration. Runtime integration must gate activation on both
-`DSH_REVIEW_PROVIDER` and `DSH_REVIEW_MODEL`; that integration is not part of
-this adapter commit. The adapter does not select a route or read provider keys
-itself. DSH resolves its existing credentials and profile
-configuration from the shared `DSH_HOME`. The account/key configuration must be
-completed in DSH itself.
+Set the non-secret route names explicitly in deployment configuration:
+`DSH_REVIEW_PROVIDER` and `DSH_REVIEW_MODEL`. Call
+`create_configured_adapter(resume=..., workspace=..., dsh_home=...)` to build
+the adapter. When either setting is missing or blank it returns `None`; the
+runtime should then keep its unavailable adapter and leave review rows pending.
+When both are present it creates one long-lived `telegram-review` session with
+the shared Windows DSH_HOME and a 120-second request timeout. The factory does
+not start DSH, call a model, select a fallback route, or read provider keys.
+DSH resolves its existing credentials and profile configuration from the shared
+`DSH_HOME`; complete account/key configuration in DSH itself.
 
 The review payload may provide `context_before` and `context_after` separately;
 the adapter keeps up to 20 entries from each side in their original order. The

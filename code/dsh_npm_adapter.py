@@ -22,6 +22,33 @@ class DSHNpmUnavailable(RuntimeError):
     pass
 
 
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 120
+
+
+def create_configured_adapter(*, resume: bool, workspace: str | Path,
+                              dsh_home: str | Path | None = None) -> "DshNpmAdapter | None":
+    """Build the optional adapter from explicit, non-secret deployment config.
+
+    Returning ``None`` when either setting is absent lets the runtime keep its
+    normal unavailable adapter and leave review rows pending without starting
+    a process.  This function reads only provider/model route names, never
+    credentials, and does not initialize or query DSH.
+    """
+    provider = os.environ.get("DSH_REVIEW_PROVIDER", "").strip()
+    model = os.environ.get("DSH_REVIEW_MODEL", "").strip()
+    if not provider or not model:
+        return None
+    return DshNpmAdapter(
+        workspace=workspace,
+        dsh_home=dsh_home,
+        session_id="telegram-review",
+        provider=provider,
+        model=model,
+        resume=resume,
+        request_timeout_seconds=DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    )
+
+
 def prepare_review_candidate(candidate: dict[str, Any], context_limit: int = 20) -> dict[str, Any]:
     """Keep review context bounded without merging the two sides.
 

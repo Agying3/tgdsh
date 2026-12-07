@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dsh_npm_adapter import (DSHNpmUnavailable, DshNpmAdapter,
+from dsh_npm_adapter import (DEFAULT_REQUEST_TIMEOUT_SECONDS, DSHNpmUnavailable,
+                             DshNpmAdapter, create_configured_adapter,
                              prepare_review_candidate, validate_structured_verdict)
 
 
@@ -125,6 +126,42 @@ class DshNpmAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(DSHNpmUnavailable, "provider/model"):
                 adapter.start()
         self.assertEqual(called, [])
+
+    def test_factory_returns_none_until_both_routes_are_configured(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            for provider, model in (("", ""), ("configured", ""),
+                                    ("", "configured"), ("  ", "configured"),
+                                    ("configured", "  ")):
+                with self.subTest(provider=provider, model=model):
+                    with patch.dict(os.environ, {"DSH_REVIEW_PROVIDER": provider,
+                                                 "DSH_REVIEW_MODEL": model}, clear=False):
+                        self.assertIsNone(create_configured_adapter(resume=False, workspace=tmp))
+
+    def test_factory_builds_shared_long_lived_adapter_without_starting_it(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "LOCALAPPDATA": tmp,
+                "DSH_REVIEW_PROVIDER": "configured-provider",
+                "DSH_REVIEW_MODEL": "configured-model",
+            }, clear=False):
+                os.environ.pop("DSH_HOME", None)
+                adapter = create_configured_adapter(resume=True, workspace=tmp)
+            self.assertIsInstance(adapter, DshNpmAdapter)
+            self.assertEqual(adapter.session_id, "telegram-review")
+            self.assertTrue(adapter.resume)
+            self.assertEqual(adapter.provider, "configured-provider")
+            self.assertEqual(adapter.model, "configured-model")
+            self.assertEqual(adapter.dsh_home, Path(tmp) / "DSHTargetBot" / "dsh-home")
+            self.assertEqual(adapter.request_timeout_seconds, DEFAULT_REQUEST_TIMEOUT_SECONDS)
+            self.assertIsNone(adapter.client)
+            with patch.dict(os.environ, {"DSH_REVIEW_PROVIDER": "p", "DSH_REVIEW_MODEL": "m"}, clear=False):
+                explicit = create_configured_adapter(resume=False, workspace=tmp, dsh_home=Path(tmp) / "custom")
+            self.assertEqual(explicit.dsh_home, Path(tmp) / "custom")
+            self.assertFalse(explicit.resume)
 
     def test_windows_default_uses_shared_web_dsh_home(self):
         import os
