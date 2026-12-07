@@ -60,15 +60,19 @@ class WindowsRuntimeTests(unittest.TestCase):
     def test_status_reports_stale_pid_as_stopped(self):
         wr.CONFIG.write_text("{}", encoding="utf-8")
         wr.PID.write_text("999999999", encoding="ascii")
-        with patch.object(wr, "process_alive", return_value=False):
+        missing_runtime = Path(self.tmp.name) / "missing_telethon_runtime.py"
+        with patch.object(wr, "RUNTIME_SCRIPT", missing_runtime), \
+                patch.object(wr, "process_alive", return_value=False):
             self.assertEqual(wr.status(), 0)
 
     def test_stop_reports_unavailable_without_runtime_module(self):
-        self.assertEqual(wr.stop(), 2)
+        missing_runtime = Path(self.tmp.name) / "missing_telethon_runtime.py"
+        with patch.object(wr, "RUNTIME_SCRIPT", missing_runtime):
+            self.assertEqual(wr.stop(), 2)
         self.assertFalse(wr.STOP.exists())
 
     def test_stop_delegates_to_resident_runtime(self):
-        runtime_script = self.tmp.name + "\\telethon_runtime.py"
+        runtime_script = Path(self.tmp.name) / "telethon_runtime.py"
         Path(runtime_script).write_text("", encoding="utf-8")
         with patch.object(wr, "RUNTIME_SCRIPT", Path(runtime_script)), patch.object(
                 wr.subprocess, "run", return_value=type("Result", (), {"returncode": 0})()) as run:
@@ -78,12 +82,14 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     def test_start_fails_closed_until_resident_runtime_is_integrated(self):
         wr.CONFIG.write_text("{}", encoding="utf-8")
-        self.assertEqual(wr.start(), 2)
+        missing_runtime = Path(self.tmp.name) / "missing_telethon_runtime.py"
+        with patch.object(wr, "RUNTIME_SCRIPT", missing_runtime):
+            self.assertEqual(wr.start(), 2)
         self.assertFalse(wr.PID.exists())
 
     def test_start_delegates_to_resident_runtime_only(self):
         wr.CONFIG.write_text("{}", encoding="utf-8")
-        runtime_script = self.tmp.name + "\\telethon_runtime.py"
+        runtime_script = Path(self.tmp.name) / "telethon_runtime.py"
         Path(runtime_script).write_text("", encoding="utf-8")
         with patch.object(wr, "RUNTIME_SCRIPT", Path(runtime_script)), patch.object(
                 wr.subprocess, "run", return_value=type("Result", (), {"returncode": 0})()) as run:
