@@ -184,12 +184,12 @@ class ReviewQueue:
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(llm_reviews)")}
         if "ccmax_fit" not in columns:
             self.db.execute("ALTER TABLE llm_reviews ADD COLUMN ccmax_fit TEXT")
-        self.recover_running()
 
     def close(self) -> None:
         self.db.close()
 
     def recover_running(self) -> int:
+        """Reset interrupted work; caller must first ensure no review runner is active."""
         return self.db.execute(
             "UPDATE review_queue SET status='pending', last_error='recovered_after_restart', updated_at=? WHERE status='running'",
             (_now(),),
