@@ -23,7 +23,11 @@ CREATE TABLE groups (group_peer TEXT PRIMARY KEY, handle TEXT, group_name TEXT, 
 CREATE TABLE jev_results (group_peer TEXT, message_id TEXT, sender_peer TEXT, model TEXT,
     answers_json TEXT, input_tokens INTEGER, output_tokens INTEGER, estimated_usd REAL, classified_at TEXT);
 CREATE TABLE llm_reviews (group_peer TEXT, message_id TEXT, sender_peer TEXT, purchase_intent_score REAL,
-    decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT);
+    decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT, ccmax_fit TEXT);
+CREATE TABLE review_queue (group_peer TEXT,message_id TEXT,sender_peer TEXT,purchase_intent_score REAL,
+    payload_json TEXT,status TEXT,attempts INTEGER DEFAULT 0,last_error TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(group_peer,message_id,sender_peer));
 """
 
 
@@ -39,13 +43,15 @@ def make_db(leads: int = 2, uncertain: int = 1) -> str:
             '2026-12-04T09:00:00+00:00',1,0,NULL,NULL,0)""", (mid, str(i)))
         db.execute("INSERT INTO jev_results VALUES ('-3888422704',?,'6813157586','jev-1.14.0',"
                    "'{\"product_need\":{\"choice\":\"official_key\"}}',100,20,0.0001,'2026-12-04T09:01:00+00:00')", (mid,))
-        db.execute("INSERT INTO llm_reviews VALUES ('-3888422704',?,'6813157586',0.7,'lead','采购意图明确','采购 Claude 官Key','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00')", (mid,))
+        db.execute("INSERT INTO llm_reviews VALUES ('-3888422704',?,'6813157586',0.7,'lead','采购意图明确','采购 Claude 官Key','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','yes')", (mid,))
+        db.execute("INSERT INTO review_queue VALUES ('-3888422704',?,'6813157586',0.7,'{}','completed',0,'','','')", (mid,))
     for i in range(uncertain):
         mid = f"42950009{i:02d}"
         db.execute("""INSERT INTO messages VALUES ('-3888422704',?,'9285623003','Dorothy Robinson',
             '2026-12-04T09:04:35+00:00','寻一手上游，拒二道贩子','[]','[]','r.json',
             '2026-12-04T09:05:00+00:00',1,0,NULL,NULL,0)""", (mid,))
-        db.execute("INSERT INTO llm_reviews VALUES ('-3888422704',?,'9285623003',0.66,'uncertain','需人工判断','拒二道贩子','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00')", (mid,))
+        db.execute("INSERT INTO llm_reviews VALUES ('-3888422704',?,'9285623003',0.66,'uncertain','需人工判断','拒二道贩子','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','no')", (mid,))
+        db.execute("INSERT INTO review_queue VALUES ('-3888422704',?,'9285623003',0.66,'{}','completed',0,'','','')", (mid,))
     db.commit()
     db.close()
     return str(path)
@@ -65,6 +71,18 @@ class PlanTests(unittest.TestCase):
         db, outbox = make_db(leads=0, uncertain=3), str(Path(tempfile.mkdtemp()) / "o.sqlite3")
         self.assertEqual(auto_notify.enqueue(db, outbox)["queued"], [])
         self.assertEqual(auto_notify.queue_state(outbox)["count"], 0)
+
+    def test_missing_fit_is_not_queued(self):
+        db, outbox = make_db(leads=0, uncertain=0), str(Path(tempfile.mkdtemp()) / "o.sqlite3")
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT INTO messages VALUES ('-3888422704','missing-fit','6813157586','buyer',"
+                     "'2026-12-04T09:00:00+00:00','想买 Claude API','[]','[]','r.json',"
+                     "'2026-12-04T09:00:00+00:00',1,0,NULL,NULL,0)")
+        conn.execute("INSERT INTO llm_reviews VALUES ('-3888422704','missing-fit','6813157586',0.7,"
+                     "'lead','缺少适配度','想买 Claude API','test','2026-12-04T09:00:00+00:00',NULL)")
+        conn.execute("INSERT INTO review_queue VALUES ('-3888422704','missing-fit','6813157586',0.7,'{}','completed',0,'','','')")
+        conn.commit(); conn.close()
+        self.assertEqual(auto_notify.enqueue(db, outbox)["queued"], [])
 
     def test_dry_run_flag_does_not_write(self):
         db, outbox = make_db(), str(Path(tempfile.mkdtemp()) / "o.sqlite3")
@@ -101,7 +119,8 @@ class EnqueueTests(unittest.TestCase):
         conn.execute("""INSERT INTO messages VALUES ('-3888422704','4295999999','7000001','新人',
             '2026-12-04T10:00:00+00:00','想买 Claude API','[]','[]','r2.json',
             '2026-12-04T10:00:00+00:00',1,0,NULL,NULL,0)""")
-        conn.execute("INSERT INTO llm_reviews VALUES ('-3888422704','4295999999','7000001',0.75,'lead','明确采购','想买 Claude API','deepseek-v4.1-flash','2026-12-04T10:05:00+00:00')")
+        conn.execute("INSERT INTO llm_reviews VALUES ('-3888422704','4295999999','7000001',0.75,'lead','明确采购','想买 Claude API','deepseek-v4.1-flash','2026-12-04T10:05:00+00:00','yes')")
+        conn.execute("INSERT INTO review_queue VALUES ('-3888422704','4295999999','7000001',0.75,'{}','completed',0,'','','')")
         conn.commit()
         conn.close()
         added = auto_notify.enqueue(db, outbox)

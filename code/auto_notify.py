@@ -40,7 +40,25 @@ SENDABLE_SCOPES = (REPLY_SCOPE, LEAD_SCOPE)
 
 def lead_rows(db: str = DB) -> list[dict]:
     """Reviewed leads, newest first, as the same dicts the command entry renders."""
-    return candidate_rows(db, decisions=("lead",), limit=200)
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "review_queue" not in tables:
+            return []
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
+        if "ccmax_fit" not in columns:
+            return []
+        completed = {(str(row[0]), str(row[1]), str(row[2])) for row in conn.execute(
+            """SELECT q.group_peer,q.message_id,q.sender_peer
+               FROM review_queue q JOIN llm_reviews r
+                 ON r.group_peer=q.group_peer AND r.message_id=q.message_id AND r.sender_peer=q.sender_peer
+               WHERE q.status='completed' AND r.decision='lead' AND r.ccmax_fit='yes'"""
+        )}
+    finally:
+        conn.close()
+    return [row for row in candidate_rows(db, decisions=("lead",), limit=200)
+            if row.get("decision") == "lead"
+            and (str(row.get("group_peer")), str(row.get("message_id")), str(row.get("sender_peer"))) in completed]
 
 
 def _read(path: str, sql: str, params: tuple = ()) -> list[dict]:
@@ -68,10 +86,7 @@ def already_known(outbox: str, row: dict) -> bool:
     key = lead_key(row)
     if _read(outbox, "SELECT 1 AS hit FROM private_notification_outbox WHERE message_id=? LIMIT 1", (key,)):
         return True
-    # Same group+message recorded under another scope name (defensive).
-    return bool(_read(outbox,
-                      "SELECT 1 AS hit FROM private_notification_outbox WHERE message_id LIKE ? LIMIT 1",
-                      (f"%{row['group_peer']}:{row['message_id']}%",)))
+    return False
 
 
 def plan(db: str = DB, outbox: str = OUTBOX) -> dict:
@@ -137,7 +152,8 @@ def queue_state(outbox: str = OUTBOX) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Queue operator notifications for new leads")
     ap.add_argument("mode", choices=("plan", "enqueue", "state"))
-    ap.add_argument("--db", default=DB)
+    ap.add_argument("--db", "--database", dest="db", default=DB,
+                    help="与审核命令共享的 Telegram observation SQLite 路径")
     ap.add_argument("--outbox", default=OUTBOX)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
