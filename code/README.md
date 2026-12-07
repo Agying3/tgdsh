@@ -147,6 +147,11 @@ the adapter keeps up to 20 entries from each side in their original order. The
 older single `context` list remains supported and keeps its own 20-entry limit.
 The adapter does not reconstruct missing messages or invent the requested
 before/after context; collector/review integration must supply both sides.
+The review prompt treats the product as a CCmax relay API service accessed by
+API key or proxy interface. It targets prospective buyers or users; relay
+service sellers, advertising, recruiting, and bare CCmax mentions are not
+purchase intent. The verdict must cite actual purchase or usage intent and
+must not invent pricing, packages, quotas, or other product details.
 
 Run the protocol smoke without making a model request:
 

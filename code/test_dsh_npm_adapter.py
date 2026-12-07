@@ -101,6 +101,25 @@ class DshNpmAdapterTests(unittest.TestCase):
             adapter.start()
         self.assertFalse(adapter.available)
 
+    def test_prompt_defines_ccmax_buyer_scope_and_avoids_invented_details(self):
+        assistant = json.dumps({"decision": "uncertain", "ccmax_fit": "unclear",
+                                "reason": "未确认实际采购意向", "evidence": "提到 CCmax"}, ensure_ascii=False)
+        frames = [
+            {"jsonrpc": "2.0", "id": "dsh-1", "result": {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}},
+            {"jsonrpc": "2.0", "id": "dsh-2", "result": {"kind": "prompt", "messageId": "msg-1"}},
+            {"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": "review-stable", "event": {"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": assistant}]}}}}},
+            {"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": "review-stable", "event": {"type": "turn/end", "data": {"reason": {"kind": "stop"}}}}},
+            {"jsonrpc": "2.0", "id": "dsh-3", "result": {}},
+        ]
+        adapter, process = self.make_adapter(frames)
+        adapter.review({"text": "有人提到 CCmax", "context_before": ["代理招商"],
+                        "context_after": ["寻找 API Key 接入"], "group_peer": "-1",
+                        "message_id": "1", "sender_peer": "2"})
+        prompt = json.loads(process.stdin.lines[1])["params"]["contentBlocks"][0]["text"]
+        for phrase in ("CCmax 中转 API 服务", "API Key 或代理接口", "同类中转服务卖家",
+                       "仅提到 CCmax 不等于购买意向", "实际采购或使用意向", "不得假设价格"):
+            self.assertIn(phrase, prompt)
+
     def test_json_rpc_error_is_unavailable(self):
         adapter, _ = self.make_adapter([
             {"jsonrpc": "2.0", "id": "dsh-1", "error": {"code": -32603, "message": "provider unavailable"}},
