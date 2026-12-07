@@ -133,6 +133,23 @@ types into a message box, or sends anything.
 0.5; `apply` re-validates every verdict (schema, decision vocabulary, and evidence that must be
 a literal excerpt of the stored message) and rejects the rest.
 
+审核队列使用同一 SQLite 数据库的 `review_queue` 表持久化，支持 `queue`、`run`、`status`：
+
+```sh
+python3 review_round.py queue --db telegram-observation.sqlite3
+python3 review_round.py run --db telegram-observation.sqlite3
+python3 review_round.py status --db telegram-observation.sqlite3
+python3 review_round.py report --db telegram-observation.sqlite3
+python3 review_round.py recover --db telegram-observation.sqlite3  # 仅确认审核进程已退出后执行
+```
+
+`run` 只接受显式标记已验证的 DSH session adapter。当前默认 adapter 会明确报告
+“DSH 接口未验证”，任务保持 `pending`，不调用任何 OpenAI-compatible API，也不把兼容 API
+冒充 DSH。任务进程中断后，先确认没有审核进程运行，再执行 `recover` 将中断任务恢复为 `pending`；
+查看队列状态不会重置仍在运行的任务。
+`report` 会把已复核目标分成 `lead` 与 `uncertain`：仅 `ccmax_fit=yes` 的 lead 进入 lead 汇报，
+适配度不明确的 lead 降为 uncertain；uncertain 仅供人工核实，不进入 lead 推送。
+
 `notify_round.py` proves the destination from the live search row (exact `@handle`, numeric
 user peer, not a bot/group/channel) before queueing. Queue rows are unique per
 `(destination, round)`, so re-running enqueue is a no-op. `send` refuses unless both `--yes`
