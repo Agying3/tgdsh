@@ -62,6 +62,30 @@ bash -n run_telethon_observer.sh run_observer.sh
 git diff --check
 ```
 
+## Windows Telethon resident runtime
+
+`telethon_runtime.py` is the Windows resident entry point. It owns one Telethon
+client for both event handling and group scans; the default scan interval is
+17 minutes (`1020` seconds). It accepts only incoming private messages from
+operator peer `7378507277` (`@Agying3`) and only the command whitelist already
+defined by `command_entry.py`. The operator cursor is persisted in
+`runtime-state.sqlite3`, so reconnects backfill messages after the saved ID;
+`command-entry.sqlite3` makes replays idempotent.
+
+```powershell
+python telethon_runtime.py init
+python telethon_runtime.py start
+python telethon_runtime.py status
+python telethon_runtime.py stop
+```
+
+Required runtime inputs are `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and a
+Telethon session created by the first interactive login. `TELEGRAM_PROXY` is
+optional. The runtime sends only rows addressed to `@Agying3` from the
+`__ack__`, `__cmd__`, and `__lead__` outbox scopes. A transport exception marks
+the row `unknown`; it is never retried automatically. `runtime.lock`, `runtime.pid`,
+and `runtime.stop` provide single-instance and graceful-stop behavior.
+
 ## Telegram Web read-only path (isolated profile copy)
 
 When no Telegram API credentials or Telethon session exist, the same pipeline can read
