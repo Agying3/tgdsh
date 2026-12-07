@@ -2,6 +2,40 @@
 
 Read-only public-group collection for Claude/CCmax/API procurement signals. The collector does not open private chats or send messages.
 
+## Windows user runtime
+
+The Windows entry point delegates `start`, `stop`, and `status` to the single resident
+`telethon_runtime.py` process. It never starts the retired periodic collector. Until the
+Telegram runtime branch is merged into this checkout, `start`/`stop` return exit code 2 with
+an explicit missing-runtime message. It does not start DSH or access a DSH conversation/session API.
+
+```powershell
+cd code
+.\windows-runtime.ps1 init
+$env:TELEGRAM_API_ID = 'your-api-id'
+$env:TELEGRAM_API_HASH = 'your-api-hash'
+# Set model keys only when the corresponding classifier/reviewer is configured.
+$env:TYPESAFE_API_KEY = 'your-typesafe-key'
+.\windows-runtime.ps1 start
+.\windows-runtime.ps1 status
+.\windows-runtime.ps1 stop
+```
+
+`init` creates `%LOCALAPPDATA%\DSHTargetBot\config.json`; on Windows it removes inherited
+ACL entries and grants the current account access to the app directory. The default
+database, Telethon session, temporary captures, process marker, stop marker, and log live
+under `%LOCALAPPDATA%\DSHTargetBot\data` or its parent, never in the checkout. Credentials
+will be read from the process environment and are not written by `init`. The session file is an
+account credential; protect and back it up accordingly.
+`config.json` matches the resident runtime configuration and defaults to a 1020-second
+(17-minute) scan interval. It may be edited for the group file, message limit, and user-data
+paths. Do not point runtime paths into the repository.
+The resident runtime owns one Telethon client, scans groups and handles verified operator
+messages in the same process; the Windows entry only supplies its config path and lifecycle
+delegation.
+
+Offline Windows runtime tests: `python -m unittest -v test_windows_runtime.py`.
+
 ## Components
 
 - `telethon_collector.py`: resolves configured public usernames, verifies peer IDs, reads the newest messages, and prints the existing JSONL protocol.
