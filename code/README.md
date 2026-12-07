@@ -122,6 +122,20 @@ python3 notify_round.py verify                            # recipient proof, cli
 python3 notify_round.py enqueue --round <id>              # idempotent queue, status pending
 ```
 
+### Windows Telegram Web entry
+
+Run code/start-telegram-web.ps1 to open Telegram Web in an independent Edge
+profile at %LOCALAPPDATA%\\DSHTargetBot\\telegram-web-profile. It does not copy,
+open, or modify the desktop browser profile. The script uses loopback CDP on
+127.0.0.1:9333 and refuses to launch when that port already has a listener.
+Sign in manually in the new Edge profile; the collector remains read-only and
+is run separately after the session is ready.
+
+Use -WhatIf first to inspect the resolved browser and profile paths:
+
+    pwsh -NoProfile -File .\\start-telegram-web.ps1 -WhatIf
+    pwsh -NoProfile -File .\\start-telegram-web.ps1
+
 `web_collector.py` verifies group identity from each message's `data-peer-id` against the
 configured peer before accepting the page, skips message IDs at or below the stored cursor
 per group, reports `duplicates`, and sets `gap_suspected` when the newest visible message is
