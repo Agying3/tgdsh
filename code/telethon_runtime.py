@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,9 @@ from telethon_collector import fetch_message_page, load_groups, load_local_env, 
 
 SCAN_INTERVAL_SECONDS = 17 * 60
 FLUSH_INTERVAL_SECONDS = 5
+PIPELINE_INTERVAL_SECONDS = 10
+DSH_BATCH_LIMIT = 10
+DSH_RETRY_SECONDS = 60
 ALLOWED_COMMANDS = {"targets", "scan", "review", "report", "status", "notify", "help", "mark_contacted"}
 ALLOWED_PEER = "7378507277"
 ALLOWED_USERNAME = "Agying3"
@@ -172,9 +176,11 @@ def _message_peer(message: Any, event: Any = None) -> str:
 
 
 class TelethonRuntime:
-    def __init__(self, config: RuntimeConfig, client: Any = None, logger: Callable[[str], None] | None = None):
+    def __init__(self, config: RuntimeConfig, client: Any = None, logger: Callable[[str], None] | None = None,
+                 dsh_adapter: Any = None):
         self.config = config
         self.client = client
+        self.dsh_adapter = dsh_adapter
         self.log = logger or (lambda message: print(message, flush=True))
         self.stop_event = asyncio.Event()
         self.state = RuntimeState(config.state_database)
@@ -182,6 +188,8 @@ class TelethonRuntime:
         self.command_store = command_store(str(config.audit_database))
         self.store = TelegramStore(str(config.database))
         self._handler_installed = False
+        self._pipeline_lock = threading.Lock()
+        self._operator_lock = asyncio.Lock()
 
     def close(self) -> None:
         self.command_store.close()
@@ -205,11 +213,17 @@ class TelethonRuntime:
             return
         await self.process_operator_message(message)
 
-    async def process_operator_message(self, message: Any) -> dict[str, Any]:
+    async def process_operator_message(self, message: Any, *, advance_cursor: bool = False) -> dict[str, Any]:
+        async with self._operator_lock:
+            return await self._process_operator_message(message, advance_cursor=advance_cursor)
+
+    async def _process_operator_message(self, message: Any, *, advance_cursor: bool = False) -> dict[str, Any]:
         message_id = str(getattr(message, "id", ""))
         if not message_id:
             return {"accepted": False, "reason": "missing_message_id"}
         if self.command_store.has_incoming(ALLOWED_PEER, message_id):
+            if advance_cursor:
+                self.state.set_int("operator_last_message_id", int(message_id))
             return {"accepted": False, "first_time": False, "reason": "duplicate", "message_id": message_id}
         text = _message_text(message)
         _, handle, parse, queue_ack, queue_reply, should_ack = _command_api()
@@ -220,7 +234,8 @@ class TelethonRuntime:
             if should_ack(result):
                 queue_ack(message_id, outbox=str(self.config.outbox))
             queue_reply(self.command_store, message_id, str(result["reply"]), outbox=str(self.config.outbox))
-        self.state.set_int("operator_last_message_id", int(message_id))
+        if advance_cursor:
+            self.state.set_int("operator_last_message_id", int(message_id))
         return {**result, "accepted": accepted, "message_id": message_id}
 
     async def catch_up_operator(self) -> int:
@@ -229,15 +244,25 @@ class TelethonRuntime:
         kwargs = {"limit": self.config.scan_limit}
         if cursor:
             kwargs.update(min_id=cursor, reverse=True)
+        messages = [message async for message in self.client.iter_messages(entity, **kwargs)]
+        if not cursor:
+            messages.reverse()
         count = 0
-        async for message in self.client.iter_messages(entity, **kwargs):
-            if getattr(message, "out", False):
-                continue
-            if _message_peer(message) != ALLOWED_PEER:
-                continue
-            await self.process_operator_message(message)
-            count += 1
+        for message in messages:
+            if not getattr(message, "out", False) and _message_peer(message) == ALLOWED_PEER:
+                await self.process_operator_message(message, advance_cursor=True)
+                count += 1
+            else:
+                self.state.set_int("operator_last_message_id", int(getattr(message, "id", 0)))
         return count
+
+    def recover_review_queue(self) -> int:
+        from dsh_review import ReviewQueue
+        queue = ReviewQueue(str(self.config.database))
+        try:
+            return queue.recover_running()
+        finally:
+            queue.close()
 
     async def scan_once(self) -> dict[str, int]:
         groups = load_groups(Path(self.config.groups_file))
@@ -268,6 +293,147 @@ class TelethonRuntime:
                 self.store.upsert_group(peer, handle=handle_name, group_name=group.get("name", ""), status="error", success=False)
                 self.log(f"group scan failed peer={peer}: {type(exc).__name__}")
         return {"groups": scanned, "fresh": fresh, "failed": failed}
+
+    def process_pending_pipeline(self) -> dict[str, Any]:
+        """Classify durable messages, queue DSH work, and reconcile verified leads.
+
+        All DB handles in this method are opened in the worker thread. JEV work is
+        synchronous internally, so the async runtime calls this method via to_thread.
+        """
+        if not self._pipeline_lock.acquire(blocking=False):
+            return {"status": "busy"}
+        try:
+            import observer
+            import review_round
+            from dsh_review import ReviewQueue, default_adapter
+
+            groups = load_groups(Path(self.config.groups_file))
+            group_names = {group["peer"]: group.get("name", "") for group in groups}
+            store = TelegramStore(str(self.config.database))
+            classified = failed = quarantined = excluded = 0
+            try:
+                pending = []
+                for group in groups:
+                    pending.extend(store.pending_messages(group["peer"], self.config.scan_limit))
+                messages = [{**row, "group_name": group_names.get(str(row.get("group_peer")), ""),
+                             "message_id": str(row.get("message_id", "")),
+                             "sender_peer": str(row.get("sender_peer") or ""),
+                             "time": row.get("time") or "", "text": row.get("text") or "",
+                             "context": row.get("context") or []} for row in pending]
+                candidates = observer.local_candidates([row for row in messages if row["text"].strip()])
+                candidate_keys = {(str(row["group_peer"]), str(row["message_id"]), str(row["sender_peer"]))
+                                  for row in candidates}
+                excluded_keys = {(str(row["group_peer"]), str(row["message_id"]), str(row["sender_peer"]))
+                                 for row in messages} - candidate_keys
+                if excluded_keys:
+                    excluded = store.mark_processed(excluded_keys)
+
+                results = observer.run_jev(candidates, workers=4, store=store) if candidates else []
+                reviewable = []
+                failed_keys = []
+                for result in results:
+                    item = result.get("item", {})
+                    key = (str(item.get("group_peer", "")), str(item.get("message_id", "")),
+                           str(item.get("sender_peer") or ""))
+                    error = result.get("error")
+                    if error:
+                        if result.get("quarantined"):
+                            quarantined += store.mark_processed([key])
+                        else:
+                            failed_keys.append(key)
+                        continue
+                    usage = result.get("usage") or {}
+                    input_tokens = int(usage.get("input_tokens") or 0)
+                    output_tokens = int(usage.get("output_tokens") or 0)
+                    cache_id = result.get("cache_key") or observer.cache_key(item, os.environ.get("TYPESAFE_MODEL", "jev-latest"))
+                    store.record_jev_classification(
+                        cache_key=cache_id, usage_owner=bool(result.get("usage_owner", True)),
+                        group_peer=key[0], message_id=key[1], sender_peer=key[2],
+                        model=result.get("model") or "", answers=result.get("answers") or {},
+                        input_tokens=input_tokens, output_tokens=output_tokens,
+                        estimated_usd=input_tokens * 0.042 / 1_000_000,
+                    )
+                    reviewable.append(result)
+                    classified += 1
+                if failed_keys:
+                    error_summary = "; ".join(sorted({str(row.get("error") or "jev_error")[:160]
+                                                        for row in results if row.get("error")}))
+                    failed = store.mark_failed(failed_keys, error_summary or "jev_error")
+                # Successful JEV results are durable before source rows are completed.
+                if reviewable:
+                    store.mark_processed((str(row["item"].get("group_peer", "")),
+                                          str(row["item"].get("message_id", "")),
+                                          str(row["item"].get("sender_peer") or "")) for row in reviewable)
+            finally:
+                store.close()
+
+            review_conn = review_round.connect(str(self.config.database))
+            queue = ReviewQueue(str(self.config.database))
+            try:
+                enqueued = review_round.queue_candidates(review_conn, queue)
+                adapter = self.dsh_adapter if self.dsh_adapter is not None else default_adapter()
+                status = queue.status()
+                retry_state = RuntimeState(Path(self.config.state_database))
+                try:
+                    now = int(time.time())
+                    last_dsh_attempt = retry_state.get_int("dsh_last_attempt", 0)
+                    if not status["pending"]:
+                        dsh_results = []
+                    elif now - last_dsh_attempt < DSH_RETRY_SECONDS:
+                        dsh_results = [{"status": "retry_wait", "pending": True,
+                                        "retry_in": DSH_RETRY_SECONDS - (now - last_dsh_attempt)}]
+                    else:
+                        retry_state.set_int("dsh_last_attempt", now)
+                        dsh_results = queue.run(adapter, limit=DSH_BATCH_LIMIT)
+                finally:
+                    retry_state.close()
+                status = queue.status()
+                # Reconcile all completed, verified leads every pass. The outbox key
+                # is unique, covering a crash between review completion and enqueue.
+                outbox = NotificationOutbox(str(self.config.outbox))
+                queued_leads = 0
+                try:
+                    rows = queue.db.execute("""SELECT q.group_peer,q.message_id,q.sender_peer,
+                            q.purchase_intent_score,m.sender,m.message_time,m.text,g.group_name,
+                            r.reason,r.evidence
+                        FROM review_queue q
+                        JOIN llm_reviews r ON r.group_peer=q.group_peer AND r.message_id=q.message_id
+                            AND r.sender_peer=q.sender_peer
+                        LEFT JOIN messages m ON m.group_peer=q.group_peer AND m.message_id=q.message_id
+                            AND COALESCE(m.sender_peer,'')=q.sender_peer
+                        LEFT JOIN groups g ON g.group_peer=q.group_peer
+                        WHERE q.status='completed' AND q.purchase_intent_score > 0.5
+                            AND r.purchase_intent_score > 0.5 AND r.decision='lead' AND r.ccmax_fit='yes'
+                        ORDER BY r.reviewed_at,q.group_peer,q.message_id""").fetchall()
+                    for row in rows:
+                        key = f"lead:{row['group_peer']}:{row['message_id']}:{row['sender_peer']}"
+                        title = str(row["group_name"] or row["group_peer"])
+                        excerpt = str(row["evidence"] or row["text"] or "")[:180]
+                        payload = (f"已复核新目标：{row['sender'] or '未知用户'}\n群组：{title}\n"
+                                   f"采购意向：{float(row['purchase_intent_score']):.2f}\n"
+                                   f"判断：{row['reason']}\n原文依据：{excerpt}")[:3800]
+                        if outbox.enqueue(DESTINATION, "__lead__", key, payload):
+                            queued_leads += 1
+                finally:
+                    outbox.close()
+                dsh_result_states = {result.get("status") for result in dsh_results}
+                dsh_state = ("unavailable" if "unavailable" in dsh_result_states else
+                             "deferred" if "deferred" in dsh_result_states else
+                             "pending" if status["pending"] or status["running"] else "idle")
+                pipeline_status = "pending" if failed or status["pending"] or status["running"] else "idle"
+                return {"status": pipeline_status, "dsh_status": dsh_state,
+                        "jev_classified": classified, "jev_failed": failed,
+                        "jev_quarantined": quarantined, "locally_excluded": excluded,
+                        "dsh_enqueued": enqueued, "dsh_results": dsh_results,
+                        "dsh_queue": status, "leads_queued": queued_leads}
+            finally:
+                queue.close()
+                review_conn.close()
+        finally:
+            self._pipeline_lock.release()
+
+    async def process_pending_async(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self.process_pending_pipeline)
 
     async def deliver_pending(self) -> int:
         box = NotificationOutbox(str(self.config.outbox))
@@ -312,15 +478,41 @@ class TelethonRuntime:
             await self.deliver_pending()
             await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
 
+    async def _pipeline_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                result = await self.process_pending_async()
+                if result.get("status") != "busy":
+                    self.log("pipeline: " + json.dumps(result, ensure_ascii=False, default=str)[:1200])
+            except Exception as exc:
+                self.log(f"pipeline failed and remains recoverable: {type(exc).__name__}")
+            await asyncio.sleep(PIPELINE_INTERVAL_SECONDS)
+
+    async def _operator_catchup_loop(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.sleep(30)
+            if not self.stop_event.is_set():
+                try:
+                    await self.catch_up_operator()
+                except Exception as exc:
+                    self.log(f"operator catch-up failed: {type(exc).__name__}")
+
     async def run(self) -> None:
         if self.client is None:
             self.client = self.create_client()
-        self.install_handler()
-        await self.client.start()
-        await self.catch_up_operator()
-        await self.scan_once()
-        tasks = [asyncio.create_task(self._stop_watcher()), asyncio.create_task(self._scan_loop()), asyncio.create_task(self._flush_loop())]
+        tasks = []
         try:
+            self.install_handler()
+            await self.client.start()
+            recovered = self.recover_review_queue()
+            if recovered:
+                self.log(f"recovered interrupted DSH reviews: {recovered}")
+            await self.catch_up_operator()
+            await self.scan_once()
+            await self.process_pending_async()
+            tasks = [asyncio.create_task(self._stop_watcher()), asyncio.create_task(self._scan_loop()),
+                     asyncio.create_task(self._flush_loop()), asyncio.create_task(self._pipeline_loop()),
+                     asyncio.create_task(self._operator_catchup_loop())]
             while not self.stop_event.is_set():
                 try:
                     await self.client.run_until_disconnected()
