@@ -1,8 +1,13 @@
 """Offline tests for Windows runtime configuration and process controls."""
 import json
+import io
+import os
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import windows_runtime as wr
@@ -57,6 +62,26 @@ class WindowsRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interval_seconds"):
             wr.load_config()
 
+    def test_config_rejects_private_path_escape(self):
+        wr.CONFIG.write_text(json.dumps({"database": str(Path(self.tmp.name).parent / "outside.sqlite3")}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "database"):
+            wr.load_config()
+
+    def test_status_reports_missing_config_without_delegating(self):
+        output = io.StringIO()
+        with patch.object(wr, "RUNTIME_SCRIPT", Path(self.tmp.name) / "telethon_runtime.py"), redirect_stdout(output):
+            self.assertEqual(wr.status(), 0)
+        payload = json.loads(output.getvalue())
+        self.assertFalse(payload["configured"])
+        self.assertIn("未初始化", payload["message"])
+
+    def test_status_missing_config_is_safe_when_runtime_file_exists(self):
+        runtime_script = Path(self.tmp.name) / "telethon_runtime.py"
+        runtime_script.write_text("", encoding="utf-8")
+        with patch.object(wr, "RUNTIME_SCRIPT", runtime_script), patch.object(wr.subprocess, "run") as run:
+            self.assertEqual(wr.status(), 0)
+        run.assert_not_called()
+
     def test_status_reports_stale_pid_as_stopped(self):
         wr.CONFIG.write_text("{}", encoding="utf-8")
         wr.PID.write_text("999999999", encoding="ascii")
@@ -67,7 +92,13 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(wr.stop(), 2)
         self.assertFalse(wr.STOP.exists())
 
+    def test_stop_reports_uninitialized_config_without_delegating(self):
+        with patch.object(wr, "RUNTIME_SCRIPT", Path(self.tmp.name) / "telethon_runtime.py"), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(wr.stop(), 2)
+
     def test_stop_delegates_to_resident_runtime(self):
+        wr.CONFIG.write_text("{}", encoding="utf-8")
         runtime_script = self.tmp.name + "\\telethon_runtime.py"
         Path(runtime_script).write_text("", encoding="utf-8")
         with patch.object(wr, "RUNTIME_SCRIPT", Path(runtime_script)), patch.object(
@@ -75,6 +106,35 @@ class WindowsRuntimeTests(unittest.TestCase):
             self.assertEqual(wr.stop(), 0)
         args = run.call_args.args[0]
         self.assertEqual(args[args.index("stop")], "stop")
+
+    def test_login_maps_credentials_and_private_session_path(self):
+        calls = {}
+
+        class FakeClient:
+            def __init__(self, session, api_id, api_hash, proxy=None):
+                calls.update(session=session, api_id=api_id, api_hash=api_hash, proxy=proxy)
+
+            def start(self):
+                calls["started"] = True
+
+            def disconnect(self):
+                calls["disconnected"] = True
+
+        wr.init_config()
+        with patch.dict(os.environ, {"TELEGRAM_API_ID": "12345", "TELEGRAM_API_HASH": "hash"}, clear=False), \
+                patch.dict(sys.modules, {"telethon": SimpleNamespace(TelegramClient=FakeClient)}):
+            self.assertEqual(wr.login(), 0)
+        self.assertEqual(calls["api_id"], 12345)
+        self.assertEqual(calls["api_hash"], "hash")
+        self.assertEqual(Path(calls["session"]).parent, wr.DATA)
+        self.assertTrue(calls["started"])
+        self.assertTrue(calls["disconnected"])
+        self.assertNotIn("hash", wr.CONFIG.read_text(encoding="utf-8"))
+
+    def test_login_requires_credentials_without_contacting_telethon(self):
+        wr.init_config()
+        with patch.dict(os.environ, {}, clear=True), patch.dict(sys.modules, {"telethon": None}):
+            self.assertEqual(wr.login(), 2)
 
     def test_start_fails_closed_until_resident_runtime_is_integrated(self):
         wr.CONFIG.write_text("{}", encoding="utf-8")
@@ -92,8 +152,11 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(args[args.index("start")], "start")
         self.assertIn("telethon_runtime.py", args[1])
         self.assertNotIn("telethon_collector.py", " ".join(args))
+        self.assertEqual(args[args.index("--config") + 1], str(wr.CONFIG))
+        self.assertNotIn("TELEGRAM_API_HASH", " ".join(args))
 
     def test_status_delegates_to_resident_runtime(self):
+        wr.CONFIG.write_text("{}", encoding="utf-8")
         runtime_script = self.tmp.name + "\\telethon_runtime.py"
         Path(runtime_script).write_text("", encoding="utf-8")
         with patch.object(wr, "RUNTIME_SCRIPT", Path(runtime_script)), patch.object(

@@ -1,9 +1,57 @@
 # Windows Foundation 集成接口
 
-分支：`feature/windows-foundation`。本文给 `feature/telegram-runtime` 与
-`feature/analysis-pipeline` 的合并集成使用。当前代码只实现 `%LOCALAPPDATA%\DSHTargetBot`
-配置/数据目录，并将 `start`/`stop`/`status` 委托给同一进程的 `telethon_runtime.py`。
-在 Telegram runtime 尚未合入本分支时，入口返回退出码 2 并指出缺失文件。
+分支：`feature/windows-foundation`。Windows 用户目录默认为
+`%LOCALAPPDATA%\DSHTargetBot`。入口将常驻生命周期委托给 `telethon_runtime.py`；
+runtime 尚未合入当前 checkout 时，`start`/`stop` 明确返回退出码 2，不回退到旧 collector。
+
+## Windows 安装与首次登录
+
+在 PowerShell 中进入仓库 `code` 目录，并在首次登录、start 和后续同一会话操作时
+保留这些环境变量：
+
+```powershell
+cd D:\path\to\repository\code
+py -3 -m pip install -r requirements.txt
+$env:TELEGRAM_API_ID = '从 my.telegram.org 获取的 API ID'
+$env:TELEGRAM_API_HASH = '从 my.telegram.org 获取的 API hash'
+# 可选代理
+# $env:TELEGRAM_PROXY = 'socks5://127.0.0.1:1080'
+
+py -3 .\windows_runtime.py init
+py -3 .\windows_runtime.py status
+py -3 .\windows_runtime.py login
+```
+
+`login` 是一次性的前台交互步骤：Telethon 在当前终端询问 Telegram 手机号与登录
+验证码；账号启用了两步验证时，还会在终端询问 Telegram 两步验证密码。不要把
+验证码或两步验证密码放进命令行、环境变量、配置文件或仓库。程序不保存这些输入；
+Telethon 只把授权 session 保存到 `%LOCALAPPDATA%\DSHTargetBot\data\telethon.session`。
+该 session 等同账号凭据，应限制访问并避免外传。API ID/hash 只通过当前 PowerShell
+进程环境传递，不写入 JSON 配置。
+
+初始化会在 `%LOCALAPPDATA%\DSHTargetBot` 和 `data` 上关闭 ACL 继承并授予当前用户
+完全控制。配置中的数据库、审计库、outbox、运行状态库、session、锁、PID 与 stop
+标记均须留在这个私有目录下；运行器拒绝越界的私有路径。`groups.json` 是只读仓库
+配置，不含账号凭据。
+
+登录成功后，在**仍保留上述环境变量的 PowerShell 会话**中运行：
+
+```powershell
+.\windows-runtime.ps1 start
+.\windows-runtime.ps1 status
+.\windows-runtime.ps1 stop
+```
+
+`start` 启动同一个 resident Telethon runtime；其扫描默认每 1020 秒（17 分钟）执行，
+运营私聊事件处理和 outbox flush 与扫描共用同一 Telethon client。`stop` 是协作停止；
+`status` 返回运行 PID、停止请求和配置路径。若先运行 `status` 而未初始化，会显示
+`configured=false` 与 init 提示，不会访问 Telegram 或产生 traceback。电脑重启后需在
+设置好 Telegram API 环境变量的 PowerShell 中再次执行 start；此流程不安装计划任务或
+Windows 服务。
+
+`TYPESAFE_API_KEY` 仅在启用 TypeSafe 分类时需要。DSH 审核 session 接口仍未核实，
+不得将 `TCCXY2_API_KEY` 等模型 provider 凭据冒充 DSH 会话凭据；DSH 审核继续明确
+不可用，直到有可验证的 DSH session API。
 
 ## Telegram runtime 分支接口
 
@@ -16,7 +64,7 @@
 - API 凭据从进程环境读取：`TELEGRAM_API_ID`、`TELEGRAM_API_HASH`、可选
   `TELEGRAM_PROXY`。不要把秘密放进 JSON 配置或命令行参数。
 - Windows 上安全创建 Telethon session，并采用 `%LOCALAPPDATA%\DSHTargetBot\data\telethon`
-  前缀；首次交互登录后，后续常驻运行必须能非交互复用该 session。
+  前缀；`windows_runtime.py login` 做前台交互授权，后续 resident runtime 必须非交互复用 session。
 
 ## Analysis pipeline 分支接口
 

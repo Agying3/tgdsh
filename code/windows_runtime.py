@@ -33,6 +33,15 @@ DEFAULTS = {
     "stop_file": str(ROOT / "runtime.stop"),
 }
 RUNTIME_SCRIPT = CODE / "telethon_runtime.py"
+PRIVATE_PATH_KEYS = ("database", "audit_database", "outbox", "state_database", "session",
+                     "lock_file", "pid_file", "stop_file")
+
+
+def windows_user() -> str:
+    username = os.environ.get("USERNAME", "").strip()
+    if username:
+        return username
+    return subprocess.run(["whoami"], check=True, capture_output=True, text=True).stdout.strip()
 
 
 def ensure_private_dirs() -> None:
@@ -41,7 +50,7 @@ def ensure_private_dirs() -> None:
     if os.name == "nt":
         for path in (ROOT, DATA):
             subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r",
-                            f"{os.environ.get('USERNAME', '')}:(OI)(CI)F"],
+                            f"{windows_user()}:(OI)(CI)F"],
                            check=True, capture_output=True, text=True)
 
 
@@ -52,6 +61,13 @@ def load_config() -> dict:
     for key in ("interval_seconds", "scan_limit"):
         if not isinstance(config[key], int) or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    root = Path(config["root"]).resolve()
+    if root != ROOT.resolve():
+        raise ValueError(f"root must remain the user-private directory: {ROOT}")
+    for key in PRIVATE_PATH_KEYS:
+        path = Path(config[key]).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"{key} must remain under the user-private directory: {root}")
     return config
 
 
@@ -62,7 +78,7 @@ def init_config() -> None:
     CONFIG.write_text(json.dumps(DEFAULTS, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if os.name == "nt":
         subprocess.run(["icacls", str(CONFIG), "/inheritance:r", "/grant:r",
-                        f"{os.environ.get('USERNAME', '')}:F"], check=True, capture_output=True, text=True)
+                        f"{windows_user()}:F"], check=True, capture_output=True, text=True)
     print(CONFIG)
 
 
@@ -110,6 +126,13 @@ def start() -> int:
 
 
 def status() -> int:
+    if not CONFIG.exists():
+        print(json.dumps({"configured": False, "running": False, "config": str(CONFIG),
+                          "data_dir": str(DATA),
+                          "message": "未初始化；请先运行 windows_runtime.py init"},
+                         ensure_ascii=False, indent=2))
+        return 0
+    load_config()
     if RUNTIME_SCRIPT.exists():
         return subprocess.run([sys.executable, str(RUNTIME_SCRIPT), "status", "--config", str(CONFIG)],
                               cwd=CODE, check=False).returncode
@@ -127,6 +150,9 @@ def status() -> int:
 
 
 def stop() -> int:
+    if not CONFIG.exists():
+        print(f"Configuration missing; run {Path(__file__).name} init first.", file=sys.stderr)
+        return 2
     if not RUNTIME_SCRIPT.exists():
         print(f"Resident Telethon runtime is not integrated: {RUNTIME_SCRIPT}", file=sys.stderr)
         return 2
@@ -134,12 +160,60 @@ def stop() -> int:
                           cwd=CODE, check=False).returncode
 
 
+def login() -> int:
+    """Run one foreground Telethon login; Telegram prompts for code/password locally."""
+    config = load_config()
+    api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
+    api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+    if not api_id or not api_hash:
+        print("TELEGRAM_API_ID and TELEGRAM_API_HASH are required in the process environment.",
+              file=sys.stderr)
+        return 2
+    try:
+        api_id_int = int(api_id)
+    except ValueError:
+        print("TELEGRAM_API_ID must be an integer.", file=sys.stderr)
+        return 2
+    try:
+        from telethon import TelegramClient
+    except ImportError:
+        print("Telethon missing. Install with: py -3 -m pip install -r requirements.txt", file=sys.stderr)
+        return 2
+    proxy = None
+    proxy_url = os.environ.get("TELEGRAM_PROXY", "").strip()
+    if proxy_url:
+        try:
+            from telethon_collector import parse_proxy
+            proxy = parse_proxy(proxy_url)
+        except (ImportError, ValueError) as exc:
+            print(f"TELEGRAM_PROXY configuration error: {exc}", file=sys.stderr)
+            return 2
+    session = Path(config["session"])
+    session.parent.mkdir(parents=True, exist_ok=True)
+    client = TelegramClient(str(session), api_id_int, api_hash, proxy=proxy)
+    try:
+        print("首次登录将在此终端交互输入手机号、验证码和二步验证密码；密码不会写入配置。")
+        client.start()
+        print(f"Telegram session ready: {session}")
+        return 0
+    except Exception as exc:
+        print(f"Telegram login failed: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    finally:
+        disconnect = getattr(client, "disconnect", None)
+        if disconnect:
+            try:
+                disconnect()
+            except Exception:
+                pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "start", "stop", "status"))
+    parser.add_argument("command", choices=("init", "login", "start", "stop", "status"))
     command = parser.parse_args().command
     try:
-        return {"init": lambda: (init_config() or 0), "start": start, "stop": stop,
+        return {"init": lambda: (init_config() or 0), "login": login, "start": start, "stop": stop,
                 "status": status}[command]()
     except (OSError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
