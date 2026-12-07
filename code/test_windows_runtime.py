@@ -35,6 +35,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                 "lock_file": str(root / "runtime.lock"),
                 "pid_file": str(root / "runtime.pid"),
                 "stop_file": str(root / "runtime.stop"),
+                "log_file": str(root / "runtime.log"),
             }),
         ]
         for item in self.patches:
@@ -53,7 +54,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(config["interval_seconds"], 1020)
         self.assertEqual(set(config), {"root", "interval_seconds", "scan_limit", "groups_file",
                                        "database", "audit_database", "outbox", "state_database",
-                                       "session", "lock_file", "pid_file", "stop_file"})
+                                       "session", "lock_file", "pid_file", "stop_file", "log_file"})
         with self.assertRaises(FileExistsError):
             wr.init_config()
 
@@ -65,6 +66,11 @@ class WindowsRuntimeTests(unittest.TestCase):
     def test_config_rejects_private_path_escape(self):
         wr.CONFIG.write_text(json.dumps({"database": str(Path(self.tmp.name).parent / "outside.sqlite3")}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "database"):
+            wr.load_config()
+
+    def test_config_rejects_log_path_escape(self):
+        wr.CONFIG.write_text(json.dumps({"log_file": str(Path(self.tmp.name).parent / "runtime.log")}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "log_file"):
             wr.load_config()
 
     def test_status_reports_missing_config_without_delegating(self):
@@ -141,11 +147,22 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(wr.start(), 2)
         self.assertFalse(wr.PID.exists())
 
+    def test_start_requires_credentials_before_launch(self):
+        wr.CONFIG.write_text("{}", encoding="utf-8")
+        runtime_script = Path(self.tmp.name) / "telethon_runtime.py"
+        runtime_script.write_text("", encoding="utf-8")
+        with patch.object(wr, "RUNTIME_SCRIPT", runtime_script), patch.object(wr, "ensure_private_dirs"), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(wr.subprocess, "run") as run:
+            self.assertEqual(wr.start(), 2)
+        run.assert_not_called()
+
     def test_start_delegates_to_resident_runtime_only(self):
         wr.CONFIG.write_text("{}", encoding="utf-8")
         runtime_script = self.tmp.name + "\\telethon_runtime.py"
         Path(runtime_script).write_text("", encoding="utf-8")
-        with patch.object(wr, "RUNTIME_SCRIPT", Path(runtime_script)), patch.object(
+        with patch.object(wr, "RUNTIME_SCRIPT", Path(runtime_script)), patch.dict(
+                os.environ, {"TELEGRAM_API_ID": "123", "TELEGRAM_API_HASH": "abc"}), patch.object(
                 wr.subprocess, "run", return_value=type("Result", (), {"returncode": 0})()) as run:
             self.assertEqual(wr.start(), 0)
         args = run.call_args.args[0]

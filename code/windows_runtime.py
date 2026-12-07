@@ -31,10 +31,11 @@ DEFAULTS = {
     "lock_file": str(ROOT / "runtime.lock"),
     "pid_file": str(ROOT / "runtime.pid"),
     "stop_file": str(ROOT / "runtime.stop"),
+    "log_file": str(LOG),
 }
 RUNTIME_SCRIPT = CODE / "telethon_runtime.py"
 PRIVATE_PATH_KEYS = ("database", "audit_database", "outbox", "state_database", "session",
-                     "lock_file", "pid_file", "stop_file")
+                     "lock_file", "pid_file", "stop_file", "log_file")
 
 
 def windows_user() -> str:
@@ -115,11 +116,27 @@ def read_pid() -> int | None:
         return None
 
 
+def telegram_credentials() -> tuple[int, str] | None:
+    api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
+    api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+    if not api_id or not api_hash:
+        print("TELEGRAM_API_ID and TELEGRAM_API_HASH are required in the current process environment.",
+              file=sys.stderr)
+        return None
+    try:
+        return int(api_id), api_hash
+    except ValueError:
+        print("TELEGRAM_API_ID must be an integer.", file=sys.stderr)
+        return None
+
+
 def start() -> int:
     ensure_private_dirs()
     load_config()
     if not RUNTIME_SCRIPT.exists():
         print(f"Resident Telethon runtime is not integrated: {RUNTIME_SCRIPT}", file=sys.stderr)
+        return 2
+    if telegram_credentials() is None:
         return 2
     return subprocess.run([sys.executable, str(RUNTIME_SCRIPT), "start", "--config", str(CONFIG)],
                           cwd=CODE, check=False).returncode
@@ -142,9 +159,10 @@ def status() -> int:
     result = {"configured": config_exists, "running": process_alive(pid), "pid": pid,
               "resident_runtime_available": False,
               "config": str(CONFIG), "data_dir": str(DATA), "database": configured["database"],
-              "session": configured["session"], "log": str(LOG)}
-    if LOG.exists():
-        result["log_tail"] = LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+              "session": configured["session"], "log": configured["log_file"]}
+    log_path = Path(configured["log_file"])
+    if log_path.exists():
+        result["log_tail"] = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -163,17 +181,11 @@ def stop() -> int:
 def login() -> int:
     """Run one foreground Telethon login; Telegram prompts for code/password locally."""
     config = load_config()
-    api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
-    api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
-    if not api_id or not api_hash:
-        print("TELEGRAM_API_ID and TELEGRAM_API_HASH are required in the process environment.",
-              file=sys.stderr)
+    ensure_private_dirs()
+    credentials = telegram_credentials()
+    if credentials is None:
         return 2
-    try:
-        api_id_int = int(api_id)
-    except ValueError:
-        print("TELEGRAM_API_ID must be an integer.", file=sys.stderr)
-        return 2
+    api_id_int, api_hash = credentials
     try:
         from telethon import TelegramClient
     except ImportError:
