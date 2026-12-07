@@ -18,6 +18,21 @@
 - Windows 上安全创建 Telethon session，并采用 `%LOCALAPPDATA%\DSHTargetBot\data\telethon`
   前缀；首次交互登录后，后续常驻运行必须能非交互复用该 session。
 
+在仓库根目录先执行 `code\windows-runtime.ps1 init`，并在当前 PowerShell 会话
+设置 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`（需要代理时设置 `TELEGRAM_PROXY`）。
+当前 Windows 包装入口只有 `init`、`start`、`stop`、`status` 四个命令。首次授权
+应在前台运行实际 resident runtime，让 Telethon 完成交互登录：
+
+```powershell
+py -3 code\telethon_runtime.py run --config "$env:LOCALAPPDATA\DSHTargetBot\config.json"
+```
+
+该命令会使用进程环境中的 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH` 和可选
+`TELEGRAM_PROXY`，在终端询问手机号、验证码及二步验证密码；凭据不会写入配置。
+授权后该前台进程会立即执行群扫描并处理运营消息；确认 session 已保存后，可用
+`Ctrl+C` 结束前台进程，再通过 `code\windows-runtime.ps1` 执行后续 `start`、
+`status`、`stop`。不要把 `run` 与旧 collector 的定时启动混用。
+
 ## Analysis pipeline 分支接口
 
 - 提供可由 resident runtime 的单轮扫描直接调用的分析函数；由同一个 runtime 定时
@@ -35,5 +50,18 @@
 4. 运营私聊 `NewMessage` 事件和历史 catch-up 由同一 resident runtime 处理；回复仍走现有幂等 outbox。
 5. `stop` 委托 resident runtime 写入协作停止请求；runtime 清理 PID、锁与 stop 标记。
 6. `status` 委托 resident runtime 报告进程和配置状态；不得读取 DSH Web 私有存储。
+
+## 离线验收
+
+不连接 Telegram 的配置与进程入口联调可运行：
+
+```powershell
+cd code
+py -3 -m unittest -v test_windows_runtime.py test_windows_runtime_integration.py
+py -3 -m unittest -v test_telethon_runtime.py
+```
+
+集成测试只验证 Windows 生成的配置能被 resident runtime 解析，并能完成
+`status`/`stop`；它不会输入凭据、建立 Telegram 连接或调用 DSH 会话 API。
 
 DSH 会话 API 不是上述 runner 接口的一部分；其可用性见 [README-dsh.md](README-dsh.md)。
