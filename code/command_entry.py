@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from notify_round import DEFAULT_LIMIT, FIT_LIMITS, TAIL_CLOCK, beijing, clean
 from review_notify import NotificationOutbox
@@ -55,7 +55,10 @@ MAX_REPLY = 3800
 MAX_COMMAND_LEN = 200
 MAX_ITEMS = 8
 
-CST = ZoneInfo("Asia/Shanghai")
+try:
+    CST = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:  # Windows deployments may not ship the IANA database.
+    CST = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
 
 
 # --------------------------------------------------------------------------- intent
@@ -174,6 +177,12 @@ class CommandStore:
 
     def close(self):
         self.db.close()
+
+    def has_incoming(self, peer: str, message_id: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM command_audit WHERE peer=? AND message_id=? AND direction='incoming'",
+            (str(peer), str(message_id)),
+        ).fetchone() is not None
 
     def record_incoming(self, peer: str, message_id: str, intent: str, allowed: bool, reason: str, text: str) -> bool:
         """Insert one audit row per incoming message; False when it was already handled."""
@@ -870,7 +879,6 @@ def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: b
     """Send queued replies to the verified peer only. Never retries `unknown`."""
     import asyncio
 
-    from send_once import identity_ok, goto_chat, open_page, send_text
 
     box = NotificationOutbox(outbox)
     out = []
@@ -888,6 +896,7 @@ def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: b
                 item["preview"] = (row["payload"] or "")[:200]
                 out.append(item)
                 continue
+            from send_once import identity_ok, goto_chat, open_page, send_text
             state = asyncio.run(goto_chat(cdp, ALLOWED_USERNAME, ALLOWED_PEER, ALLOWED_NAME))
             ok, why = identity_ok(state, ALLOWED_USERNAME, ALLOWED_PEER, ALLOWED_NAME)
             if not ok:
