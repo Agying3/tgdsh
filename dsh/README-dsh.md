@@ -48,3 +48,7 @@
 在实际 DSH 运行主机取得对应版本的安装包/源码或官方 API 文档，并在服务运行时
 对其已记录的会话接口做只读验证。此 Windows 运行器不猜测路由、不读取 Web GUI
 内部存储，也不把模型 provider 的 OpenAI 兼容端点误称为会话 API。
+
+## Windows npm 包证据（2026-12-07）
+
+本机用户私有 npm 安装已核实 @deepseek-ai/dsh@0.2.2-rc.5，CLI 入口为 lib/bin.js。sdk help 明确是 stdio JSON-RPC server；包内也有 @deepseek-ai/dsh-api-session-controller，文档描述 API Gateway 下的 Session lifecycle/history Remote namespace。包内组件存在不证明本项目已有可用 transport。当前 Python runtime 没有 DSH JSON-RPC/Gateway client，所以 dsh_review 仍明确 unavailable。部署细节见 WINDOWS-DSH-NPM.md。
