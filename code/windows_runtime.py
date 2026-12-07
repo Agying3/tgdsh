@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Windows user-scoped launcher for the existing read-only Telethon observer."""
+"""Windows user-scoped lifecycle entry for the resident Telethon runtime."""
 from __future__ import annotations
 
 import argparse
@@ -14,23 +14,30 @@ APP_NAME = "DSHTargetBot"
 ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / APP_NAME
 CONFIG = ROOT / "config.json"
 DATA = ROOT / "data"
-PID = ROOT / "worker.pid"
-STOP = ROOT / "worker.stop"
-LOG = ROOT / "worker.log"
-LOCK = ROOT / "worker.lock"
+PID = ROOT / "runtime.pid"
+STOP = ROOT / "runtime.stop"
+LOG = ROOT / "runtime.log"
+LOCK = ROOT / "runtime.lock"
 DEFAULTS = {
-    "interval_seconds": 300,
+    "root": str(ROOT),
+    "interval_seconds": 1020,
     "scan_limit": 200,
-    "workers": 4,
     "groups_file": str(CODE / "groups.json"),
     "database": str(DATA / "telegram-observation.sqlite3"),
+    "audit_database": str(DATA / "command-entry.sqlite3"),
+    "outbox": str(DATA / "private-notify.sqlite3"),
+    "state_database": str(DATA / "runtime-state.sqlite3"),
     "session": str(DATA / "telethon"),
-    "capture_dir": str(DATA / "captures"),
+    "lock_file": str(ROOT / "runtime.lock"),
+    "pid_file": str(ROOT / "runtime.pid"),
+    "stop_file": str(ROOT / "runtime.stop"),
 }
+RUNTIME_SCRIPT = CODE / "telethon_runtime.py"
+
+
 def ensure_private_dirs() -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
     DATA.mkdir(parents=True, exist_ok=True)
-    Path(DEFAULTS["capture_dir"]).mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         for path in (ROOT, DATA):
             subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r",
@@ -42,7 +49,7 @@ def load_config() -> dict:
     if not CONFIG.exists():
         raise FileNotFoundError(f"Configuration missing; run: {sys.executable} {__file__} init")
     config = DEFAULTS | json.loads(CONFIG.read_text(encoding="utf-8"))
-    for key in ("interval_seconds", "scan_limit", "workers"):
+    for key in ("interval_seconds", "scan_limit"):
         if not isinstance(config[key], int) or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
     return config
@@ -95,17 +102,22 @@ def read_pid() -> int | None:
 def start() -> int:
     ensure_private_dirs()
     load_config()
-    print("Windows runtime unavailable: collector and observer require platform-compatible "
-          "locking and user-data paths; integrate the runtime and pipeline branches first.",
-          file=sys.stderr)
-    return 2
+    if not RUNTIME_SCRIPT.exists():
+        print(f"Resident Telethon runtime is not integrated: {RUNTIME_SCRIPT}", file=sys.stderr)
+        return 2
+    return subprocess.run([sys.executable, str(RUNTIME_SCRIPT), "start", "--config", str(CONFIG)],
+                          cwd=CODE, check=False).returncode
 
 
 def status() -> int:
+    if RUNTIME_SCRIPT.exists():
+        return subprocess.run([sys.executable, str(RUNTIME_SCRIPT), "status", "--config", str(CONFIG)],
+                              cwd=CODE, check=False).returncode
     pid = read_pid()
     config_exists = CONFIG.exists()
     configured = load_config() if config_exists else DEFAULTS
     result = {"configured": config_exists, "running": process_alive(pid), "pid": pid,
+              "resident_runtime_available": False,
               "config": str(CONFIG), "data_dir": str(DATA), "database": configured["database"],
               "session": configured["session"], "log": str(LOG)}
     if LOG.exists():
@@ -115,8 +127,11 @@ def status() -> int:
 
 
 def stop() -> int:
-    print("No Windows worker is available to stop; integration is required.", file=sys.stderr)
-    return 2
+    if not RUNTIME_SCRIPT.exists():
+        print(f"Resident Telethon runtime is not integrated: {RUNTIME_SCRIPT}", file=sys.stderr)
+        return 2
+    return subprocess.run([sys.executable, str(RUNTIME_SCRIPT), "stop", "--config", str(CONFIG)],
+                          cwd=CODE, check=False).returncode
 
 
 def main() -> int:

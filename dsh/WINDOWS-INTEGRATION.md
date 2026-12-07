@@ -2,8 +2,8 @@
 
 分支：`feature/windows-foundation`。本文给 `feature/telegram-runtime` 与
 `feature/analysis-pipeline` 的合并集成使用。当前代码只实现 `%LOCALAPPDATA%\DSHTargetBot`
-配置/数据目录、`init` 与 `status`；运行器 `start`/`stop` 保守返回退出码 2，直到下列
-接口接入。
+配置/数据目录，并将 `start`/`stop`/`status` 委托给同一进程的 `telethon_runtime.py`。
+在 Telegram runtime 尚未合入本分支时，入口返回退出码 2 并指出缺失文件。
 
 ## Telegram runtime 分支需提供
 
@@ -28,11 +28,10 @@
 ## Runner 接线顺序
 
 1. 读取用户目录配置并确认 Telethon session 已授权；首次授权由用户在前台执行一次。
-2. 获取 Windows 单实例锁并记录可验证的进程身份。
-3. collector 输出到用户目录临时 JSONL，传入同一个 `--db`、groups 与 session 路径。
-4. collector 退出码为 0 或 1 时处理有效捕获；2 时停止本轮并报告配置/启动错误。
-5. 将捕获交给 observer，并传入相同 `--db` 与私有 `--state-dir`。
-6. `stop` 写入协作停止请求；每轮/等待阶段检查它，退出时清理 PID、锁与 stop 标记。
-7. `status` 报告存活状态、数据库/session/data 路径和日志尾部；不得读取 DSH Web 私有存储。
+2. 调用常驻 `telethon_runtime.py start --config <用户目录 config.json>`；不得定期启动旧 collector。
+3. resident runtime 自己持有 Windows 单实例锁、复用一个 Telethon client，并以 `interval_seconds=1020` 扫描。
+4. 运营私聊 `NewMessage` 事件与历史 catch-up 由 resident runtime 处理，回复仍走现有幂等 outbox。
+5. `stop` 委托 resident runtime 写入协作停止请求；runtime 清理 PID、锁与 stop 标记。
+6. `status` 委托 resident runtime 报告进程和配置状态；不得读取 DSH Web 私有存储。
 
 DSH 会话 API 不是上述 runner 接口的一部分；其可用性见 [README-dsh.md](README-dsh.md)。
