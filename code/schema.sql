@@ -131,3 +131,19 @@ CREATE TABLE llm_reviews (
     reason TEXT NOT NULL, evidence TEXT NOT NULL, reviewer TEXT NOT NULL,
     reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ccmax_fit TEXT,
     PRIMARY KEY(group_peer, message_id, sender_peer));
+
+CREATE TABLE review_queue (
+    group_peer TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sender_peer TEXT NOT NULL,
+    purchase_intent_score REAL NOT NULL CHECK(purchase_intent_score > 0.5 AND purchase_intent_score <= 1),
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','running','completed')) DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(group_peer, message_id, sender_peer)
+);
+CREATE INDEX idx_review_queue_pending
+    ON review_queue(status, purchase_intent_score DESC, created_at);
