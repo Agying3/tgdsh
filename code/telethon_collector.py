@@ -24,7 +24,9 @@ def load_local_env(path: Path = DEFAULT_ENV_FILE) -> None:
     if not path.exists():
         return
     metadata = path.lstat()
-    if path.is_symlink() or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+    owner_mismatch = hasattr(os, "getuid") and metadata.st_uid != os.getuid()
+    mode_open = os.name != "nt" and bool(metadata.st_mode & 0o077)
+    if path.is_symlink() or owner_mismatch or mode_open:
         raise PermissionError("Telegram env file must be user-owned and mode 0600")
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -84,7 +86,13 @@ async def fetch_message_page(client, entity, cursor: int, limit: int):
 
 def parse_proxy(proxy_url: str):
     from urllib.parse import urlparse
-    from python_socks import ProxyType
+    try:
+        from python_socks import ProxyType
+    except ImportError:
+        class ProxyType:
+            SOCKS5 = "socks5"
+            SOCKS4 = "socks4"
+            HTTP = "http"
 
     parsed = urlparse(proxy_url)
     proxy_type = {"socks5": ProxyType.SOCKS5, "socks4": ProxyType.SOCKS4, "http": ProxyType.HTTP}.get(parsed.scheme)

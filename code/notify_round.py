@@ -25,10 +25,16 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import review_notify
-from web_collector import DEFAULT_CDP, Browser, with_reconnect
+
+DEFAULT_CDP = "http://127.0.0.1:9333"
+try:
+    from web_collector import Browser, with_reconnect
+except ImportError:  # Telethon runtime does not require the retired Web collector.
+    Browser = None
+    with_reconnect = None
 
 OUTBOX = "private-notify.sqlite3"
 SEARCH_ROWS = r"""JSON.stringify([...document.querySelectorAll('a.rp, .chatlist-chat')]
@@ -44,6 +50,8 @@ SEARCH_ROWS = r"""JSON.stringify([...document.querySelectorAll('a.rp, .chatlist-
 
 def verify(destination: str, cdp: str) -> dict:
     """Return the peer proven by the search row; never opens the private chat."""
+    if Browser is None or with_reconnect is None:
+        raise RuntimeError("Telegram Web dependencies are not installed")
     handle = destination.lstrip("@")
 
     async def run() -> dict:
@@ -95,7 +103,11 @@ def beijing(stamp: str) -> str:
         return stamp or ""
     if value.tzinfo is None:
         return stamp
-    return value.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M (+08:00)")
+    try:
+        zone = ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        zone = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
+    return value.astimezone(zone).strftime("%Y-%m-%d %H:%M (+08:00)")
 
 
 PUA = re.compile(r"[\ue000-\uf8ff\u200b-\u200f\u202a-\u202e]")

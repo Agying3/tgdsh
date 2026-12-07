@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 from pathlib import Path
+
+if os.name != "nt":
+    import fcntl
 
 LOCK_PATH = Path(os.environ.get("TELEGRAM_OBSERVER_LOCK", "/tmp/telegram-observer.lock"))
 
 
 @contextlib.contextmanager
 def runtime_lock():
+    if os.name == "nt":
+        LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        except FileExistsError as exc:
+            raise RuntimeError(f"another observer run holds {LOCK_PATH}") from exc
+        try:
+            yield
+        finally:
+            os.close(fd)
+            LOCK_PATH.unlink(missing_ok=True)
+        return
     inherited = os.environ.get("TELEGRAM_OBSERVER_LOCK_FD")
     if inherited and inherited.isdigit():
         fd = int(inherited)
