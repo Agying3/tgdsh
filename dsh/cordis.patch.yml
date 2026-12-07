@@ -1,0 +1,86 @@
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: 3082
+- id: connection
+  config:
+    recovery:
+      generationReadyWarnMs: 10000
+      generationReadyTimeoutMs: 60000
+    trustedHosts:
+      - 3080-agrdjjdl5qzcofuye6jvwamb3e.instabox.tech
+      - localhost
+      - 127.0.0.1
+      - localhost:3180
+      - 127.0.0.1:3180
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      tccxy2:
+        displayName: 高崽2(国模)
+        apiKeyEnv: TCCXY2_API_KEY
+        api: openai-completions
+        baseURL: https://api.tccxy.top/v1
+        maxRequestImageBytes: 2097152
+        requestImageMaxBytes: 524288
+        requestImagePixelBudget: 1048576
+        models:
+          - id: deepseek-v4.1-flash
+            name: deepseek-v4.1-flash
+            input: [ text, image ]
+            reasoningEfforts: { low: low, high: high, max: max }
+            compat: { supportsDeveloperRole: false }
+      gzgm:
+        displayName: 高崽国模
+        apiKeyEnv: GZGM_API_KEY
+        api: openai-completions
+        baseURL: https://api.tccxy.top/v1
+        maxRequestImageBytes: 2097152
+        requestImageMaxBytes: 524288
+        requestImagePixelBudget: 1048576
+        models:
+          - id: glm-5.3
+            name: glm-5.3
+            input: [ text, image ]
+            reasoningEfforts: { low: low, high: high, max: max }
+            compat: { supportsDeveloperRole: false }
+          - id: kimi-k3
+            name: kimi-k3
+            input: [ text, image ]
+            reasoningEfforts: { low: low, high: high, max: max }
+            compat: { supportsDeveloperRole: false }
+      gpt:
+        displayName: 服务器 GPT
+        apiKeyEnv: GPT_API_KEY
+        api: openai-responses
+        baseURL: https://8787-agqynrdun6eh7bgozk6uop77h4.instabox.tech/v1
+        maxRequestImageBytes: 2097152
+        requestImageMaxBytes: 524288
+        requestImagePixelBudget: 1048576
+        models:
+          - id: gpt-6.1-terra
+            name: GPT-6.1 Terra
+            input: [ text, image ]
+            reasoningEfforts: { low: low, medium: medium, high: high, xhigh: xhigh, max: max }
+            compat: { chatTemplateKwargs: {}, chatTemplateArgs: {} }
+      gpp:
+        apiKeyEnv: GPP_API_KEY
+        api: openai-responses
+        baseURL: https://api.tccxy.top/v1
+        models:
+          - id: gpt-6.1-terra
+            name: gpt-6.1-terra
+          - id: gpt-6.2-astra
+            name: gpt-6.2-astra
+          - id: gpt-6.2-sol
+            name: gpt-6.2-sol
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: tccxy2
+    model: deepseek-v4.1-flash
+- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 2026-09-28.1

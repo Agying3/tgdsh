@@ -1,0 +1,113 @@
+{
+ "groups": [
+  {
+   "peer": "-3701256344",
+   "name": "老狗Ai加油站广",
+   "enabled": false
+  },
+  {
+   "peer": "-4490423099",
+   "name": "Ai资源交流群",
+   "enabled": true
+  },
+  {
+   "peer": "-3664182141",
+   "name": "AI资源交流共享",
+   "enabled": false
+  },
+  {
+   "peer": "-3766895373",
+   "name": "Seedance AI Video Model - sd 视频模型 API MAGI2",
+   "enabled": true
+  },
+  {
+   "peer": "-3764932259",
+   "name": "神鸡营 广 | 有骗子冒充我",
+   "enabled": false
+  },
+  {
+   "peer": "-4369197184",
+   "name": "AI Token 中转站 · API额度供需交易 | 不禁广告 | GPT Claude Gemini OpenAI 官Key 上Key AWS 收出对接",
+   "enabled": true
+  },
+  {
+   "peer": "-2957384858",
+   "name": "CLIProxyAPI交流群",
+   "enabled": false
+  },
+  {
+   "peer": "-3888422704",
+   "name": "Claude Code中文社区",
+   "enabled": true
+  },
+  {
+   "peer": "-4369197184",
+   "name": "AI Token 中转站 · API额度供需交易 | 不禁广告 | GPT Claude Gemini OpenAI 官Key 上Key AWS 收出对接",
+   "enabled": true
+  },
+  {
+   "peer": "-4339727576",
+   "name": "飞轮海-CC Max 0.7接下游",
+   "enabled": true
+  },
+  {
+   "peer": "-4273536339",
+   "name": "claude|AWS|az gpt|oai|key源头资源AI交流群",
+   "enabled": true
+  }
+ ],
+ "disabled": {
+  "-2957384858": {
+   "name": "CLIProxyAPI交流群",
+   "reason": "not_group_or_private"
+  },
+  "-3664182141": {
+   "name": "AI资源交流共享",
+   "reason": "row_not_found"
+  },
+  "-3701256344": {
+   "name": "老狗Ai加油站广",
+   "reason": "row_not_found"
+  },
+  "-3764932259": {
+   "name": "神鸡营 广 | 有骗子冒充我",
+   "reason": "row_not_found"
+  },
+  "7378507277": {
+   "name": "圡泬",
+   "reason": "not_group_or_private"
+  },
+  "777000": {
+   "name": "Telegram",
+   "reason": "not_group_or_private"
+  },
+  "6082233325": {
+   "name": ".",
+   "reason": "not_group_or_private"
+  },
+  "7184614554": {
+   "name": "Wang Chen",
+   "reason": "not_group_or_private"
+  },
+  "7034141775": {
+   "name": "检测通报￴ﾠ\n",
+   "reason": "not_group_or_private"
+  },
+  "7341545617": {
+   "name": "kineticrouter\n",
+   "reason": "not_group_or_private"
+  },
+  "7776011979": {
+   "name": "Medelyn eshton",
+   "reason": "not_group_or_private"
+  },
+  "8203445532": {
+   "name": "Gemini源头中转",
+   "reason": "not_group_or_private"
+  },
+  "8509781103": {
+   "name": "美佳支付-三泰",
+   "reason": "not_group_or_private"
+  }
+ }
+}
