@@ -2,6 +2,12 @@
 
 本文只记录本机已安装的 @deepseek-ai/dsh@0.2.2-rc.5 包和 Windows 部署边界。安装目录、DSH_HOME、profile、session、日志和 API key 都属于当前 Windows 用户私有数据，不提交到仓库。
 
+## 当前 adapter 状态（2026-12-07）
+
+文档后面的“未实现 transport”结论反映 adapter 开发前的检查结果，现已部分过时。开发分支 `feature/telegram-runtime` 新增了 `code/dsh_npm_adapter.py`：通过 SDK profile 的 stdio JSON-RPC 启动 npm DSH，复用 `telegram-review` session，校验结构化复核结果，并保留候选前后文。该 adapter 的 13 项离线测试曾通过。
+
+这不代表线上 DSH 调用已经验收：没有执行真实模型请求，尚未确认用户配置的 provider 凭据、登录状态或真实 session 握手。且常驻运行器仍未合入主分支，须查看[当前实现与验收状态](../docs/实现与验收状态.md)。
+
 ## 已核实的包
 
 - 包版本：@deepseek-ai/dsh@0.2.2-rc.5
@@ -66,4 +72,4 @@ Web 和后续 SDK adapter 必须使用同一个 DSH_HOME，SDK 启动也要显�
 
 本机 --profile sdk --help 证明 sdk profile 是 stdio JSON-RPC server。已安装包还含 @deepseek-ai/dsh-api-session-controller；该包内 README 描述 Host ctx.sessionController、Client session Remote namespace 和 API Gateway 的 Session lifecycle/history 方法。这属于包内组件证据，不等同于本项目存在可用 DSH transport。
 
-未执行模型请求或有效 session 的 headless 任务；没有验证 provider credentials，也没有验证 SDK JSON-RPC 握手。--dump-config-schema 当前退出码为 1，并报告 Loader tree carrier 错误，所以不能声称完整 schema/profile 已通过启动验证。当前 Python 运行时没有 DSH JSON-RPC/Gateway client，主机也没有已核实的运行中 DSH 服务地址；code/dsh_review.py 继续 fail-closed 并保留 pending。需先实现并验证 transport、认证与请求/响应协议，不得猜 HTTP 路由。
+未执行模型请求或有效 session 的 headless 任务；没有验证 provider credentials，也没有验证真实部署下的 SDK JSON-RPC 握手。`--dump-config-schema` 检查曾以退出码 1 失败并报告 Loader tree carrier 错误，因此不能据此声称所有 profile/schema 检查通过。当前 adapter 走 SDK stdio JSON-RPC，不使用猜测的 HTTP 路由；实际运行仍须验证认证、请求/响应和复核结果。
