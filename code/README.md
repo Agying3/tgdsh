@@ -2,6 +2,40 @@
 
 Read-only public-group collection for Claude/CCmax/API procurement signals. The collector does not open private chats or send messages.
 
+## Windows user runtime
+
+The Windows entry point currently provides configuration and status only. `start` and `stop`
+return exit code 2 until the runtime and pipeline branches provide Windows-compatible
+locking and user-data paths. It does not start DSH or access a DSH conversation/session API.
+
+```powershell
+cd code
+.\windows-runtime.ps1 init
+$env:TELEGRAM_API_ID = 'your-api-id'
+$env:TELEGRAM_API_HASH = 'your-api-hash'
+# Set model keys only when the corresponding classifier/reviewer is configured.
+$env:TYPESAFE_API_KEY = 'your-typesafe-key'
+.\windows-runtime.ps1 start
+.\windows-runtime.ps1 status
+.\windows-runtime.ps1 stop
+```
+
+`init` creates `%LOCALAPPDATA%\DSHTargetBot\config.json`; on Windows it removes inherited
+ACL entries and grants the current account access to the app directory. The default
+database, Telethon session, temporary captures, process marker, stop marker, and log live
+under `%LOCALAPPDATA%\DSHTargetBot\data` or its parent, never in the checkout. Credentials
+will be read from the process environment and are not written by `init`. The session file is an
+account credential; protect and back it up accordingly.
+`config.json` may be edited to change the scan interval, group file, message limit, and
+worker count; these values are reserved for integration and do not yet launch a worker.
+Do not point runtime paths into the repository. The Telegram runtime needs Windows-safe
+locking, configuration and session permissions, and a noninteractive authorized-session
+startup. The analysis pipeline needs explicit output/state/audit paths under the user data
+directory. The eventual runner must coordinate a single instance, propagate collector and
+observer failures, and implement cooperative stop and reliable process identity.
+
+Offline Windows runtime tests: `python -m unittest -v test_windows_runtime.py`.
+
 ## Components
 
 - `telethon_collector.py`: resolves configured public usernames, verifies peer IDs, reads the newest messages, and prints the existing JSONL protocol.
