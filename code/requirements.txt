@@ -1,2 +1,3 @@
 Telethon==1.46.0
 python-socks[asyncio]>=3.2,<4
+websockets>=12,<16

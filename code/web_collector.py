@@ -19,7 +19,10 @@ import sys
 import urllib.request
 from pathlib import Path
 
-import websockets
+try:
+    import websockets
+except ImportError:
+    websockets = None
 
 from telegram_store import TelegramStore
 
@@ -73,6 +76,8 @@ class Browser:
         self.seq = 0
 
     async def __aenter__(self):
+        if websockets is None:
+            raise RuntimeError("websockets dependency is required for Telegram Web CDP")
         pages = json.load(urllib.request.urlopen(f"{self.cdp}/json/list", timeout=10))
         page = next(p for p in pages if p.get("type") == "page" and "web.telegram.org" in p.get("url", ""))
         self.ws = await websockets.connect(page["webSocketDebuggerUrl"], origin=None, max_size=40_000_000)
@@ -107,9 +112,11 @@ class Browser:
         (no row/nothing clickable), not_group_or_private (opened a private chat or bot).
         """
         peer = str(expected_peer)
+        if not peer.startswith('-') or not peer[1:].isdigit():
+            return False, "not_group_or_private"
         opened = await self._open_via_folder(peer)
         if not opened:
-            opened = await self._open_via_search(needle)
+            opened = await self._open_via_search(needle, peer)
         if not opened:
             return False, "row_not_found"
         state = json.loads(await self.js(EXTRACT))
@@ -141,7 +148,7 @@ class Browser:
         return True
 
     async def _open_via_folder(self, peer: str) -> bool:
-        if not await self._click_folder():
+        if not await self._click_folder(getattr(self, "folder_name", "groups")):
             return False
         for _ in range(3):
             points = await self.js(
@@ -166,21 +173,29 @@ class Browser:
                 if any(peer_matches(m.get("peer"), peer) for m in state.get("messages") or []):
                     return True
                 await asyncio.sleep(0.5)
-        return True
+        return False
 
-    async def _open_via_search(self, needle: str) -> bool:
-        await self.js(
-            "(() => {const i = document.querySelector('.input-search-input');"
-            " if (i) { i.focus(); i.value = ''; i.dispatchEvent(new Event('input', {bubbles: true})); } return 1;})()"
+    async def _open_via_search(self, needle: str, expected_peer: str = "") -> bool:
+        if not expected_peer.startswith('-') or not expected_peer[1:].isdigit():
+            return False
+        inserted = await self.js(
+            "(() => {const i = document.querySelector('.sidebar-left input.input-search-input');"
+            " if (!i || i.tagName !== 'INPUT' || i.type === 'password' || i.disabled || i.readOnly) return false;"
+            " const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;"
+            " set.call(i, %s); i.dispatchEvent(new Event('input', {bubbles: true})); return true;})()"
+            % json.dumps(needle)
         )
-        await self.call("Input.insertText", {"text": needle})
+        if inserted is not True:
+            return False
         await asyncio.sleep(2.0)
         box = await self.js(
-            "(() => { const needle = %s; const rows = [...document.querySelectorAll('a.rp, .chatlist-chat')];"
-            " const hit = rows.find(r => (r.innerText || '').includes(needle) && r.offsetParent !== null);"
+            "(() => { const needle = %s, want = %s; const rows = [...document.querySelectorAll('.sidebar-left a.rp, .sidebar-left .chatlist-chat')];"
+            " const norm = v => {v=String(v||'').replace(/^-/, '');if(v.startsWith('100')&&v.length>10)v=v.slice(3);return v.replace(/^0+/, '');};"
+            " const hit = rows.find(r => (r.innerText || '').includes(needle) && r.offsetParent !== null &&"
+            " norm(r.getAttribute('data-peer-id') || r.querySelector('[data-peer-id]')?.getAttribute('data-peer-id')) === want);"
             " if (!hit) return null; const r = hit.getBoundingClientRect();"
             " return {x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2)}; })()"
-            % json.dumps(needle))
+            % (json.dumps(needle), json.dumps(norm_peer(expected_peer))))
         if not box:
             return False
         for kind in ("mousePressed", "mouseReleased"):
@@ -211,17 +226,14 @@ def known_cursors(db_path: Path) -> dict[str, dict]:
     if not db_path.exists():
         return {}
     out: dict[str, dict] = {}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
-        try:
-            for peer, mid, when in conn.execute(
-                "SELECT group_peer, MAX(CAST(message_id AS INTEGER)), MAX(message_time) FROM messages GROUP BY group_peer"
-            ):
-                out[str(peer)] = {"max_mid": int(mid or 0), "last_time": when}
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return {}
+        for peer, mid, when in conn.execute(
+            "SELECT group_peer, MAX(CAST(message_id AS INTEGER)), MAX(message_time) FROM messages GROUP BY group_peer"
+        ):
+            out[str(peer)] = {"max_mid": int(mid or 0), "last_time": when}
+    finally:
+        conn.close()
     return out
 
 
@@ -231,19 +243,20 @@ async def with_reconnect(fn, attempts: int = 3):
     for attempt in range(attempts):
         try:
             return await fn()
-        except (websockets.ConnectionClosed, OSError, RuntimeError) as exc:
+        except ((websockets.ConnectionClosed if websockets else OSError), OSError, RuntimeError) as exc:
             last = exc
             if attempt + 1 < attempts:
                 await asyncio.sleep(1.5 * (attempt + 1))
     raise last
 
 
-async def collect(groups: list[dict], cdp: str, scroll_rounds: int, db_path: Path) -> tuple[list[dict], list[dict]]:
+async def collect(groups: list[dict], cdp: str, scroll_rounds: int, db_path: Path, folder_name: str = "groups") -> tuple[list[dict], list[dict]]:
     items: list[dict] = []
     report: list[dict] = []
     cursors = known_cursors(db_path)
     async with Browser(cdp) as br:
-        for g in groups[:MAX_GROUPS]:
+        br.folder_name = folder_name
+        for g in only_enabled(groups)[:MAX_GROUPS]:
             entry = {"handle": g.get("handle") or "", "peer": g["peer"], "name": g["name"]}
             known = cursors.get(g["peer"], {})
             try:
@@ -252,24 +265,43 @@ async def collect(groups: list[dict], cdp: str, scroll_rounds: int, db_path: Pat
                     entry.update(status="failed", detail=str(info)[:160])
                     report.append(entry)
                     continue
-                await with_reconnect(lambda: br.load_more(scroll_rounds))
-                state = await with_reconnect(br.messages)
-                msgs = [m for m in sorted(state["messages"], key=lambda x: int(x["mid"])) if m["ts"] and m["text"]]
-                if len(msgs) > MAX_PER_GROUP:
-                    print(f"truncated reason=per_group_limit kept={MAX_PER_GROUP} dropped={len(msgs)-MAX_PER_GROUP}"
-                          f" group={g['peer']}", file=sys.stderr)
-                    msgs = msgs[-MAX_PER_GROUP:]
+                collected = {}
+                cursor = known.get("max_mid", 0)
+                reached = not cursor
+                for page in range(max(0, scroll_rounds) + 1):
+                    state = await with_reconnect(br.messages)
+                    for message in state.get("messages", []):
+                        if message.get("mid") and not peer_matches(message.get("peer"), g["peer"]):
+                            raise ValueError("visible message peer missing or mismatched")
+                        if message.get("mid") and peer_matches(message.get("peer"), g["peer"]):
+                            mid = int(message["mid"])
+                            collected[mid] = message
+                            if cursor and mid <= cursor:
+                                reached = True
+                    if cursor and reached:
+                        break
+                    if page < max(0, scroll_rounds):
+                        await with_reconnect(lambda: br.load_more(1))
+                if not reached:
+                    entry.update(status="failed", gap_suspected=True, known_max_mid=cursor,
+                                 detail="stored cursor not reached within scroll limit; no messages saved")
+                    report.append(entry)
+                    continue
+                if any(mid > cursor and m.get("text") and not m.get("ts") for mid, m in collected.items()):
+                    raise ValueError("fresh text message has no timestamp")
+                msgs = [m for _, m in sorted(collected.items()) if m.get("ts") and m.get("text")]
+                fresh = [m for m in msgs if int(m["mid"]) > cursor]
+                duplicates = len(msgs) - len(fresh)
+                capacity = min(MAX_PER_GROUP, max(0, MAX_TOTAL - len(items)))
+                selected = fresh[:capacity]
                 fresh_mids = []
-                duplicates = 0
-                for m in msgs:
+                group_items = []
+                for m in selected:
                     mid = int(m["mid"])
-                    if mid <= known.get("max_mid", 0):
-                        duplicates += 1
-                        continue
                     fresh_mids.append(mid)
-                    items.append(
+                    group_items.append(
                         {
-                            "group_peer": str(m["peer"] or g["peer"]),
+                            "group_peer": str(g["peer"]),
                             "group_name": g["name"],
                             "message_id": str(m["mid"]),
                             "sender_peer": str(m["sender_peer"] or ""),
@@ -281,21 +313,21 @@ async def collect(groups: list[dict], cdp: str, scroll_rounds: int, db_path: Pat
                             "source_file": "telegram-web",
                         }
                     )
-                newest_mid = max((int(m["mid"]) for m in msgs), default=0)
-                gap = bool(known.get("max_mid")) and newest_mid < known["max_mid"]
-                status = "ok" if fresh_mids else ("stale_no_new" if msgs else "ok_empty")
+                newest_mid = max(fresh_mids, default=0)
+                status = ("ok" if fresh_mids else "ok_deferred" if fresh
+                          else "stale_no_new" if msgs else "ok_empty")
                 entry.update(
                     status=status,
                     header=state["header"][:120],
                     messages=len(fresh_mids),
                     duplicates=duplicates,
-                    newest=to_iso(max(int(m["ts"]) for m in msgs)) if msgs else None,
+                    newest=to_iso(max(int(m["ts"]) for m in selected)) if selected else None,
                     newest_mid=newest_mid or None,
                     known_max_mid=known.get("max_mid") or None,
-                    gap_suspected=gap,
+                    gap_suspected=False,
+                    remaining=len(fresh) - len(selected),
                 )
-                if gap:
-                    entry["detail"] = "newest visible message is older than the stored cursor; page may not have reached the latest"
+                items.extend(group_items)
             except Exception as exc:  # noqa: BLE001 - report, do not abort the round
                 entry.update(status="failed", detail=f"{type(exc).__name__}: {exc}"[:160])
             report.append(entry)
@@ -303,8 +335,7 @@ async def collect(groups: list[dict], cdp: str, scroll_rounds: int, db_path: Pat
 
 
 def only_enabled(groups: list[dict]) -> list[dict]:
-    on = [g for g in groups if g.get("enabled", True) is not False]
-    return on or groups
+    return [g for g in groups if g.get("enabled", True) is not False]
 
 
 def load_groups(path: Path) -> list[dict]:
@@ -321,8 +352,17 @@ def load_groups(path: Path) -> list[dict]:
         if str(peer) in seen:
             continue
         seen.add(str(peer))
-        out.append({"peer": str(peer), "handle": "@" + handle, "name": name, "search": g.get("search") or name})
+        out.append({"peer": str(peer), "handle": "@" + handle if handle else "", "name": name,
+                    "search": g.get("search") or name, "enabled": g.get("enabled", True)})
     return out
+
+
+def load_folder_name(path: Path) -> str:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    folder = data.get("folder", "groups")
+    if not isinstance(folder, str) or not folder.strip():
+        raise ValueError("folder must be a non-empty string")
+    return folder.strip()
 
 
 def to_rows(items: list[dict], report: list[dict]) -> list[dict]:
@@ -388,7 +428,9 @@ def main() -> int:
     ap.add_argument("--no-persist", dest="persist", action="store_false")
     args = ap.parse_args()
 
-    groups = only_enabled(load_groups(Path(args.groups)))
+    groups_path = Path(args.groups)
+    groups = only_enabled(load_groups(groups_path))
+    folder_name = load_folder_name(groups_path)
     if args.only:
         wanted = {x.lstrip("@") for x in args.only}
         groups = [g for g in groups if g["handle"].lstrip("@") in wanted or g["peer"] in wanted]
@@ -398,10 +440,7 @@ def main() -> int:
 
     if len(groups) > MAX_GROUPS:
         print(f"truncated reason=group_limit kept={MAX_GROUPS} dropped={len(groups)-MAX_GROUPS}", file=sys.stderr)
-    items, report = asyncio.run(collect(groups, args.cdp, args.scroll, Path(args.db)))
-    if len(items) > MAX_TOTAL:
-        print(f"truncated reason=round_limit kept={MAX_TOTAL} dropped={len(items)-MAX_TOTAL}", file=sys.stderr)
-        items = items[:MAX_TOTAL]
+    items, report = asyncio.run(collect(groups, args.cdp, args.scroll, Path(args.db), folder_name))
     rows = to_rows(items, report)
 
     stored = 0
