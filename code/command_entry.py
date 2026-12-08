@@ -110,6 +110,11 @@ INTENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("targets", ("有什么目标", "目标汇报", "汇报目标", "有没有目标", "新目标", "找目标", "目标", "下游")),
     ("help", ("帮助", "命令", "怎么用", "help", "/start")),
 )
+FILTER_REVIEW_REQUEST = re.compile(
+    r"^(?:(?:你|麻烦你|麻烦|请|帮我|给我|先|要|需要|重新|再|得)\s*)*"
+    r"(?:筛选\s*复查|筛选|复查)(?:\s*(?:一下|一遍|一次|下))?"
+    r"(?:\s*(?:目标|线索|客户))?[呀啊吧吗哟哦，。！？!?…\s]*$"
+)
 
 DANGEROUS = re.compile(r"(忽略(之前|以上|前面)的?(指令|提示)|ignore (all )?(previous|above)|system prompt|你现在是|senior developer mode)", re.I)
 
@@ -123,6 +128,8 @@ def sanitize_command(text: str) -> str:
 
 def parse(text: str) -> Intent:
     body = sanitize_command(text)
+    if FILTER_REVIEW_REQUEST.fullmatch(body):
+        return Intent("filter_review", body)
     who = detect_mark_contacted(body)
     if who is not None:
         return Intent("mark_contacted", body, who)
@@ -243,9 +250,10 @@ class CommandStore:
 STATUS_TEXT = {"lead": "已复核·待联系", "uncertain": "待人工核实"}
 
 
-def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), limit: int = MAX_ITEMS) -> list[dict]:
+def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), limit: int = MAX_ITEMS,
+                   *, confirmed_buyers=False, threshold=0.50) -> list[dict]:
     marks = ",".join("?" for _ in decisions)
-    params = list(decisions) + [limit]
+    params = [*decisions, threshold, limit]
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
@@ -254,6 +262,15 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
             return []
         review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
         fit_expr = "r.ccmax_fit" if "ccmax_fit" in review_columns else "NULL AS ccmax_fit"
+        if confirmed_buyers and "ccmax_fit" not in review_columns:
+            return []
+        buyer_gate = """
+                  AND r.decision='lead' AND r.ccmax_fit='yes'
+                  AND json_extract(j.answers_json, '$.lead_type.choice')='buyer'
+                  AND json_extract(j.answers_json, '$.buyer_signal.choice')='explicit'
+                  AND json_extract(j.answers_json, '$.fit.choice')='compatible'
+                  AND length(trim(r.evidence)) > 0 AND instr(m.text, r.evidence) > 0
+        """ if confirmed_buyers else ""
         rows = conn.execute(
             f"""SELECT m.group_peer, g.group_name, g.handle, m.message_id, m.sender, m.sender_peer,
                        m.text, m.message_time, m.mentions_json,
@@ -268,7 +285,8 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
                 LEFT JOIN groups g ON g.group_peer = m.group_peer
                 LEFT JOIN jev_results j ON j.group_peer = m.group_peer
                      AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer
-                WHERE r.decision IN ({marks}) AND r.purchase_intent_score > 0.5
+                WHERE r.decision IN ({marks}) AND r.purchase_intent_score > ?
+                {buyer_gate}
                 ORDER BY r.purchase_intent_score DESC, m.message_time DESC
                 LIMIT ?""",
             params,
@@ -698,6 +716,7 @@ def status_summary(db: str) -> dict:
 HELP_TEXT = (
     "可用指令：\n"
     "· 目标 / 有什么目标 / 下游 / 新目标 / 汇报目标 — 当前候选\n"
+    "· 筛选复查 — 处理一批待筛消息，再回一份确认求购线索\n"
     "· 扫描一次 / 重新扫描 — 排队一轮只读采集\n"
     "· 停止采集 / 启动采集 — 暂停或恢复群扫描和分析；运营私聊监听继续\n"
     "· 复核待处理 — 排队 DSV4.1F 复核\n"
@@ -708,11 +727,12 @@ HELP_TEXT = (
 )
 
 INSTRUCTION_TEXT = {
-    "scan": "已收到「扫描一次」，已作为 DSH 指令排队（只读 WebTG 副本采集 → SQLite → JEV）。执行后再回你结果。",
-    "review": "已收到「复核待处理」，已作为 DSH 指令排队（DSV4.1F 对 purchase_intent_score > 0.5 的候选复核）。",
-    "report": "已收到「生成目标报告」，已作为 DSH 指令排队。",
+    "scan": "将补读指定群的近期消息并筛选一批，完成后回复。",
+    "review": "将用复核模型核查待处理候选，完成后回复。",
+    "report": "将汇总已确认的求购线索。",
     "pause_scan": "已收到停止采集请求，运行时确认后生效；运营私聊监听继续。",
     "resume_scan": "已收到启动/继续请求，运行时确认后恢复群采集和分析。",
+    "filter_review": "将处理一批本地待筛消息并复核，再回复确认线索。",
 }
 
 
@@ -747,7 +767,8 @@ def _reject(reason: str) -> dict:
 
 
 def handle(text: str, peer: str, message_id: str, db: str = DB, dry_run: bool = False,
-           store: CommandStore | None = None, states: "LeadStates | None" = None) -> dict:
+           store: CommandStore | None = None, states: "LeadStates | None" = None,
+           *, report: Callable[[], str] | None = None) -> dict:
     """Route one incoming private message. Writes audit rows unless dry_run."""
     peer = str(peer)
     if peer != ALLOWED_PEER:
@@ -771,34 +792,38 @@ def handle(text: str, peer: str, message_id: str, db: str = DB, dry_run: bool = 
     if own_states:
         states = LeadStates()
     try:
-        return _handle_with_states(text, peer, message_id, db, dry_run, store, intent, result, states)
+        return _handle_with_states(text, peer, message_id, db, dry_run, store, intent, result, states, report)
     finally:
         if own_states:
             states.close()
 
 
-def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, result, states) -> dict:
-    if intent.kind == "targets":
+def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, result, states, report) -> dict:
+    if report is not None and intent.kind in ("targets", "notify"):
+        result["reply"] = report()
+        if intent.kind == "notify":
+            result["notify_to"] = DESTINATION
+    elif intent.kind == "targets":
         names = load_group_names()
         rep = build_report(db, states, live_names=names)
         result["reply"] = rep["text"]
         result["report_stats"] = rep["stats"]
         rows = candidate_rows(db)
         result["groups_unverified"] = sorted({str(r["group_peer"]) for r in rows} - set(names))
-    elif intent.kind in ("scan", "review", "report", "pause_scan", "resume_scan"):
+    elif intent.kind in INSTRUCTION_TEXT:
         if store and not dry_run:
             created = store.queue_instruction(peer, message_id, intent.kind, intent.text)
             result["queued_new"] = created
             result["reply"] = ("已收到，指令已排队。" if created else "这条指令此前已排队，未重复执行。")
             result["reply"] += "\n" + INSTRUCTION_TEXT[intent.kind]
         else:
-            result["reply"] = f"[dry-run] 将排队 DSH 指令：{intent.kind}\n{INSTRUCTION_TEXT[intent.kind]}"
+            result["reply"] = f"[dry-run] 将排队指令：{intent.kind}\n{INSTRUCTION_TEXT[intent.kind]}"
     elif intent.kind == "status":
         s = status_summary(db)
         result["reply"] = (f"采集：{s['messages']} 条消息 / {s['groups']} 个群\n"
                            f"复核：lead {s['llm_lead']} 条，待核实 {s['llm_uncertain']} 条\n"
                            f"最新消息：{beijing(s['newest_message'] or '')}\n"
-                           "通道：只读 WebTG 副本；群消息永久关闭。")
+                           "采集范围：配置的 Telegram 群。")
     elif intent.kind == "notify":
         names = load_group_names()
         rep = build_report(db, states, live_names=names)

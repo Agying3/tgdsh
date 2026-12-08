@@ -31,6 +31,7 @@ OPERATOR_RECOVERY_SECONDS = 300
 REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
 MAX_BATCH = 50
+REVIEW_SLICE = 5
 
 
 @dataclass
@@ -214,51 +215,6 @@ class ThresholdAdapter(DSHSessionAdapter):
         return self.adapter.review(candidate)
 
 
-def _enqueue_leads(database, outbox):
-    """Store the sender dedupe marker and outbox record in the same transaction."""
-    db = sqlite3.connect(database)
-    db.row_factory = sqlite3.Row
-    try:
-        rows = db.execute("""SELECT q.group_peer,q.message_id,q.sender_peer,m.sender,m.text,
-                   m.message_time,g.group_name,r.purchase_intent_score,r.decision,r.ccmax_fit,r.reason,r.evidence
-            FROM review_queue q JOIN llm_reviews r ON r.group_peer=q.group_peer
-             AND r.message_id=q.message_id AND r.sender_peer=q.sender_peer
-            JOIN messages m ON m.group_peer=q.group_peer AND m.message_id=q.message_id
-             AND m.sender_peer=q.sender_peer
-            LEFT JOIN groups g ON g.group_peer=q.group_peer
-            WHERE q.status='completed' AND r.decision='lead' AND r.ccmax_fit='yes'
-             AND r.purchase_intent_score>0.5 AND q.sender_peer GLOB '[0-9]*'
-            ORDER BY r.purchase_intent_score DESC""").fetchall()
-    finally:
-        db.close()
-    box = NotificationOutbox(str(outbox))
-    try:
-        box.db.execute("CREATE TABLE IF NOT EXISTS web_reported_senders(sender_peer TEXT PRIMARY KEY, message_id TEXT NOT NULL)")
-        created = 0
-        for row in rows:
-            peer = str(row["sender_peer"])
-            if not peer.isdecimal():
-                continue
-            key = f"lead:{row['group_peer']}:{row['message_id']}"
-            payload = (f"复核目标：{row['sender']}\n群名：{row['group_name'] or '(未记录)'}（{row['group_peer']}）\n"
-                       f"时间：{row['message_time'] or '(未记录)'} · 消息 {row['message_id']}\n"
-                       f"JEV purchase_intent_score：{row['purchase_intent_score']:.2f}\n"
-                       f"原文摘录：{row['text'][:1200]}\n复核结果：{row['decision']}\n"
-                       f"适配度：{row['ccmax_fit']}\n理由：{row['reason'][:500]}\n原文证据：{row['evidence'][:500]}")
-            box.db.execute("BEGIN IMMEDIATE")
-            try:
-                marker = box.db.execute("INSERT OR IGNORE INTO web_reported_senders VALUES(?,?)", (peer, key))
-                if marker.rowcount:
-                    created += int(box.enqueue(commands.DESTINATION, commands.LEAD_SCOPE, key, payload))
-                box.db.execute("COMMIT")
-            except BaseException:
-                box.db.execute("ROLLBACK")
-                raise
-        return created
-    finally:
-        box.close()
-
-
 class WebRuntime:
     def __init__(self, config, *, collector=None, jev=None, adapter=None, poll=None, flush=None):
         self.config = config
@@ -414,18 +370,16 @@ class WebRuntime:
             counts = queue.status()
         finally:
             queue.close(); conn.close()
-        notified = _enqueue_leads(self.config.database, self.config.outbox)
         return {"enqueued": added, "reviewed": sum(r.get("status") == "completed" for r in processed), "queue": counts,
-                "lead_notifications": notified, "flushed": len(self.flush_operator()) if self.operator_enabled else 0,
                 "review_error": review_error,
                 "review_adapter": "available" if getattr(self.adapter, "available", False) else "unavailable_unconfigured_or_unverified"}
 
-    def scan(self, *, collect_history=True, process=True):
+    def scan(self, *, collect_history=True, process=True, review_limit=MAX_BATCH):
         control = commands.CommandStore(str(self.config.audit))
         try:
             if control.scans_paused():
                 return {"paused": True, "stored": 0, "groups": 0, "queue": {"pending": 0},
-                        "lead_notifications": 0, "review_adapter": "not_run_paused"}
+                        "review_adapter": "not_run_paused"}
         finally:
             control.close()
         try:
@@ -465,20 +419,26 @@ class WebRuntime:
         result = {"stored": stored, "groups": len(report), "collector_error": collector_error,
                   "batch_size": len(pending)}
         if process:
-            result.update(self.review_pending(enqueue_candidates=True, limit=MAX_BATCH))
+            result.update(self.review_pending(enqueue_candidates=True, limit=review_limit))
         return result
 
     def report(self):
-        conn = sqlite3.connect(self.config.database)
-        try:
-            completed = {(str(g), str(m), str(s)) for g, m, s in conn.execute(
-                "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")}
-        finally:
-            conn.close()
-        rows = [r for r in commands.candidate_rows(str(self.config.database), limit=200)
-                if float(r.get("purchase_intent_score") or 0) > 0.5
-                and (str(r.get("group_peer")), str(r.get("message_id")), str(r.get("sender_peer"))) in completed]
-        return commands.render_targets(rows)
+        candidates = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=200,
+                                             confirmed_buyers=True, threshold=self.config.threshold)
+        rows = []
+        seen = set()
+        for row in candidates:
+            sender = str(row.get("sender_peer") or "")
+            if not sender.isdecimal() or sender in seen:
+                continue
+            seen.add(sender)
+            rows.append(row)
+            if len(rows) == commands.MAX_ITEMS:
+                break
+        if not rows:
+            return "当前没有确认符合条件的求购线索。"
+        names = {str(row["group_peer"]): row["group_name"] for row in rows if row.get("group_name")}
+        return commands.render_targets(rows, live_names=names, label="确认求购")
 
     def consume_instructions(self):
         store = commands.CommandStore(str(self.config.audit))
@@ -488,7 +448,7 @@ class WebRuntime:
             entries = store.db.execute("SELECT id,peer,message_id,intent FROM pending_instructions WHERE status='queued' ORDER BY id").fetchall()
             for entry in entries:
                 ident, peer, mid, intent = entry
-                if str(peer) != commands.ALLOWED_PEER or intent not in ("scan", "review", "report", "pause_scan", "resume_scan"):
+                if str(peer) != commands.ALLOWED_PEER or intent not in commands.INSTRUCTION_TEXT:
                     store.db.execute("UPDATE pending_instructions SET status='failed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
                     store.db.commit()
                     continue
@@ -519,6 +479,14 @@ class WebRuntime:
                     elif intent == "review":
                         data = self.review_pending()
                         result = f"复核处理 {data['reviewed']} 条，待复核 {data['queue']['pending']} 条；复核模型 {data['review_adapter']}。"
+                    elif intent == "filter_review":
+                        if paused:
+                            result = "群消息筛选已暂停。\n" + self.report()
+                        else:
+                            data = self.scan(collect_history=False, review_limit=REVIEW_SLICE)
+                            scanned = True
+                            result = (f"本轮初筛 {data['batch_size']} 条，复核完成 {data['reviewed']} 条，"
+                                      f"待复核 {data['queue']['pending']} 条。\n\n" + self.report())
                     else:
                         result = self.report()
                     box = NotificationOutbox(self.config.outbox)
@@ -620,12 +588,10 @@ class WebRuntime:
                     message_id = str(message["id"])
                     if text:
                         result = commands.handle(text, commands.ALLOWED_PEER, message_id,
-                                                 str(self.config.database), False, store)
+                                                 str(self.config.database), False, store, report=self.report)
                         result["message_id"] = message_id
                         results.append(result)
-                        if commands.should_ack(result):
-                            commands.queue_ack(message_id, outbox=str(self.config.outbox))
-                        if result.get("reply"):
+                        if result.get("first_time") and result.get("reply") and result.get("intent") != "filter_review":
                             commands.queue_reply(store, message_id, result["reply"], outbox=str(self.config.outbox))
                 last_id = int(message["id"])
                 store.db.execute(
@@ -670,15 +636,17 @@ class WebRuntime:
         box = NotificationOutbox(str(self.config.outbox))
         flushed = []
         try:
-            marks = ",".join("?" for _ in commands.SENDABLE_SCOPES)
+            # {意图：继续本地筛选，私聊只出指令回复；历史自动汇报队列保留供核对。}
             rows = list(box.db.execute(
-                f"SELECT group_peer,message_id FROM private_notification_outbox "
-                f"WHERE destination=? AND group_peer IN ({marks}) AND status='pending' "
+                "SELECT group_peer,message_id FROM private_notification_outbox "
+                "WHERE destination=? AND group_peer=? AND status='pending' "
                 "ORDER BY created_at,rowid LIMIT 20",
-                (commands.DESTINATION, *commands.SENDABLE_SCOPES)))
+                (commands.DESTINATION, commands.REPLY_SCOPE)))
             if rows:
                 with self.telegram_access():
                     for row in rows:
+                        if self.config.stop.exists():
+                            break
                         delivered = box.send_one(
                             commands.DESTINATION, row["group_peer"], row["message_id"],
                             lambda _destination, payload: self._send_operator_message(payload))
@@ -687,6 +655,23 @@ class WebRuntime:
         finally:
             box.close()
         return flushed
+
+    def service_operator(self, state):
+        if not self.operator_enabled or self.config.stop.exists():
+            return
+        now = time.monotonic()
+        if (self.watcher is None or self.operator_activity.is_set()
+                or now >= self.next_operator_recovery):
+            self.operator_activity.clear()
+            result = self.poll_operator()
+            state["operator_identity_ok"] = bool(result.get("identity_ok"))
+            state["operator_identity_error"] = result.get("reason")
+            self.next_operator_recovery = time.monotonic() + OPERATOR_RECOVERY_SECONDS
+        sent = len(self.flush_operator()) if state.get("operator_identity_ok") else 0
+        controls = self.consume_instructions()
+        state["scans_paused"] = controls["paused"]
+        if state.get("operator_identity_ok"):
+            state["operator_sent"] = sent + len(self.flush_operator())
 
 
 def run(config, adapter=None):
@@ -697,7 +682,8 @@ def run(config, adapter=None):
         runtime = WebRuntime(config, adapter=adapter)
         config.stop.unlink(missing_ok=True)
         recovered = runtime.prepare()
-        next_poll = next_recovery = next_operator_recovery = time.monotonic()
+        next_poll = next_recovery = time.monotonic()
+        runtime.next_operator_recovery = next_poll
         next_review = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered, "review_adapter": "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))
@@ -706,9 +692,23 @@ def run(config, adapter=None):
             state["scans_paused"] = control.scans_paused()
         finally:
             control.close()
+        write_status(config, **state)
+        operator_activity = getattr(runtime, "operator_activity", None)
         while not config.stop.exists():
             now = time.monotonic()
-            if not state["scans_paused"]:
+            if now >= next_poll or (operator_activity is not None and operator_activity.is_set()):
+                next_poll = now + POLL_SECONDS
+                try:
+                    if hasattr(runtime, "service_operator"):
+                        runtime.service_operator(state)
+                    else:
+                        result = runtime.poll_operator()
+                        state["operator_identity_ok"] = bool(result.get("identity_ok"))
+                    state.pop("poll_error", None)
+                except Exception as exc:
+                    state["poll_error"] = type(exc).__name__
+                write_status(config, **state)
+            if not state["scans_paused"] and not config.stop.exists():
                 try:
                     if now >= next_recovery and hasattr(runtime, "telegram_access"):
                         next_recovery = now + RECOVERY_SECONDS
@@ -719,13 +719,13 @@ def run(config, adapter=None):
                             state.pop("watch_start_error", None)
                     delay = runtime.batch_delay()
                     if delay is not None and delay <= 0:
-                        state["scan"] = runtime.scan(collect_history=False)
+                        state["scan"] = runtime.scan(collect_history=False, review_limit=REVIEW_SLICE)
                         state["review_adapter"] = state["scan"].get("review_adapter", state["review_adapter"])
                         next_review = time.monotonic() + REVIEW_RETRY_SECONDS
                         state.pop("scan_error", None)
                     elif now >= next_review and hasattr(runtime, "review_pending"):
                         next_review = now + REVIEW_RETRY_SECONDS
-                        result = runtime.review_pending(enqueue_candidates=True)
+                        result = runtime.review_pending(enqueue_candidates=True, limit=REVIEW_SLICE)
                         state["review"] = result
                         state["review_adapter"] = result["review_adapter"]
                     state["watch_groups"] = dict(runtime.watch_status)
@@ -734,30 +734,6 @@ def run(config, adapter=None):
                     if getattr(runtime, "watcher", None) is None:
                         state["watch_started"] = False
                         state["watch_start_error"] = str(exc) if isinstance(exc, gotd_collector.TgCliProtocolError) else type(exc).__name__
-            if time.monotonic() >= next_poll:
-                next_poll = time.monotonic() + POLL_SECONDS
-                try:
-                    operator_activity = getattr(runtime, "operator_activity", None)
-                    poll_due = (operator_activity is None or getattr(runtime, "watcher", None) is None
-                                or operator_activity.is_set() or now >= next_operator_recovery)
-                    if poll_due:
-                        if operator_activity is not None:
-                            operator_activity.clear()
-                        result = runtime.poll_operator()
-                        state["operator_identity_ok"] = bool(result.get("identity_ok"))
-                        state["operator_identity_error"] = result.get("reason")
-                        next_operator_recovery = time.monotonic() + OPERATOR_RECOVERY_SECONDS
-                    control_result = runtime.consume_instructions() if runtime.operator_enabled else {"scanned": False, "paused": state["scans_paused"]}
-                    state["scans_paused"] = control_result["paused"]
-                    if state.get("operator_identity_ok") and runtime.operator_enabled:
-                        if hasattr(runtime, "flush_operator"):
-                            state["operator_sent"] = len(runtime.flush_operator())
-                        else:
-                            runtime.flush(config.cdp, str(config.outbox), send=True, dry_run=False)
-                    state.pop("poll_error", None)
-                except Exception as exc:
-                    state["poll_error"] = type(exc).__name__
-                write_status(config, **state)
             timeout = min(1.0, max(0.01, next_poll - time.monotonic()))
             if not state["scans_paused"]:
                 try:
