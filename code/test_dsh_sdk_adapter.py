@@ -1,5 +1,8 @@
 import json
 import tempfile
+import threading
+import time
+import io
 import unittest
 from pathlib import Path
 
@@ -7,11 +10,12 @@ from dsh_sdk_adapter import DshSdkAdapter, create_dsh_sdk_adapter
 
 
 class FakeTransport:
-    def __init__(self, complete=True, resume_error=False):
+    def __init__(self, complete=True, resume_error=False, resume_code="SESSION_NOT_FOUND"):
         self.calls = []
         self.events = []
         self.complete = complete
         self.resume_error = resume_error
+        self.resume_code = resume_code
 
     def request(self, method, params=None):
         self.calls.append((method, params))
@@ -19,7 +23,9 @@ class FakeTransport:
             return {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
         if method == "session/resume" and self.resume_error:
             from dsh_review import DSHUnavailable
-            raise DSHUnavailable("missing")
+            error = DSHUnavailable("resume rejected")
+            error.code = self.resume_code
+            raise error
         if method == "session/query":
             self.events.append({"method": "session.event", "params": {"sessionId": "telegram-review",
                 "event": {"type": "assistant/message", "data": {"message": {"content": [
@@ -56,6 +62,39 @@ class DshSdkAdapterTests(unittest.TestCase):
             self.assertEqual([method for method, _ in transport.calls],
                              ["initialize", "session/resume", "session/query", "session/wait"])
             adapter.close()
+
+    def test_non_missing_resume_error_fails_closed_without_query(self):
+        with tempfile.TemporaryDirectory() as td:
+            transport = FakeTransport(resume_error=True, resume_code="SESSION_ALREADY_EXISTS")
+            adapter = DshSdkAdapter(command=["dsh"], provider="p", model="m", workspace=td,
+                                    transport_factory=lambda: transport)
+            self.assertFalse(adapter.start())
+            self.assertFalse(adapter.available)
+            self.assertNotIn("session/query", [method for method, _ in transport.calls])
+
+    def test_stdio_timeout_closes_transport_and_rejects_later_requests(self):
+        release = threading.Event()
+        class BlockingStdout:
+            def readline(self):
+                release.wait(1)
+                return ""
+        class FakeProcess:
+            def __init__(self, *args, **kwargs):
+                self.stdin = io.StringIO()
+                self.stdout = BlockingStdout()
+                self.stderr = io.StringIO()
+                self.terminated = False
+            def terminate(self):
+                self.terminated = True
+                release.set()
+        from dsh_sdk_adapter import StdioJsonRpcTransport
+        transport = StdioJsonRpcTransport(["fake-dsh"], timeout=0.02, process_factory=FakeProcess)
+        from dsh_review import DSHUnavailable
+        with self.assertRaisesRegex(DSHUnavailable, "timeout"):
+            transport.request("initialize", {})
+        self.assertTrue(transport.process.terminated)
+        with self.assertRaisesRegex(DSHUnavailable, "closed"):
+            transport.request("initialize", {})
 
     def test_receipt_without_completed_turn_is_unavailable(self):
         with tempfile.TemporaryDirectory() as td:
