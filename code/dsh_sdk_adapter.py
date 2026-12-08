@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import threading
+import queue
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Mapping, Protocol, Sequence
@@ -44,9 +45,34 @@ class StdioJsonRpcTransport:
         self._next_id = 0
         self._events: Deque[dict[str, Any]] = deque()
         self._lock = threading.Lock()
+        self._failed = False
+
+    def _readline(self) -> str:
+        if self._failed:
+            raise DSHUnavailable("DSH transport is closed")
+        result: queue.Queue[str | BaseException] = queue.Queue(maxsize=1)
+        def read() -> None:
+            try:
+                result.put(self.process.stdout.readline())
+            except BaseException as exc:
+                result.put(exc)
+        threading.Thread(target=read, daemon=True).start()
+        try:
+            value = result.get(timeout=self.timeout)
+        except queue.Empty as exc:
+            self._failed = True
+            self.close()
+            raise DSHUnavailable("DSH stdio response timeout") from exc
+        if isinstance(value, BaseException):
+            self._failed = True
+            self.close()
+            raise DSHUnavailable("DSH stdio read failed") from value
+        return value
 
     def request(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
         with self._lock:
+            if self._failed:
+                raise DSHUnavailable("DSH transport is closed")
             self._next_id += 1
             request_id = self._next_id
             self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id,
@@ -54,7 +80,7 @@ class StdioJsonRpcTransport:
                                                 ensure_ascii=False) + "\n")
             self.process.stdin.flush()
             while True:
-                line = self.process.stdout.readline()
+                line = self._readline()
                 if not line:
                     raise DSHUnavailable("DSH stdio closed before response")
                 value = json.loads(line)
@@ -64,7 +90,10 @@ class StdioJsonRpcTransport:
                 if value.get("id") != request_id:
                     continue
                 if "error" in value:
-                    raise DSHUnavailable(f"DSH JSON-RPC error: {value['error']}")
+                    error = value["error"] if isinstance(value["error"], dict) else {"message": value["error"]}
+                    exc = DSHUnavailable(f"DSH JSON-RPC error: {error.get('message', error)}")
+                    exc.code = error.get("code") or (error.get("data") or {}).get("code")
+                    raise exc
                 return value.get("result")
 
     def notifications(self) -> list[dict[str, Any]]:
@@ -73,6 +102,7 @@ class StdioJsonRpcTransport:
         return events
 
     def close(self) -> None:
+        self._failed = True
         try:
             self.process.stdin.close()
         except Exception:
@@ -129,9 +159,9 @@ class DshSdkAdapter(DSHSessionAdapter):
             if self.resume:
                 try:
                     transport.request("session/resume", {"sessionId": self.session_id})
-                except DSHUnavailable:
-                    # A new session is allowed only when the persisted session does not exist.
-                    pass
+                except DSHUnavailable as exc:
+                    if getattr(exc, "code", None) not in {"SESSION_NOT_FOUND", "SESSION_QUERY_SESSION_NOT_FOUND", "session/not-found"}:
+                        raise
             self.transport = transport
             self.interface_verified = True
             self._active = True
