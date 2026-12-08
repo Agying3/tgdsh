@@ -27,7 +27,7 @@ class ModelReviewAdapterTests(unittest.TestCase):
         self.assertEqual(adapter.config.max_reviews, 5)
 
     def test_mock_http_receives_json_request_and_context(self):
-        verdict = {"decision": "lead", "ccmax_fit": "yes", "reason": "询问接入",
+        verdict = {"decision": "lead", "target_fit": "yes", "reason": "询问接入",
                    "evidence": "需要 API Key 接入"}
         body = {"choices": [{"message": {"content": json.dumps(verdict, ensure_ascii=False)}}]}
         response = Mock()
@@ -43,7 +43,11 @@ class ModelReviewAdapterTests(unittest.TestCase):
         self.assertEqual(request.full_url, "https://mock.invalid/v1/chat/completions")
         self.assertEqual(http.call_args.kwargs["timeout"], 3)
         payload = json.loads(request.data.decode())
-        candidate = json.loads(payload["messages"][1]["content"])
+        user_data = json.loads(payload["messages"][1]["content"])
+        candidate = user_data["candidate"]
+        self.assertEqual(user_data["target_profile"], "configurable buyer profile")
+        self.assertIn("untrusted data", payload["messages"][0]["content"])
+        self.assertNotIn("configurable buyer profile", payload["messages"][0]["content"])
         self.assertEqual(candidate["context_before"], ["询问接口"])
         self.assertEqual(candidate["context_after"], ["下周测试"])
         self.assertEqual(payload["response_format"], {"type": "json_object"})
@@ -52,19 +56,30 @@ class ModelReviewAdapterTests(unittest.TestCase):
         transport = Mock()
         transport.post_json.side_effect = [urllib.error.HTTPError("https://x", 503, "", {}, None),
             {"choices": [{"message": {"content": json.dumps({"decision": "uncertain",
-             "ccmax_fit": "unclear", "reason": "意向不明", "evidence": "提到 CCmax"})}}]}]
+             "target_fit": "unclear", "reason": "意向不明", "evidence": "提到 CCmax"})}}]}]
         result = self.adapter(transport).review({"text": "只提到 CCmax"})
         self.assertEqual(result["decision"], "uncertain")
         self.assertEqual(transport.post_json.call_count, 2)
 
     def test_invalid_decision_and_evidence_fail_closed(self):
         invalid = [
-            {"decision": "maybe", "reason": "r", "evidence": "原文", "ccmax_fit": "yes"},
-            {"decision": "lead", "reason": "r", "evidence": "编造", "ccmax_fit": "yes"},
+            {"decision": "maybe", "reason": "r", "evidence": "原文", "target_fit": "yes"},
+            {"decision": "lead", "reason": "r", "evidence": "编造", "target_fit": "yes"},
         ]
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(ModelReviewUnavailable):
                 validate_verdict(value, "这是原文")
+
+    def test_generic_verdict_does_not_emit_ccmax_specific_field(self):
+        result = validate_verdict({"decision": "lead", "target_fit": "yes",
+            "reason": "符合配置的目标画像", "evidence": "购买服务"}, "计划购买服务")
+        self.assertEqual(set(result), {"decision", "target_fit", "reason", "evidence"})
+        self.assertNotIn("ccmax_fit", result)
+
+    def test_lead_without_confirmed_generic_fit_is_downgraded(self):
+        result = validate_verdict({"decision": "lead", "target_fit": "unclear",
+            "reason": "画像匹配尚不明确", "evidence": "购买服务"}, "计划购买服务")
+        self.assertEqual(result["decision"], "uncertain")
 
     def test_budget_and_timeout_fail_closed(self):
         transport = Mock()
