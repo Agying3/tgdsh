@@ -57,9 +57,16 @@ def build_argv(executable: str | Path, operation: str, *, peer: str | None = Non
         raise ValueError(f"operation is not read-only: {operation}")
     if operation in {"history", "watch"} and not peer:
         raise ValueError(f"{operation} requires a configured peer")
-    argv = [str(executable), operation, "--json"]
-    if peer:
-        argv += ["--chat", str(peer)]
+    # v0.12.1 uses a global output selector and positional peers. Keep this
+    # exact wire shape isolated here because releases may change it.
+    argv = [str(executable), "--output", "json"]
+    if operation == "folders":
+        return argv + ["folders", "list"]
+    if operation == "chats":
+        return argv + ["chats", "list"]
+    if not peer:
+        raise ValueError(f"{operation} requires a configured peer")
+    argv += [operation, str(peer)]
     if operation == "history":
         if int(limit) < 1:
             raise ValueError("limit must be positive")
