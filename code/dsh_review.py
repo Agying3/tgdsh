@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 SCORE_THRESHOLD = 0.50
+INVALID_VERDICT_RETRY_SECONDS = 60
 QUEUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_queue (
     group_peer TEXT NOT NULL,
@@ -216,8 +217,11 @@ class ReviewQueue:
         try:
             row = self.db.execute(
                 "SELECT * FROM review_queue q WHERE status='pending' "
+                "AND (last_error NOT GLOB 'invalid_verdict:*' OR "
+                "julianday(updated_at) <= julianday('now', ?)) "
                 "AND NOT EXISTS (SELECT 1 FROM review_queue WHERE status='running') "
-                "ORDER BY purchase_intent_score DESC, created_at LIMIT 1"
+                "ORDER BY purchase_intent_score DESC, created_at LIMIT 1",
+                (f"-{INVALID_VERDICT_RETRY_SECONDS} seconds",),
             ).fetchone()
             if row is None:
                 self.db.execute("COMMIT")
@@ -275,7 +279,7 @@ class ReviewQueue:
                 return {"status": "unavailable", "key": _key(row), "pending": True}
             except ReviewValidationError as exc:
                 self._defer(row, f"invalid_verdict: {exc}")
-                return {"status": "deferred", "key": _key(row), "pending": True}
+                return {"status": "invalid_verdict", "key": _key(row), "pending": True}
             except Exception as exc:  # adapter failures must be recoverable
                 self._defer(row, f"adapter_error: {type(exc).__name__}")
                 return {"status": "deferred", "key": _key(row), "pending": True}

@@ -409,8 +409,8 @@ class WebRuntime:
                     review_error = type(exc).__name__
                 active = self.adapter if getattr(self.adapter, "interface_verified", False) and getattr(self.adapter, "available", False) else default_adapter()
                 processed = queue.run(ThresholdAdapter(active, self.config.threshold), limit=limit)
-                if processed and processed[-1]["status"] in ("unavailable", "deferred"):
-                    review_error = review_error or processed[-1]["status"]
+                review_error = review_error or next(
+                    (item["status"] for item in reversed(processed) if item["status"] != "completed"), None)
             counts = queue.status()
         finally:
             queue.close(); conn.close()
