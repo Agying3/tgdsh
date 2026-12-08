@@ -283,11 +283,14 @@ def resolve_groups(groups: Iterable[GroupSpec], chats: list[dict]) -> dict[tuple
         if key is None:
             continue
         aliases.setdefault(f"id:{key[1]}", set()).add(key)
-        if peer.get("username"):
-            aliases.setdefault(f"@{peer['username'].casefold()}", set()).add(key)
+        username = peer.get("username")
+        if isinstance(username, str) and username:
+            aliases.setdefault(username.lstrip("@").casefold(), set()).add(key)
     mapping = {}
     for group in groups:
-        keys = aliases.get(group.peer.casefold(), set())
+        # {意图：兼容本机旧配置的裸用户名，继续用原配置值写入游标和去重键。}
+        alias = group.peer.casefold().removeprefix("@")
+        keys = aliases.get(alias, set())
         if len(keys) == 1:
             mapping.setdefault(next(iter(keys)), group)
     return mapping
