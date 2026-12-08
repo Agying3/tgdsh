@@ -106,14 +106,16 @@ def normalize_message(row: dict[str, Any], group: GroupSpec) -> dict[str, Any]:
     text = _first(row, "text", "message", "body")
     if message_id in (None, "") or not isinstance(text, str) or not text.strip():
         raise TgCliProtocolError("history item lacks message id or text")
-    sender = _first(row, "sender", "sender_name", "author") or "unknown"
-    sender_peer = _first(row, "sender_peer", "senderPeer", "sender_id", "senderId") or ""
+    sender_obj = row.get("from") if isinstance(row.get("from"), dict) else {}
+    sender = _first(row, "sender", "sender_name", "author") or _first(sender_obj, "name", "username") or "unknown"
+    sender_peer = _first(row, "sender_peer", "senderPeer", "sender_id", "senderId") or _first(sender_obj, "id") or ""
     when = _first(row, "time", "date", "timestamp") or ""
     return {
         "group_peer": group.peer, "group_name": group.name,
         "message_id": str(message_id), "sender_peer": str(sender_peer),
         "sender": str(sender), "time": str(when),
         "text": text.strip()[:1200], "mentions": [], "context": [],
+        "identity_weak": not bool(str(sender_peer).strip()),
         "source_file": "gotd-cli",
     }
 

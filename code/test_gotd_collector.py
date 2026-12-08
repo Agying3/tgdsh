@@ -40,6 +40,14 @@ class GotdCollectorTests(unittest.TestCase):
         self.assertEqual(rows[0]["id"], 1)
         with self.assertRaises(TgCliProtocolError): parse_jsonl("not-json\n")
 
+    def test_nested_from_fields_keep_message_when_sender_id_is_missing(self):
+        group = GroupSpec("@demo", "demo")
+        row = {"id": 3, "date": "now", "text": "hello", "from": {"name": "Alice", "username": "alice"}}
+        normalized = __import__("gotd_collector").normalize_message(row, group)
+        self.assertEqual(normalized["sender"], "Alice")
+        self.assertEqual(normalized["sender_peer"], "")
+        self.assertTrue(normalized["identity_weak"])
+
     def test_disabled_groups_are_filtered(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "groups.json"
