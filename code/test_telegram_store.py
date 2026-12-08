@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for SQLite dedupe and group health tracking."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,7 +84,7 @@ class StoreTests(unittest.TestCase):
         import sqlite3
         conn = sqlite3.connect(legacy)
         conn.execute("CREATE TABLE scan_runs(run_id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT, collector TEXT NOT NULL, status TEXT NOT NULL, groups_seen INTEGER NOT NULL DEFAULT 0, messages_seen INTEGER NOT NULL DEFAULT 0, fresh_messages INTEGER NOT NULL DEFAULT 0, details_json TEXT NOT NULL DEFAULT '{}')")
-        conn.execute("INSERT INTO scan_runs(run_id,started_at,collector,status,details_json) VALUES(1,'now','test','failed',?)", (json.dumps({"fatal": "Bearer <REDACTED>"}),))
+        conn.execute("INSERT INTO scan_runs(run_id,started_at,collector,status,details_json) VALUES(1,'now','test','failed',?)", (json.dumps({"fatal": "Bearer LEGACYRUNSECRET123456789"}),))
         conn.commit()
         conn.close()
         migrated = TelegramStore(legacy)
@@ -167,7 +168,8 @@ class StoreTests(unittest.TestCase):
             self.store.export_observer_jsonl(results, recommended)
             self.store.export_observer_jsonl(results, recommended)
             self.assertEqual(len(results.read_text(encoding="utf-8").splitlines()), 1)
-            self.assertEqual(results.stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(results.stat().st_mode & 0o777, 0o600)
             self.assertEqual(len(recommended.read_text(encoding="utf-8").splitlines()), 1)
             self.assertTrue(json.loads(recommended.read_text(encoding="utf-8"))["review"]["recommended"])
             results.write_text('{"item":{"group_peer":"-1","message_id":"24","sender_peer":"33"},"review":{"recommended":true}}\n', encoding="utf-8")

@@ -27,7 +27,7 @@ def make_observation_db() -> str:
         CREATE TABLE jev_results (group_peer TEXT, message_id TEXT, sender_peer TEXT, model TEXT,
             answers_json TEXT, input_tokens INTEGER, output_tokens INTEGER, estimated_usd REAL, classified_at TEXT);
         CREATE TABLE llm_reviews (group_peer TEXT, message_id TEXT, sender_peer TEXT, purchase_intent_score REAL,
-            decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT);
+            decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT, ccmax_fit TEXT);
         """
     )
     db.execute("INSERT INTO groups VALUES ('-3888422704','claudecode_cn','Claude Code中文社区',1,NULL,NULL,NULL,0,0,'ok',NULL)")
@@ -40,9 +40,9 @@ def make_observation_db() -> str:
     db.execute("""INSERT INTO jev_results VALUES ('-3888422704','4295090528','6813157586','jev-1.14.0',
         '{"product_need":{"choice":"official_key"},"purchase_intent_score":{"noul":0.69}}',100,20,0.0001,'2026-12-04T09:01:00+00:00')""")
     db.execute("""INSERT INTO llm_reviews VALUES ('-3888422704','4295090528','6813157586',0.69,'lead',
-        '采购清单具体且给出验收口径','采购：Claude 官Key / AWSB','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00')""")
+        '采购清单具体且给出验收口径','采购：Claude 官Key / AWSB','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','yes')""")
     db.execute("""INSERT INTO llm_reviews VALUES ('-3888422704','4295090544','9285623003',0.66,'uncertain',
-        '明写拒绝二道贩子，需人工判断','拒二道贩子加价转手','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00')""")
+        '明写拒绝二道贩子，需人工判断','拒二道贩子加价转手','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','no')""")
     db.commit()
     db.close()
     return str(path)
@@ -133,7 +133,7 @@ class GateTests(unittest.TestCase):
             CREATE TABLE jev_results (group_peer TEXT, message_id TEXT, sender_peer TEXT, model TEXT,
                 answers_json TEXT, input_tokens INTEGER, output_tokens INTEGER, estimated_usd REAL, classified_at TEXT);
             CREATE TABLE llm_reviews (group_peer TEXT, message_id TEXT, sender_peer TEXT, purchase_intent_score REAL,
-                decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT);
+                decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT, ccmax_fit TEXT);
         """)
         db.commit()
         db.close()

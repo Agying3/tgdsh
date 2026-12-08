@@ -91,6 +91,7 @@ class DSHReviewQueueTests(unittest.TestCase):
         self.queue.db.execute("""INSERT INTO llm_reviews
             (group_peer,message_id,sender_peer,purchase_intent_score,decision,reason,evidence,reviewer,ccmax_fit)
             VALUES('-100','unclear','500',0.7,'lead','适配未确认','需求片段','fake','unclear')""")
+        self.queue.db.execute("UPDATE review_queue SET status='completed' WHERE group_peer='-100' AND message_id='unclear' AND sender_peer='500'")
         self.queue.db.execute("CREATE TABLE messages(group_peer TEXT,message_id TEXT,sender_peer TEXT,sender TEXT,text TEXT)")
         self.queue.db.executemany("INSERT INTO messages VALUES(?,?,?,?,?)", [
             ("-100", "yes", "500", "buyer", candidate("yes")["text"]),

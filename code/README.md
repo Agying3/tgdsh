@@ -1,40 +1,47 @@
 # Telegram Public-Group Observer
 
-Read-only public-group collection for Claude/CCmax/API procurement signals. The collector does not open private chats or send messages.
+Windows gotd runtime for collecting configured Telegram group messages, scoring them with JEV, reviewing qualified leads through a configurable HTTP model API, and reporting confirmed leads to the verified operator account. The runtime does not require DSH.
 
-## Windows user runtime
+## Windows gotd runtime
 
-The Windows entry point delegates `start`, `stop`, and `status` to the single resident
-`telethon_runtime.py` process. It never starts the retired periodic collector. Until the
-Telegram runtime branch is merged into this checkout, `start`/`stop` return exit code 2 with
-an explicit missing-runtime message. It does not start DSH or access a DSH conversation/session API.
+The QR-authenticated gotd/cli session and 13-group allowlist are expected under `%LOCALAPPDATA%\DSHTargetBot\gotd-cli`. The allowlist file is `groups.json`. The runtime stores its SQLite database, review queue, notification outbox, and logs under `%LOCALAPPDATA%\DSHTargetBot\web-runtime`.
+
+The runtime reads `%LOCALAPPDATA%\DSHTargetBot` by default. If the launching app redirects `LOCALAPPDATA` (as Codex Desktop does on some Windows installs), set `DSHTARGETBOT_HOME` to the folder that already contains `gotd-cli`, so the worker reuses the existing login and group allowlist. Create `gotd-cli\runtime.json` there with local, non-secret endpoint/model settings.
+
+```json
+{
+  "interval": 1020,
+  "threshold": 0.5,
+  "context": 20,
+  "message_limit": 200,
+  "target_profile": "CCmax 中转 API 的潜在采购或使用者",
+  "jev_endpoint": "https://api.typesafe.ai/v1/systemone",
+  "jev_model": "jev-latest",
+  "tg_config": "C:\\Users\\Admin\\AppData\\Local\\DSHTargetBot\\gotd-cli\\gotd.cli.yaml",
+  "tg_proxy": "socks5://127.0.0.1:10808",
+  "model_review_endpoint": "https://api.tccxy.top/v1",
+  "model_review_model": "deepseek-v4.1-flash",
+  "model_review_target_profile": "CCmax 中转 API 的潜在采购或使用者",
+  "model_review_api_key_env": "MODEL_REVIEW_API_KEY"
+}
+```
+
+JEV 与复核 API 密钥保存在当前 Windows 用户环境变量中，不写入 `runtime.json` 或 Git。启动脚本会在需要时从当前用户环境读取密钥。JEV key 曾出现在聊天中，使用前应轮换。
 
 ```powershell
 cd code
-.\windows-runtime.ps1 init
-$env:TELEGRAM_API_ID = 'your-api-id'
-$env:TELEGRAM_API_HASH = 'your-api-hash'
-# Set model keys only when the corresponding classifier/reviewer is configured.
-$env:TYPESAFE_API_KEY = 'your-typesafe-key'
-.\windows-runtime.ps1 start
-.\windows-runtime.ps1 status
-.\windows-runtime.ps1 stop
+$env:DSHTARGETBOT_HOME = "$env:USERPROFILE\AppData\Local\DSHTargetBot"
+$env:TYPESAFE_API_KEY = Read-Host 'JEV API key'
+$env:MODEL_REVIEW_API_KEY = Read-Host 'Review API key'
+.\web-runtime.ps1 start
+.\web-runtime.ps1 status
 ```
 
-`init` creates `%LOCALAPPDATA%\DSHTargetBot\config.json`; on Windows it removes inherited
-ACL entries and grants the current account access to the app directory. The default
-database, Telethon session, temporary captures, process marker, stop marker, and log live
-under `%LOCALAPPDATA%\DSHTargetBot\data` or its parent, never in the checkout. Credentials
-will be read from the process environment and are not written by `init`. The session file is an
-account credential; protect and back it up accordingly.
-`config.json` matches the resident runtime configuration and defaults to a 1020-second
-(17-minute) scan interval. It may be edited for the group file, message limit, and user-data
-paths. Do not point runtime paths into the repository.
-The resident runtime owns one Telethon client, scans groups and handles verified operator
-messages in the same process; the Windows entry only supplies its config path and lifecycle
-delegation.
+`web-runtime.ps1 stop` requests a clean stop. One watcher filters group messages by the configured peer IDs before saving them locally. A batch runs after two minutes of quiet or when the oldest queued message reaches 17 minutes, with at most 50 messages per batch. Startup and periodic recovery read recent group history. The CLI history limit defaults to 200 messages per group and can be raised in `runtime.json`. Set `jev_proxy` to an HTTP proxy URL if the JEV endpoint requires one.
 
-Offline Windows runtime tests: `python -m unittest -v test_windows_runtime.py`.
+The operator chat is fixed to the verified account `@Agying3` (peer `7378507277`). Incoming commands are deduplicated by Telegram message ID. Reports and command replies go only to that peer. Group messages are never sent. Run `python -m unittest -v test_gotd_collector test_web_runtime test_observer_pipeline test_dsh_review test_model_review_adapter test_review_integration` for the offline pipeline tests.
+
+The old Telethon setup below is retained as reference material for the earlier prototype. It is not used by the current Windows gotd runtime.
 
 ## Components
 
@@ -143,9 +150,8 @@ python3 review_round.py report --db telegram-observation.sqlite3
 python3 review_round.py recover --db telegram-observation.sqlite3  # 仅确认审核进程已退出后执行
 ```
 
-`run` 只接受显式标记已验证的 DSH session adapter。当前默认 adapter 会明确报告
-“DSH 接口未验证”，任务保持 `pending`，不调用任何 OpenAI-compatible API，也不把兼容 API
-冒充 DSH。任务进程中断后，先确认没有审核进程运行，再执行 `recover` 将中断任务恢复为 `pending`；
+此处的 `review_round.py run` 是旧的离线队列入口，默认没有可用复核器；Windows 常驻运行器使用
+`model_review_adapter.py` 直接调用配置的 HTTP 模型 API，不启动或依赖 DSH。任务进程中断后，先确认没有审核进程运行，再执行 `recover` 将中断任务恢复为 `pending`；
 查看队列状态不会重置仍在运行的任务。
 `report` 会把已复核目标分成 `lead` 与 `uncertain`：仅 `ccmax_fit=yes` 的 lead 进入 lead 汇报，
 适配度不明确的 lead 降为 uncertain；uncertain 仅供人工核实，不进入 lead 推送。

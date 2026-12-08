@@ -415,6 +415,29 @@ class TelegramStore:
         rows = self.conn.execute("SELECT * FROM messages WHERE group_peer=? AND processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP ORDER BY CAST(message_id AS INTEGER) LIMIT ?", (str(group_peer), int(limit))).fetchall()
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"], "sender_peer": row["sender_peer"], "sender": row["sender"], "time": row["message_time"], "text": row["text"], "mentions": json.loads(row["mentions_json"]), "context": json.loads(row["context_json"]), "source_file": row["source_file"]} for row in rows]
 
+    def pending_batch(self, limit: int) -> list[dict]:
+        """Return one globally ordered, bounded batch across all monitored groups."""
+        rows = self.conn.execute("""SELECT * FROM messages
+            WHERE processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP
+            ORDER BY collected_at, group_peer, CAST(message_id AS INTEGER) LIMIT ?""", (int(limit),)).fetchall()
+        return [{"group_peer": row["group_peer"], "message_id": row["message_id"],
+                 "sender_peer": row["sender_peer"], "sender": row["sender"],
+                 "time": row["message_time"], "text": row["text"],
+                 "mentions": json.loads(row["mentions_json"]),
+                 "context": json.loads(row["context_json"]),
+                 "source_file": row["source_file"]} for row in rows]
+
+    def pending_window_age(self) -> tuple[float, float, int] | None:
+        """Return newest/oldest eligible queue age in seconds and count."""
+        row = self.conn.execute("""SELECT
+            MIN((julianday('now')-julianday(collected_at))*86400.0) AS newest_age,
+            MAX((julianday('now')-julianday(collected_at))*86400.0) AS oldest_age,
+            COUNT(*) AS count FROM messages
+            WHERE processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP""").fetchone()
+        if not row or not row["count"]:
+            return None
+        return max(0.0, float(row["newest_age"] or 0)), max(0.0, float(row["oldest_age"] or 0)), int(row["count"])
+
     def mark_failed(self, keys: Iterable[tuple[str, str, str]], error: str, max_attempts: int = 5) -> int:
         count = 0
         for group_peer, message_id, sender_peer in keys:
