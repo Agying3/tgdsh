@@ -5,8 +5,8 @@
 - [实现与验收状态](实现与验收状态.md)：当前分支、已完成部分、未通过或尚未执行的验证。
 - [需求基线](需求基线.md)：确认后的范围和行为边界。
 - [机器人需求说明](TG群潜在客户识别机器人-需求说明.md)：面向开发人员的完整需求。
-- [ADR-0001：Telegram 采集客户端](decisions/0001-telegram-client.md)：gotd/cli 与本机 V2Ray SOCKS5 的待验证试验方案。
-- [ADR-0002：模型复核服务](decisions/0002-model-review.md)：直接调用可替换模型服务的待验证方案。
+- [ADR-0001：Telegram 采集客户端](decisions/0001-telegram-client.md)：gotd/cli 事件监听、断线补读与批次防抖的待验证方案。
+- [ADR-0002：模型复核服务](decisions/0002-model-review.md)：不依赖 DSH、直接调用可替换模型服务的待验证方案。
 
 ## 技术与部署资料
 
