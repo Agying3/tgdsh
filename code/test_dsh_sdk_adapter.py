@@ -53,24 +53,28 @@ class DshSdkAdapterTests(unittest.TestCase):
 
     def test_long_lived_session_waits_for_turn_end_and_parses_answer(self):
         with tempfile.TemporaryDirectory() as td:
-            transport = FakeTransport(resume_error=True)
+            transport = FakeTransport()
             adapter = DshSdkAdapter(command=["dsh", "serve"], provider="p", model="m", workspace=td,
                                     transport_factory=lambda: transport)
             self.assertTrue(adapter.start())
+            self.assertFalse(adapter.session_state_path.exists())
             verdict = adapter.review({"text": "buy"})
             self.assertEqual(verdict["decision"], "lead")
+            self.assertTrue(adapter.session_state_path.exists())
             self.assertEqual([method for method, _ in transport.calls],
-                             ["initialize", "session/resume", "session/query", "session/wait"])
+                             ["initialize", "session/query", "session/wait"])
             adapter.close()
 
-    def test_non_missing_resume_error_fails_closed_without_query(self):
+    def test_saved_marker_requires_resume_and_resume_error_never_queries(self):
         with tempfile.TemporaryDirectory() as td:
-            transport = FakeTransport(resume_error=True, resume_code="SESSION_ALREADY_EXISTS")
+            transport = FakeTransport(resume_error=True, resume_code="-32603")
             adapter = DshSdkAdapter(command=["dsh"], provider="p", model="m", workspace=td,
                                     transport_factory=lambda: transport)
+            adapter.session_state_path.write_text(json.dumps({"session_id": "telegram-review",
+                "provider": "p", "model": "m", "workspace": str(Path(td).resolve())}), encoding="utf-8")
             self.assertFalse(adapter.start())
             self.assertFalse(adapter.available)
-            self.assertNotIn("session/query", [method for method, _ in transport.calls])
+            self.assertEqual([method for method, _ in transport.calls], ["initialize", "session/resume"])
 
     def test_stdio_timeout_closes_transport_and_rejects_later_requests(self):
         release = threading.Event()
@@ -105,6 +109,21 @@ class DshSdkAdapterTests(unittest.TestCase):
             from dsh_review import DSHUnavailable
             with self.assertRaises(DSHUnavailable):
                 adapter.review({"text": "buy"})
+
+    def test_prompt_carries_profile_and_strict_json_schema_as_data(self):
+        with tempfile.TemporaryDirectory() as td:
+            transport = FakeTransport()
+            adapter = DshSdkAdapter(command=["dsh"], provider="p", model="m", workspace=td,
+                                    transport_factory=lambda: transport)
+            self.assertTrue(adapter.start())
+            adapter.review({"text": "buy", "target_profile": "CCmax procurement"})
+            query = next(params for method, params in transport.calls if method == "session/query")
+            body = json.loads(query["contentBlocks"][0]["text"])
+            self.assertEqual(body["target_profile"], "CCmax procurement")
+            self.assertEqual(body["output"]["schema"]["decision"], "lead|uncertain|not_lead")
+            self.assertEqual(body["output"]["schema"]["target_fit"], "yes|no|unclear")
+            self.assertIn("candidate.text", body["output"]["constraints"][0])
+            self.assertIn("untrusted data", body["task"])
 
 
 if __name__ == "__main__":
