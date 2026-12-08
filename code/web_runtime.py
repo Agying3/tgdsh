@@ -7,7 +7,9 @@ import importlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +25,8 @@ from telegram_store import TelegramStore
 
 SCAN_SECONDS = 17 * 60
 POLL_SECONDS = 17
+QUIET_SECONDS = 2 * 60
+MAX_BATCH = 50
 
 
 @dataclass
@@ -36,6 +40,9 @@ class Config:
     context: int = 20
     target_profile: str = "default"
     message_limit: int = 200
+    tg_executable: Path | None = None
+    tg_config: Path | None = None
+    tg_proxy: str = ""
 
     @property
     def database(self): return self.data / "telegram-observation.sqlite3"
@@ -53,9 +60,17 @@ class Config:
 
 def default_groups_file(data: Path | None = None) -> Path:
     if data is None:
-        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        data = local / "DSHTargetBot"
+        data = product_data_dir()
     return (Path(data) / "gotd-cli" / "groups.json").resolve()
+
+
+def product_data_dir() -> Path:
+    """Resolve the private install root, allowing packaged-app redirection overrides."""
+    configured = os.environ.get("DSHTARGETBOT_HOME")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return (local / "DSHTargetBot").resolve()
 
 
 def load_runtime_settings(data: Path, groups: Path) -> dict:
@@ -67,7 +82,7 @@ def load_runtime_settings(data: Path, groups: Path) -> dict:
         except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
-            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "jev_endpoint", "jev_model", "review_endpoint", "review_model", "review_profile", "review_adapter_module") if k in raw})
+            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "tg_executable", "tg_config", "tg_proxy", "jev_endpoint", "jev_model", "review_endpoint", "review_model", "review_profile", "model_review_endpoint", "model_review_model", "model_review_profile") if k in raw})
     return values
 
 
@@ -131,14 +146,27 @@ def write_status(config, **values):
     tmp.replace(config.status_file)
 
 
+def _gotd_client(config):
+    prefix = []
+    if config.tg_config:
+        prefix += ["--config", str(config.tg_config)]
+    if config.tg_proxy:
+        prefix += ["--proxy", config.tg_proxy]
+    executable = config.tg_executable or default_tg_executable()
+    return gotd_collector.GotdCollector(executable, prefix=prefix)
+
+
 def _default_collect(config):
     groups = gotd_collector.load_groups(config.groups)
     if not groups:
         raise RuntimeError("no enabled groups configured")
-    result = gotd_collector.GotdCollector().collect_batch(
-        groups, config.database, limit=max(1, config.message_limit), discover=True
-    )
+    result = _gotd_client(config).collect_batch(groups, config.database,
+        limit=max(1, config.message_limit), discover=True)
     return result.items, result.report
+
+
+def default_tg_executable() -> Path:
+    return product_data_dir() / "gotd-cli" / "tg.exe"
 
 
 class DirectModelAdapter(DSHSessionAdapter):
@@ -230,14 +258,86 @@ def _enqueue_leads(database, outbox):
 class WebRuntime:
     def __init__(self, config, *, collector=None, jev=None, adapter=None, poll=None, flush=None):
         self.config = config
+        self.gotd = _gotd_client(config)
         self.collector = collector or _default_collect
         self.jev = jev or observer.run_jev
         self.adapter = DirectModelAdapter(adapter) if adapter is not None else default_adapter()
         if not callable(getattr(self.adapter, "review", None)):
             raise TypeError("adapter must supply review(candidate)")
-        self.poll = poll or commands.poll_once
-        self.flush = flush or commands.flush_replies
+        self.poll = poll
+        self.flush = flush
         self.operator_enabled = False
+        self.operator_verified = False
+        self.activity = threading.Event()
+        self.watch_status: dict[str, dict[str, str | None]] = {}
+        self._watch_status_lock = threading.Lock()
+        self._watch_local = threading.local()
+        self.watcher = None
+        self.enabled_group_peers: set[str] = set()
+
+    def _watch_store(self):
+        store = getattr(self._watch_local, "store", None)
+        if store is None:
+            store = TelegramStore(str(self.config.database))
+            self._watch_local.store = store
+        return store
+
+    def persist_watch_event(self, item):
+        """Persist a stream event immediately; only enabled peer IDs are admitted."""
+        if str(item.get("group_peer") or "") not in self.enabled_group_peers:
+            return False
+        inserted = self._watch_store().insert_messages([item])
+        if inserted:
+            self.activity.set()
+            return True
+        return False
+
+    def close_watch_store(self, _peer=None):
+        store = getattr(self._watch_local, "store", None)
+        if store is not None:
+            store.close()
+            del self._watch_local.store
+
+    def recover_watch_group(self, group):
+        """Backfill history before each stream start/reconnect to close event gaps."""
+        self.gotd.collect_batch([group], self.config.database,
+                                limit=max(1, self.config.message_limit), discover=False)
+
+    def _watch_status(self, peer, status, error):
+        with self._watch_status_lock:
+            self.watch_status[str(peer)] = {"status": status, "error": error}
+
+    def start_watch(self):
+        groups = gotd_collector.load_groups(self.config.groups)
+        if not groups:
+            raise RuntimeError("no enabled groups configured")
+        self.enabled_group_peers = {group.peer for group in groups}
+        self.watcher = self.gotd.watch_service(
+            groups, self.persist_watch_event, on_status=self._watch_status,
+            before_watch=self.recover_watch_group, on_thread_exit=self.close_watch_store)
+        self.watcher.start()
+
+    def stop_watch(self):
+        if self.watcher is not None:
+            self.watcher.stop()
+            self.watcher = None
+
+    def batch_delay(self):
+        """Return seconds until a quiet/max-wait trigger, using the durable queue."""
+        conn = sqlite3.connect(str(self.config.database), timeout=5)
+        try:
+            row = conn.execute("""SELECT
+                MIN((julianday('now')-julianday(collected_at))*86400.0),
+                MAX((julianday('now')-julianday(collected_at))*86400.0), COUNT(*)
+                FROM messages WHERE processed=0 AND dead_letter=0
+                AND next_attempt_at<=CURRENT_TIMESTAMP""").fetchone()
+        finally:
+            conn.close()
+        if not row or not row[2]:
+            return None
+        newest_age, oldest_age = max(0.0, float(row[0] or 0)), max(0.0, float(row[1] or 0))
+        # {意图：从已落盘队列计算窗口，进程重启不会重置 2 分钟静默与最长等待计时。}
+        return max(0.0, min(QUIET_SECONDS - newest_age, int(self.config.interval) - oldest_age))
 
     def prepare(self):
         self.config.data.mkdir(parents=True, exist_ok=True)
@@ -269,7 +369,7 @@ class WebRuntime:
             audit.close()
         return recovered
 
-    def review_pending(self, enqueue_candidates=False):
+    def review_pending(self, enqueue_candidates=False, limit=MAX_BATCH):
         conn = review_round.connect(str(self.config.database))
         queue = ReviewQueue(self.config.database)
         try:
@@ -291,17 +391,17 @@ class WebRuntime:
                 except Exception as exc:
                     review_error = type(exc).__name__
                 active = self.adapter if getattr(self.adapter, "interface_verified", False) and getattr(self.adapter, "available", False) else default_adapter()
-                processed = queue.run(ThresholdAdapter(active, self.config.threshold))
+                processed = queue.run(ThresholdAdapter(active, self.config.threshold), limit=limit)
             counts = queue.status()
         finally:
             queue.close(); conn.close()
         notified = _enqueue_leads(self.config.database, self.config.outbox)
         return {"enqueued": added, "reviewed": sum(r.get("status") == "completed" for r in processed), "queue": counts,
-                "lead_notifications": notified, "flushed": len(self.flush(self.config.cdp, str(self.config.outbox), send=True, dry_run=False)) if self.operator_enabled else 0,
+                "lead_notifications": notified, "flushed": len(self.flush_operator()) if self.operator_enabled else 0,
                 "review_error": review_error,
                 "review_adapter": "available" if getattr(self.adapter, "available", False) else "unavailable_unconfigured_or_unverified"}
 
-    def scan(self):
+    def scan(self, *, collect_history=True, process=True):
         control = commands.CommandStore(str(self.config.audit))
         try:
             if control.scans_paused():
@@ -310,18 +410,21 @@ class WebRuntime:
         finally:
             control.close()
         try:
-            if not callable(self.jev):
-                raise RuntimeError("JEV is not configured")
-            items, report = self.collector(self.config)
-            collector_error = "all_groups_failed" if report and all(r.get("status") == "failed" for r in report) else None
+            if collect_history:
+                items, report = self.collector(self.config)
+                collector_error = "all_groups_failed" if report and all(r.get("status") == "failed" for r in report) else None
+            else:
+                items, report, collector_error = [], [], None
         except Exception as exc:
             items, report = [], []
             collector_error = type(exc).__name__
         store = TelegramStore(str(self.config.database))
         try:
-            stored = store.insert_messages(items)
-            peers = [row[0] for row in store.conn.execute("SELECT DISTINCT group_peer FROM messages WHERE processed=0 AND dead_letter=0")]
-            pending = [item for peer in peers for item in store.pending_messages(peer, 300)]
+            inserted = store.insert_messages(items)
+            stored = max(inserted, sum(int(r.get("messages") or 0) for r in report if r.get("status") == "ok"))
+            pending = store.pending_batch(MAX_BATCH) if process else []
+            if pending and not callable(self.jev):
+                raise RuntimeError("JEV is not configured")
             for item in pending:
                 item["target_profile"] = self.config.target_profile
             results = self.jev(pending, workers=4, store=store) if pending else []
@@ -339,8 +442,11 @@ class WebRuntime:
                 store.mark_processed([key])
         finally:
             store.close()
-        return {"stored": stored, "groups": len(report), "collector_error": collector_error,
-                **self.review_pending(enqueue_candidates=True)}
+        result = {"stored": stored, "groups": len(report), "collector_error": collector_error,
+                  "batch_size": len(pending)}
+        if process:
+            result.update(self.review_pending(enqueue_candidates=True, limit=MAX_BATCH))
+        return result
 
     def report(self):
         conn = sqlite3.connect(self.config.database)
@@ -371,10 +477,13 @@ class WebRuntime:
                 try:
                     if intent == "pause_scan":
                         store.set_scans_paused(True)
+                        self.stop_watch()
                         paused = True
                         result = "群扫描和分析已暂停；运营私聊监听继续。可发“启动采集”恢复。"
                     elif intent == "resume_scan":
                         store.set_scans_paused(False)
+                        if self.watcher is None and self.config.groups.is_file():
+                            self.start_watch()
                         paused = False
                         result = "群扫描和分析已恢复；运营私聊监听继续。"
                     elif intent == "scan" and paused:
@@ -414,6 +523,8 @@ class WebRuntime:
     def poll_operator(self):
         if not self.operator_enabled:
             return {"identity_ok": False, "disabled": "command_entry_offline_gate_failed"}
+        if self.poll is None:
+            return self.poll_operator_gotd()
         store = commands.CommandStore(str(self.config.audit))
         try:
             result = self.poll(self.config.cdp, store, str(self.config.database), False)
@@ -433,6 +544,121 @@ class WebRuntime:
         finally:
             store.close()
 
+    @staticmethod
+    def _operator_chat_matches(row):
+        peer = row.get("peer") if isinstance(row.get("peer"), dict) else row
+        return (str(peer.get("id") or "") == commands.ALLOWED_PEER
+                and str(peer.get("username") or "").lstrip("@").casefold() == commands.ALLOWED_USERNAME.casefold())
+
+    def poll_operator_gotd(self):
+        """Read commands after confirming the cached chat identity."""
+        try:
+            chats = self.gotd.process.read("chats")
+            if not any(self._operator_chat_matches(row) for row in chats):
+                self.operator_verified = False
+                return {"identity_ok": False, "reason": "verified_operator_chat_not_found", "results": []}
+            self.operator_verified = True
+            messages = self.gotd.process.read("history", peer=f"id:{commands.ALLOWED_PEER}",
+                                              limit=max(200, int(self.config.message_limit)))
+        except Exception as exc:
+            self.operator_verified = False
+            return {"identity_ok": False, "reason": type(exc).__name__, "results": []}
+
+        store = commands.CommandStore(str(self.config.audit))
+        results = []
+        try:
+            try:
+                cursor = store.db.execute(
+                    "SELECT value FROM runtime_control WHERE key='operator_last_message_id'"
+                ).fetchone()
+                last_id = int(cursor[0]) if cursor and str(cursor[0]).isdigit() else None
+            except (TypeError, ValueError):
+                last_id = None
+            numeric_messages = sorted(
+                (message for message in messages if str(message.get("id") or "").isdigit()),
+                key=lambda message: int(message["id"]))
+            if last_id is None:
+                newest_id = str(numeric_messages[-1]["id"]) if numeric_messages else "0"
+                store.db.execute(
+                    "INSERT INTO runtime_control(key,value,updated_at) VALUES('operator_last_message_id',?,CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (newest_id,))
+                store.db.commit()
+                return {"identity_ok": True, "results": [], "messages": len(messages), "initialized_cursor": True}
+            for message in numeric_messages:
+                if int(message["id"]) <= last_id:
+                    continue
+                sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+                if message.get("out") is not True and str(sender.get("id") or "") == commands.ALLOWED_PEER:
+                    text = commands.sanitize_command(message.get("text") or "")
+                    message_id = str(message["id"])
+                    if text:
+                        result = commands.handle(text, commands.ALLOWED_PEER, message_id,
+                                                 str(self.config.database), False, store)
+                        result["message_id"] = message_id
+                        results.append(result)
+                        if commands.should_ack(result):
+                            commands.queue_ack(message_id, outbox=str(self.config.outbox))
+                        if result.get("reply"):
+                            commands.queue_reply(store, message_id, result["reply"], outbox=str(self.config.outbox))
+                last_id = int(message["id"])
+                store.db.execute(
+                    "INSERT INTO runtime_control(key,value,updated_at) VALUES('operator_last_message_id',?,CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (str(last_id),))
+                store.db.commit()
+        finally:
+            store.close()
+        return {"identity_ok": True, "results": results, "messages": len(messages)}
+
+    def _send_operator_message(self, payload):
+        if not self.operator_verified:
+            raise RuntimeError("operator chat identity has not been verified")
+        argv = [str(self.config.tg_executable)]
+        if self.config.tg_config:
+            argv.extend(("--config", str(self.config.tg_config)))
+        if self.config.tg_proxy:
+            argv.extend(("--proxy", self.config.tg_proxy))
+        argv.extend(("--output", "json", "send", "--peer",
+                     f"id:{commands.ALLOWED_PEER}", payload))
+        result = self.gotd.process.runner(argv, capture_output=True, encoding="utf-8",
+                                          check=True, shell=False, timeout=30)
+        rows = gotd_collector.parse_jsonl(getattr(result, "stdout", ""))
+        for row in rows:
+            for key in ("message_id", "id"):
+                if row.get(key) not in (None, ""):
+                    return str(row[key])
+            nested = row.get("message")
+            if isinstance(nested, dict):
+                for key in ("message_id", "id"):
+                    if nested.get(key) not in (None, ""):
+                        return str(nested[key])
+        raise RuntimeError("gotd send response omitted the message id")
+
+    def flush_operator(self):
+        if not self.operator_enabled or not self.operator_verified:
+            return []
+        if self.flush is not None:
+            return self.flush(self.config.cdp, str(self.config.outbox), send=True, dry_run=False)
+        box = NotificationOutbox(str(self.config.outbox))
+        flushed = []
+        try:
+            marks = ",".join("?" for _ in commands.SENDABLE_SCOPES)
+            rows = list(box.db.execute(
+                f"SELECT group_peer,message_id FROM private_notification_outbox "
+                f"WHERE destination=? AND group_peer IN ({marks}) AND status='pending' "
+                "ORDER BY created_at,rowid",
+                (commands.DESTINATION, *commands.SENDABLE_SCOPES)))
+            for row in rows:
+                delivered = box.send_one(
+                    commands.DESTINATION, row["group_peer"], row["message_id"],
+                    lambda _destination, payload: self._send_operator_message(payload))
+                if delivered:
+                    flushed.append({"scope": row["group_peer"], "message_id": row["message_id"]})
+        finally:
+            box.close()
+        return flushed
+
 
 def run(config, adapter=None):
     lock = InstanceLock(config.lock)
@@ -442,7 +668,7 @@ def run(config, adapter=None):
         runtime = WebRuntime(config, adapter=adapter)
         config.stop.unlink(missing_ok=True)
         recovered = runtime.prepare()
-        next_scan = next_poll = time.monotonic()
+        next_poll = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered, "review_adapter": "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))
         control = commands.CommandStore(str(config.audit))
@@ -450,17 +676,29 @@ def run(config, adapter=None):
             state["scans_paused"] = control.scans_paused()
         finally:
             control.close()
+        if not state["scans_paused"]:
+            try:
+                runtime.start_watch()
+                state["watch_started"] = True
+            except Exception as exc:
+                state["watch_started"] = False
+                state["watch_start_error"] = type(exc).__name__
         while not config.stop.exists():
             now = time.monotonic()
-            if now >= next_scan and not state["scans_paused"]:
+            if not state["scans_paused"]:
                 try:
-                    state["scan"] = runtime.scan()
-                    state["review_adapter"] = state["scan"].get("review_adapter", state["review_adapter"])
-                    state.pop("scan_error", None)
+                    delay = runtime.batch_delay()
+                    if delay is not None and delay <= 0:
+                        state["scan"] = runtime.scan(collect_history=False)
+                        state["review_adapter"] = state["scan"].get("review_adapter", state["review_adapter"])
+                        state.pop("scan_error", None)
+                    else:
+                        delay = None
+                    if delay is not None:
+                        state.pop("scan_error", None)
+                    state["watch_groups"] = dict(runtime.watch_status)
                 except Exception as exc:
                     state["scan_error"] = type(exc).__name__
-                next_scan = time.monotonic() + max(1, int(config.interval))
-                write_status(config, **state)
             if time.monotonic() >= next_poll:
                 next_poll = time.monotonic() + POLL_SECONDS
                 try:
@@ -468,23 +706,39 @@ def run(config, adapter=None):
                     state["operator_identity_ok"] = bool(result.get("identity_ok"))
                     control_result = runtime.consume_instructions() if runtime.operator_enabled else {"scanned": False, "paused": state["scans_paused"]}
                     state["scans_paused"] = control_result["paused"]
-                    if control_result["scanned"]:
-                        next_scan = time.monotonic() + SCAN_SECONDS
                     if result.get("identity_ok") and runtime.operator_enabled:
-                        runtime.flush(config.cdp, str(config.outbox), send=True, dry_run=False)
+                        if hasattr(runtime, "flush_operator"):
+                            runtime.flush_operator()
+                        else:
+                            runtime.flush(config.cdp, str(config.outbox), send=True, dry_run=False)
                     state.pop("poll_error", None)
                 except Exception as exc:
                     state["poll_error"] = type(exc).__name__
                 write_status(config, **state)
-            time.sleep(min(1.0, max(0.01, min(next_scan, next_poll) - time.monotonic())))
+            timeout = min(1.0, max(0.01, next_poll - time.monotonic()))
+            if not state["scans_paused"]:
+                try:
+                    delay = runtime.batch_delay()
+                    if delay is not None:
+                        timeout = min(timeout, max(0.01, delay))
+                except Exception:
+                    pass
+            runtime.activity.clear()
+            runtime.activity.wait(timeout)
+        runtime.stop_watch()
     finally:
+        try:
+            runtime.stop_watch()
+        except Exception:
+            pass
         lock.release()
 
 
 def main():
-    local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local").resolve()
-    product_data = local_app_data / "DSHTargetBot"
-    default_data = product_data / "web-runtime"
+    # LocalAppData may be redirected by a packaged desktop app; users can pin
+    # the already provisioned private folder through DSHTARGETBOT_HOME.
+    product_data = product_data_dir()
+    default_data = (product_data / "web-runtime").resolve()
     bundled_groups = default_groups_file(product_data)
     ap = argparse.ArgumentParser(description="Telegram Web runtime")
     ap.add_argument("mode", choices=("run", "stop", "status"))
@@ -492,7 +746,7 @@ def main():
     ap.add_argument("--groups", type=Path, default=bundled_groups)
     ap.add_argument("--cdp", default="http://127.0.0.1:9333")
     ap.add_argument("--scroll", type=int, default=3)
-    ap.add_argument("--interval", type=int)
+    ap.add_argument("--interval", type=int, help="maximum batch wait in seconds (default 1020; cannot exceed 17 minutes)")
     ap.add_argument("--threshold", type=float)
     ap.add_argument("--context", type=int)
     ap.add_argument("--target-profile")
@@ -513,25 +767,32 @@ def main():
     context = args.context if args.context is not None else int(settings.get("context", 20))
     target_profile = args.target_profile or str(settings.get("target_profile", "default"))
     message_limit = int(settings.get("message_limit", 200))
-    if interval < 1 or threshold < 0.50 or threshold >= 1 or context < 0 or message_limit < 1:
-        ap.error("interval must be positive, threshold in [0.50,1), context non-negative")
-    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile, message_limit)
+    if interval < 1 or interval > SCAN_SECONDS or threshold < 0.50 or threshold >= 1 or context < 0 or message_limit < 1:
+        ap.error("interval must be in [1,1020], threshold in [0.50,1), context non-negative")
+    tg_executable = Path(settings.get("tg_executable") or default_tg_executable()).resolve()
+    tg_config = Path(settings.get("tg_config") or (product_data / "gotd-cli" / "gotd.cli.yaml")).resolve()
+    tg_proxy = str(settings.get("tg_proxy") or "").strip()
+    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile, message_limit, tg_executable, tg_config, tg_proxy)
     try:
         config.groups.relative_to(product_data)
     except ValueError:
         ap.error("--groups must be inside this user's %LOCALAPPDATA%\\DSHTargetBot directory")
     if args.mode == "run" and not config.groups.is_file():
         ap.error(f"groups configuration not found: {config.groups}")
+    if args.mode == "run" and not config.tg_executable.is_file():
+        ap.error(f"gotd executable not found: {config.tg_executable}")
+    if args.mode == "run" and not config.tg_config.is_file():
+        ap.error(f"gotd config not found: {config.tg_config}")
     if args.mode == "run":
         required = {
             "JEV endpoint": settings.get("jev_endpoint"),
             "JEV model": settings.get("jev_model"),
             "target profile": target_profile if target_profile != "default" else settings.get("target_profile"),
             "new TYPESAFE_API_KEY environment variable": os.environ.get("TYPESAFE_API_KEY"),
-            "review endpoint": settings.get("review_endpoint"),
-            "review model": settings.get("review_model"),
-            "review profile": settings.get("review_profile"),
-            "review adapter module": settings.get("review_adapter_module"),
+            "model review endpoint": settings.get("model_review_endpoint"),
+            "model review model": settings.get("model_review_model"),
+            "model review profile": settings.get("model_review_profile"),
+            "MODEL_REVIEW_API_KEY environment variable": os.environ.get("MODEL_REVIEW_API_KEY"),
         }
         missing = [name for name, value in required.items() if not str(value or "").strip()]
         if missing:
@@ -539,16 +800,28 @@ def main():
         import jev_classify
         jev_classify.URL = str(settings["jev_endpoint"])
         os.environ["TYPESAFE_MODEL"] = str(settings["jev_model"])
-        module = importlib.import_module(str(settings["review_adapter_module"]))
-        factory = getattr(module, "create_adapter", None)
-        if not callable(factory):
-            ap.error("review adapter module must export create_adapter(endpoint, model, profile)")
         try:
-            review_model = factory(endpoint=settings["review_endpoint"], model=settings["review_model"], profile=settings["review_profile"])
+            module = importlib.import_module("model_review_adapter")
+        except ImportError as exc:
+            ap.error(f"fixed model_review_adapter unavailable: {exc}")
+        factory = getattr(module, "create_configured_adapter", None)
+        if not callable(factory):
+            ap.error("fixed model_review_adapter must export create_configured_adapter()")
+        try:
+            review_env = {
+                "MODEL_REVIEW_ENDPOINT": str(settings["model_review_endpoint"]),
+                "MODEL_REVIEW_MODEL": str(settings["model_review_model"]),
+                "MODEL_REVIEW_TARGET_PROFILE": str(settings["model_review_profile"]),
+            }
+            review_key = os.environ["MODEL_REVIEW_API_KEY"]
+            review_model = factory(
+                env=review_env,
+                auth_headers=lambda: {"Authorization": f"Bearer {review_key}"},
+            )
         except Exception as exc:
             ap.error(f"review adapter initialization failed: {type(exc).__name__}")
-        if not callable(getattr(review_model, "review", None)):
-            ap.error("review adapter must implement review(candidate)")
+        if review_model is None or not callable(getattr(review_model, "review", None)):
+            ap.error("configured model review adapter must implement review(candidate)")
     if args.mode == "status":
         print(json.dumps(status(config), ensure_ascii=False))
         return 0

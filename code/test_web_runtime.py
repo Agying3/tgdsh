@@ -1,5 +1,6 @@
 """Offline runtime tests with fake collector, JEV, DSH and operator transport."""
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -171,6 +172,53 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual({row[0] for row in calls}, {commands.DESTINATION})
         self.assertEqual({row[1] for row in calls}, {commands.ACK_SCOPE, commands.REPLY_SCOPE})
 
+    def test_gotd_operator_commands_are_identity_gated_deduplicated_and_replied(self):
+        class FakeProcess:
+            def __init__(self):
+                self.history = []
+                self.calls = []
+            def read(self, operation, **kwargs):
+                self.calls.append((operation, kwargs))
+                if operation == "chats":
+                    return [{"peer": {"id": int(commands.ALLOWED_PEER), "username": commands.ALLOWED_USERNAME}}]
+                return list(self.history)
+            def runner(self, argv, **kwargs):
+                self.calls.append(("send", argv))
+                return type("Result", (), {"stdout": '{"id":99}\n'})()
+        fake = FakeProcess()
+        runtime = self.runtime(poll=None)
+        runtime.gotd.process = fake
+        runtime.flush = None
+        runtime.config.tg_executable = Path("tg.exe")
+        runtime.operator_enabled = True
+        first = runtime.poll_operator()
+        self.assertTrue(first["identity_ok"])
+        self.assertEqual(first["results"], [])
+        fake.history.append({"id": 11, "out": False,
+                             "from": {"id": commands.ALLOWED_PEER}, "text": "有什么目标"})
+        second = runtime.poll_operator()
+        third = runtime.poll_operator()
+        self.assertEqual(len(second["results"]), 1)
+        self.assertEqual(third["results"], [])
+        flushed = runtime.flush_operator()
+        self.assertEqual(len(flushed), 2)
+        send_calls = [argv for operation, argv in fake.calls if operation == "send"]
+        self.assertEqual(len(send_calls), 2)
+        self.assertTrue(all(argv[argv.index("--peer") + 1] == f"id:{commands.ALLOWED_PEER}" for argv in send_calls))
+
+    def test_gotd_operator_requires_matching_cached_identity(self):
+        class FakeProcess:
+            def read(self, operation, **kwargs):
+                if operation == "chats":
+                    return [{"peer": {"id": int(commands.ALLOWED_PEER), "username": "someone-else"}}]
+                raise AssertionError("history read must be blocked")
+        runtime = self.runtime(poll=None)
+        runtime.gotd.process = FakeProcess()
+        runtime.operator_enabled = True
+        result = runtime.poll_operator()
+        self.assertFalse(result["identity_ok"])
+        self.assertFalse(runtime.operator_verified)
+
     def test_single_instance_and_stop_status(self):
         first = wr.InstanceLock(self.config.lock)
         second = wr.InstanceLock(self.config.lock)
@@ -213,6 +261,12 @@ class WebRuntimeTests(unittest.TestCase):
         expected = self.root / "gotd-cli" / "groups.json"
         self.assertEqual(wr.default_groups_file(self.root), expected.resolve())
 
+    def test_product_data_home_override_supports_packaged_localappdata(self):
+        with patch.dict(os.environ, {"DSHTARGETBOT_HOME": str(self.root)}, clear=False):
+            self.assertEqual(wr.product_data_dir(), self.root.resolve())
+            self.assertEqual(wr.default_groups_file(), (self.root / "gotd-cli" / "groups.json").resolve())
+            self.assertEqual(wr.default_tg_executable(), (self.root / "gotd-cli" / "tg.exe").resolve())
+
     def test_offline_gate_failure_disables_operator_poll_and_flush(self):
         runtime = wr.WebRuntime(self.config, poll=lambda *a: self.fail("poll bypassed gate"),
                                 flush=lambda *a, **k: self.fail("flush bypassed gate"))
@@ -228,6 +282,7 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertIn("if ($current.running)", wrapper)
         self.assertIn("Start-Process", wrapper)
         self.assertIn("-WindowStyle Hidden", wrapper)
+        self.assertIn("DSHTARGETBOT_HOME", wrapper)
 
     def test_poll_does_not_run_jev_or_review(self):
         runtime = self.runtime(poll=lambda *args: {"identity_ok": False}, flush=lambda *args, **kwargs: None)
@@ -238,32 +293,74 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(wr.POLL_SECONDS, 15)
         self.assertLessEqual(wr.POLL_SECONDS, 20)
 
-    def test_loop_scans_every_17_minutes_not_every_poll(self):
+    def test_loop_triggers_batches_by_event_timer_and_polls_operator_separately(self):
         current = [0.0]
         scans, polls = [], []
         config = self.config
+        due_at = [120.0]
+        class Activity:
+            def clear(self): pass
+            def wait(self, seconds):
+                current[0] += seconds
+                if current[0] >= 123:
+                    config.stop.touch()
         class FakeRuntime:
-            def __init__(self, cfg, adapter=None, session=None): pass
+            def __init__(self, cfg, adapter=None, session=None):
+                self.activity = Activity()
+                self.watch_status = {}
+                self.operator_enabled = False
+                self.stopped = False
             def prepare(self): return 0
-            def scan(self):
+            def start_watch(self): pass
+            def stop_watch(self): self.stopped = True
+            def batch_delay(self):
+                return max(0.0, due_at[0] - current[0]) if due_at else None
+            def scan(self, **kwargs):
                 scans.append(current[0])
-                return {}
+                due_at.clear()
+                return {"review_adapter": "fake"}
             def poll_operator(self):
                 polls.append(current[0])
                 return {"identity_ok": True}
             def consume_instructions(self): return {"scanned": False, "paused": False}
             def flush(self, *args, **kwargs): pass
-        def sleep(seconds):
-            current[0] += seconds
-            if current[0] >= 2050:
-                config.stop.touch()
         with patch.object(wr, "WebRuntime", FakeRuntime), \
-             patch.object(wr.time, "monotonic", side_effect=lambda: current[0]), \
-             patch.object(wr.time, "sleep", side_effect=sleep):
+             patch.object(wr.time, "monotonic", side_effect=lambda: current[0]):
             wr.run(config)
-        self.assertEqual(scans, [0, 1020, 2040])
-        self.assertGreater(len(polls), 100)
+        self.assertEqual(scans, [120.0])
+        self.assertGreater(len(polls), 5)
         self.assertTrue(all(b - a >= 17 for a, b in zip(polls, polls[1:])))
+
+    def test_event_batch_waits_for_quiet_or_max_age_and_never_exceeds_50(self):
+        runtime = self.runtime([item(i) for i in range(60)])
+        result = runtime.scan(process=False)
+        self.assertEqual(result["stored"], 60)
+        self.assertGreater(runtime.batch_delay(), 100)
+        db = sqlite3.connect(self.config.database)
+        db.execute("UPDATE messages SET collected_at=datetime('now','-3 minutes')")
+        db.commit()
+        db.close()
+        self.assertLessEqual(runtime.batch_delay(), 0)
+        processed = runtime.scan(collect_history=False)
+        self.assertEqual(processed["batch_size"], 50)
+        db = sqlite3.connect(self.config.database)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE processed=1").fetchone()[0], 50)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM messages WHERE processed=0").fetchone()[0], 10)
+        db.close()
+        self.assertLessEqual(runtime.batch_delay(), 0)
+
+    def test_runtime_settings_load_gotd_paths_and_proxy(self):
+        settings_dir = self.root / "gotd-cli"
+        settings_dir.mkdir()
+        runtime_file = settings_dir / "runtime.json"
+        runtime_file.write_text(json.dumps({
+            "tg_config": "C:/private/gotd.yaml",
+            "tg_proxy": "socks5://127.0.0.1:10808",
+            "tg_executable": "C:/private/tg.exe",
+        }), encoding="utf-8")
+        settings = wr.load_runtime_settings(self.root, self.root / "groups.json")
+        self.assertEqual(settings["tg_proxy"], "socks5://127.0.0.1:10808")
+        self.assertEqual(settings["tg_config"], "C:/private/gotd.yaml")
 
     def test_whitelisted_instruction_queue_consumed_once(self):
         runtime = self.runtime()
@@ -273,7 +370,7 @@ class WebRuntimeTests(unittest.TestCase):
             return {"stored": 0, "queue": {"pending": 0}, "collector_error": None}
         def review():
             reviews.append(1)
-            return {"reviewed": 0, "queue": {"pending": 0}, "dsh": "unavailable_unverified"}
+            return {"reviewed": 0, "queue": {"pending": 0}, "review_adapter": "unavailable_unverified"}
         store = commands.CommandStore(str(self.config.audit))
         self.assertTrue(store.queue_instruction(commands.ALLOWED_PEER, "m1", "scan"))
         self.assertFalse(store.queue_instruction(commands.ALLOWED_PEER, "m1", "scan"))
