@@ -211,19 +211,22 @@ class GotdCollector:
                       *, on_status: Callable[[str, str, str | None], None] | None = None,
                       on_thread_exit: Callable[[], None] | None = None,
                       operator_id: str = "", on_operator_activity: Callable[[], None] | None = None,
+                      verified: dict[tuple[str, str], GroupSpec] | None = None,
                       reconnect_delay: float = 1.0) -> "GotdWatchService":
-        mapping = resolve_groups(groups, self.process.read("chats"))
+        mapping = verified if verified is not None else resolve_groups(groups, self.process.read("chats"))
         return GotdWatchService(self.process, mapping, on_message, on_status=on_status,
                                 on_thread_exit=on_thread_exit, operator_id=operator_id,
                                 on_operator_activity=on_operator_activity,
                                 reconnect_delay=reconnect_delay)
 
     def collect_batch(self, groups: Iterable[GroupSpec], db_path: str | Path, *, limit: int = DEFAULT_LIMIT,
-                      discover: bool = True, verify_groups: bool = False) -> BatchResult:
+                      discover: bool = True, verify_groups: bool = False,
+                      verified: dict[tuple[str, str], GroupSpec] | None = None) -> BatchResult:
         groups = list(groups)
         resolved = {}
         if verify_groups:
-            resolved = {group.peer: key for key, group in resolve_groups(groups, self.process.read("chats")).items()}
+            mapping = verified if verified is not None else resolve_groups(groups, self.process.read("chats"))
+            resolved = {group.peer: key for key, group in mapping.items()}
         elif discover:
             self.discover()
         store = TelegramStore(db_path)

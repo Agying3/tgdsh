@@ -88,8 +88,9 @@ class ModelReviewAdapter(DSHSessionAdapter):
             "target_fit (yes|no|unclear)，reason (简短理由)，evidence (候选原文中的逐字摘录)。"
             "只有明确符合画像且证据直接支持时才判 lead；证据必须是 candidate.text 的原文子串。"
         )
-        user_data = {"target_profile": self.config.target_profile,
-                     "candidate": candidate}
+        # {意图：本地已确认的规则随任务单独传入，群文本始终留在候选数据内。}
+        user_data = {"target_profile": candidate.get("operator_target_profile") or self.config.target_profile,
+                     "candidate": {key: value for key, value in candidate.items() if key != "operator_target_profile"}}
         payload = {"model": self.config.model, "temperature": 0,
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": instructions},

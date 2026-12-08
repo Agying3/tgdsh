@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from notify_round import DEFAULT_LIMIT, FIT_LIMITS, TAIL_CLOCK, beijing, clean
 from review_notify import NotificationOutbox
+from operator_rules import parse_rule
 
 ALLOWED_PEER = "7378507277"
 ALLOWED_USERNAME = "Agying3"
@@ -128,6 +129,13 @@ def sanitize_command(text: str) -> str:
 
 def parse(text: str) -> Intent:
     body = sanitize_command(text)
+    rule = parse_rule(body)
+    if rule is not None:
+        return Intent(rule[0], body, rule[1])
+    if body.rstrip("。？！?！ ") in ("待确认", "查看待确认", "有什么待确认线索"):
+        return Intent("pending_targets", body)
+    if body.rstrip("。？！?！ ") in ("新目标", "有什么新目标"):
+        return Intent("new_targets", body)
     if FILTER_REVIEW_REQUEST.fullmatch(body):
         return Intent("filter_review", body)
     who = detect_mark_contacted(body)
@@ -530,7 +538,9 @@ def render_targets(rows: list[dict], live_names: dict[str, str] | None = None,
         user = r.get("username") or "无"
         lines.append(f"\n{i}. {name_line}")
         lines.append(f"   {clean(r.get('sender')) or '(未知)'} · {user} · {beijing(r.get('message_time') or '')}")
-        lines.append(f"   「{excerpt(r.get('text') or '')}」")
+        source = r.get("evidence") or excerpt(r.get("text") or "")
+        original_status = "（原文已过保留期）" if r.get("source_expired") else ""
+        lines.append(f"   「{clean(source)[:240]}」{original_status}")
         fit = str(r.get("ccmax_fit") or "").lower()
         if fit == "unclear":
             lines.append("   【试探】他可能要官key，先试探能不能接受中转")
@@ -716,7 +726,9 @@ def status_summary(db: str) -> dict:
 HELP_TEXT = (
     "可用指令：\n"
     "· 目标 / 有什么目标 / 下游 / 新目标 / 汇报目标 — 当前候选\n"
-    "· 筛选复查 — 处理一批待筛消息，再回一份确认求购线索\n"
+    "· 筛选复查 — 处理一批待筛消息，再回一份确认线索\n"
+    "· 待确认 / 新目标 — 查询需要观察或尚未汇报的线索\n"
+    "· 更新筛选规则：你的条件 — 预览规则，再用编号确认\n"
     "· 扫描一次 / 重新扫描 — 排队一轮只读采集\n"
     "· 停止采集 / 启动采集 — 暂停或恢复群扫描和分析；运营私聊监听继续\n"
     "· 复核待处理 — 排队 DSV4.1F 复核\n"
@@ -733,6 +745,9 @@ INSTRUCTION_TEXT = {
     "pause_scan": "已收到停止采集请求，运行时确认后生效；运营私聊监听继续。",
     "resume_scan": "已收到启动/继续请求，运行时确认后恢复群采集和分析。",
     "filter_review": "将处理一批本地待筛消息并复核，再回复确认线索。",
+    "rule_propose": "将生成筛选规则草案。",
+    "rule_confirm": "将确认指定规则。",
+    "rule_cancel": "将取消指定规则草案。",
 }
 
 
@@ -768,7 +783,7 @@ def _reject(reason: str) -> dict:
 
 def handle(text: str, peer: str, message_id: str, db: str = DB, dry_run: bool = False,
            store: CommandStore | None = None, states: "LeadStates | None" = None,
-           *, report: Callable[[], str] | None = None) -> dict:
+           *, report: Callable[[str], str] | None = None) -> dict:
     """Route one incoming private message. Writes audit rows unless dry_run."""
     peer = str(peer)
     if peer != ALLOWED_PEER:
@@ -799,11 +814,11 @@ def handle(text: str, peer: str, message_id: str, db: str = DB, dry_run: bool = 
 
 
 def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, result, states, report) -> dict:
-    if report is not None and intent.kind in ("targets", "notify"):
-        result["reply"] = report()
+    if report is not None and intent.kind in ("targets", "notify", "new_targets", "pending_targets", "status"):
+        result["reply"] = report(intent.kind)
         if intent.kind == "notify":
             result["notify_to"] = DESTINATION
-    elif intent.kind == "targets":
+    elif intent.kind in ("targets", "new_targets"):
         names = load_group_names()
         rep = build_report(db, states, live_names=names)
         result["reply"] = rep["text"]
@@ -812,7 +827,8 @@ def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, resu
         result["groups_unverified"] = sorted({str(r["group_peer"]) for r in rows} - set(names))
     elif intent.kind in INSTRUCTION_TEXT:
         if store and not dry_run:
-            created = store.queue_instruction(peer, message_id, intent.kind, intent.text)
+            created = store.queue_instruction(peer, message_id, intent.kind,
+                                              intent.arg if intent.kind.startswith("rule_") else intent.text)
             result["queued_new"] = created
             result["reply"] = ("已收到，指令已排队。" if created else "这条指令此前已排队，未重复执行。")
             result["reply"] += "\n" + INSTRUCTION_TEXT[intent.kind]

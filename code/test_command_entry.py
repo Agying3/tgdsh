@@ -58,8 +58,9 @@ def make_observation_db() -> str:
 
 class ParseTests(unittest.TestCase):
     def test_target_synonyms(self):
-        for text in ("目标", "有什么目标", "下游", "新目标", "汇报目标", "目标汇报", "有没有目标"):
+        for text in ("目标", "有什么目标", "下游", "汇报目标", "目标汇报", "有没有目标"):
             self.assertEqual(ce.parse(text).kind, "targets", text)
+        self.assertEqual(ce.parse("新目标").kind, "new_targets")
 
     def test_instruction_synonyms(self):
         self.assertEqual(ce.parse("扫描一次").kind, "scan")

@@ -438,10 +438,10 @@ class TelegramStore:
             return None
         return max(0.0, float(row["newest_age"] or 0)), max(0.0, float(row["oldest_age"] or 0)), int(row["count"])
 
-    def mark_failed(self, keys: Iterable[tuple[str, str, str]], error: str, max_attempts: int = 5) -> int:
+    def mark_failed(self, keys: Iterable[tuple[str, str, str]], error: str, max_attempts: int | None = 5) -> int:
         count = 0
         for group_peer, message_id, sender_peer in keys:
-            self.conn.execute("UPDATE messages SET retry_count=retry_count+1,last_error=?,dead_letter=CASE WHEN retry_count+1>=? THEN 1 ELSE 0 END,next_attempt_at=datetime('now', '+' || MIN(3600, (1 << MIN(retry_count, 10))) || ' seconds') WHERE group_peer=? AND message_id=? AND COALESCE(sender_peer,'')=? AND processed=0 AND dead_letter=0", (strip_credentials(str(error))[:1000], int(max_attempts), str(group_peer), str(message_id), str(sender_peer or "")))
+            self.conn.execute("UPDATE messages SET retry_count=retry_count+1,last_error=?,dead_letter=CASE WHEN retry_count+1>=? THEN 1 ELSE 0 END,next_attempt_at=datetime('now', '+' || MIN(3600, (1 << MIN(retry_count, 10))) || ' seconds') WHERE group_peer=? AND message_id=? AND COALESCE(sender_peer,'')=? AND processed=0 AND dead_letter=0", (strip_credentials(str(error))[:1000], max_attempts, str(group_peer), str(message_id), str(sender_peer or "")))
             count += self.conn.execute("SELECT changes()").fetchone()[0]
         self.conn.commit()
         return count

@@ -103,6 +103,79 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(result["enqueued"], 0)
         self.assertEqual(self.adapter.calls, [])
 
+    def test_confirmed_rule_rescreens_pending_but_keeps_completed_history(self):
+        runtime = self.runtime([item(2), item(3, sender="66")])
+        runtime.scan(review_limit=1)
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            commands.handle("以后只看采购图像 API 的人", commands.ALLOWED_PEER, "21",
+                            str(self.config.database), store=store)
+            runtime.consume_instructions()
+            self.assertEqual(runtime.active_rule(), (0, ""))
+            commands.handle("确认规则 1", commands.ALLOWED_PEER, "22",
+                            str(self.config.database), store=store)
+            runtime.consume_instructions()
+            self.assertEqual(runtime.active_rule(), (1, "采购图像 API 的人"))
+        finally:
+            store.close()
+        runtime.scan(collect_history=False)
+        self.assertEqual(len(self.adapter.calls), 2)
+        self.assertIn("采购图像 API", self.adapter.calls[-1]["operator_target_profile"])
+        db = sqlite3.connect(self.config.database)
+        try:
+            revisions = db.execute("""SELECT json_extract(answers_json,'$._operator_rule_revision')
+                FROM jev_results ORDER BY 1""").fetchall()
+            self.assertEqual(revisions, [(0,), (1,)])
+        finally:
+            db.close()
+        self.assertIn("目标 1 条", runtime.report())
+
+    def test_new_target_is_marked_only_after_confirmed_reply_delivery(self):
+        runtime = self.runtime([item(2)])
+        runtime.scan()
+        senders = []
+        payload = runtime.report("new_targets", sent_senders=senders)
+        self.assertEqual(senders, ["55"])
+        runtime.enqueue_reply("cmd:synthetic:1", payload, senders)
+        self.assertIn("没有尚未汇报", runtime.report("new_targets"))
+        runtime.flush = None
+        runtime.operator_verified = True
+        with patch.object(runtime, "_send_operator_message", return_value="101"):
+            self.assertEqual(len(runtime.flush_operator()), 1)
+        self.assertIn("没有尚未汇报", runtime.report("new_targets"))
+        self.assertIn("目标 1 条", runtime.report())
+
+    def test_review_failure_after_a_success_starts_incident(self):
+        from dsh_review import DSHUnavailable
+
+        class InterruptedAdapter(FakeAdapter):
+            def review(self, candidate):
+                if self.calls:
+                    raise DSHUnavailable("synthetic timeout")
+                return super().review(candidate)
+
+        runtime = self.runtime([item(2), item(3)], adapter=InterruptedAdapter())
+        first = runtime.scan()
+        self.assertEqual(first["reviewed"], 1)
+        self.assertIn("review", runtime.faults.active())
+
+    def test_folder_refresh_replaces_scope_and_failure_does_not_fall_back(self):
+        from gotd_collector import GroupSpec, TgCliProtocolError
+        self.config.groups.write_text(json.dumps([{"peer": "@legacy"}]), encoding="utf-8")
+        self.config.folder_id = 8
+        runtime = self.runtime()
+        with patch("tg_folder_sync.read_shared_groups", side_effect=[
+            {("channel", "1"): GroupSpec("@first")}, {("channel", "2"): GroupSpec("@second")}, {},
+            TgCliProtocolError("unavailable")
+        ]) as reader:
+            for expected in (["@first"], ["@second"], []):
+                runtime.refresh_folder()
+                self.assertEqual([g.peer for g in runtime.monitor_groups()], expected)
+            self.assertEqual([g.peer for g in reader.call_args_list[1].args[2]], ["@first"])
+            with self.assertRaises(TgCliProtocolError):
+                runtime.refresh_folder()
+            self.assertEqual(runtime.monitor_groups(), [])
+
     def test_unverified_adapter_leaves_pending(self):
         adapter = FakeAdapter()
         adapter.interface_verified = False

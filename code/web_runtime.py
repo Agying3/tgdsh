@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,6 +21,9 @@ import observer
 import review_round
 import gotd_collector
 from dsh_review import DSHSessionAdapter, DSHUnavailable, ReviewQueue, default_adapter
+from fault_alerts import FAULT_LABELS, FAULT_SCOPE, FaultAlerts
+from lead_lifecycle import LeadLifecycle
+from operator_rules import RuleBook, model_profile
 from review_notify import NotificationOutbox
 from telegram_store import TelegramStore
 
@@ -33,6 +36,10 @@ REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
 MAX_BATCH = 50
 REVIEW_SLICE = 5
+REPLY_RECEIPTS_SCHEMA = """CREATE TABLE IF NOT EXISTS lead_reply_receipts(
+    reply_key TEXT NOT NULL,sender_peer TEXT NOT NULL,
+    PRIMARY KEY(reply_key,sender_peer)
+)"""
 
 
 @dataclass
@@ -49,6 +56,7 @@ class Config:
     tg_executable: Path | None = None
     tg_config: Path | None = None
     tg_proxy: str = ""
+    folder_id: int | None = None
 
     @property
     def database(self): return self.data / "telegram-observation.sqlite3"
@@ -88,7 +96,7 @@ def load_runtime_settings(data: Path, groups: Path) -> dict:
         except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
-            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "tg_executable", "tg_config", "tg_proxy", "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint", "model_review_model", "model_review_target_profile", "model_review_api_key_env") if k in raw})
+            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "tg_executable", "tg_config", "tg_proxy", "folder_id", "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint", "model_review_model", "model_review_target_profile", "model_review_api_key_env") if k in raw})
     return values
 
 
@@ -220,7 +228,7 @@ class WebRuntime:
     def __init__(self, config, *, collector=None, jev=None, adapter=None, poll=None, flush=None):
         self.config = config
         self.gotd = _gotd_client(config)
-        self.collector = collector or _default_collect
+        self.collector = collector or self.collect_history
         self.jev = jev or observer.run_jev
         self.adapter = DirectModelAdapter(adapter) if adapter is not None else default_adapter()
         if not callable(getattr(self.adapter, "review", None)):
@@ -236,6 +244,115 @@ class WebRuntime:
         self._watch_local = threading.local()
         self.watcher = None
         self.enabled_group_peers: set[str] = set()
+        self.folder_groups = None
+        self.folder_verified = None
+        self.previous_folder_groups = None
+        self.folder_error = None
+        self.faults = FaultAlerts(config.outbox, commands.DESTINATION)
+
+    def active_rule(self):
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            return RuleBook(store.db).active()
+        finally:
+            store.close()
+
+    def refresh_rule_queue(self, revision):
+        if not revision:
+            return
+        with closing(sqlite3.connect(self.config.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            # {意图：旧规则未完成复核的近期消息重新初筛，已完成审核保留版本。}
+            outdated = """SELECT m.group_peer,m.message_id,m.sender_peer
+                FROM messages m LEFT JOIN review_queue q
+                USING(group_peer,message_id,sender_peer)
+                JOIN jev_results j USING(group_peer,message_id,sender_peer)
+                WHERE (q.status='pending' OR
+                     (q.status IS NULL AND datetime(m.collected_at)>=datetime('now','-7 days')))
+                AND COALESCE(CASE WHEN json_valid(j.answers_json)
+                    THEN json_extract(j.answers_json,'$._operator_rule_revision') END,0)<>?"""
+            keys = db.execute(outdated, (revision,)).fetchall()
+            db.executemany("""UPDATE messages SET processed=0, retry_count=0, dead_letter=0,
+                next_attempt_at=CURRENT_TIMESTAMP,last_error='' WHERE group_peer=? AND message_id=? AND sender_peer=?""",
+                keys)
+            db.executemany("DELETE FROM jev_results WHERE group_peer=? AND message_id=? AND sender_peer=?", keys)
+            db.executemany("DELETE FROM review_queue WHERE group_peer=? AND message_id=? AND sender_peer=?", keys)
+
+    def lead_lifecycle(self):
+        return LeadLifecycle(self.config.database, threshold=self.config.threshold)
+
+    def maintain_leads(self):
+        with self.lead_lifecycle() as leads:
+            leads.sync_completed()
+            return leads.purge_expired()
+
+    def sync_report_receipts(self):
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            box.db.execute(REPLY_RECEIPTS_SCHEMA)
+            rows = box.db.execute("""SELECT r.reply_key,r.sender_peer
+                FROM lead_reply_receipts r JOIN private_notification_outbox o
+                ON o.message_id=r.reply_key WHERE o.destination=? AND o.group_peer=?
+                AND o.status='sent' AND COALESCE(o.remote_id,'')<>''""",
+                (commands.DESTINATION, commands.REPLY_SCOPE)).fetchall()
+            legacy = box.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_reported_senders'").fetchone()
+            prior = box.db.execute("""SELECT r.sender_peer FROM web_reported_senders r
+                JOIN private_notification_outbox o ON o.message_id=r.message_id WHERE o.destination=?
+                AND o.group_peer=? AND o.status='sent' AND COALESCE(o.remote_id,'')<>''""",
+                (commands.DESTINATION, commands.LEAD_SCOPE)).fetchall() if legacy else []
+            if rows or prior:
+                with self.lead_lifecycle() as leads:
+                    leads.mark_reported([row["sender_peer"] for row in (*rows, *prior)])
+                box.db.executemany("DELETE FROM lead_reply_receipts WHERE reply_key=? AND sender_peer=?", rows)
+        finally:
+            box.close()
+
+    def monitor_groups(self):
+        if self.config.folder_id is None:
+            return gotd_collector.load_groups(self.config.groups)
+        return self.folder_groups or []
+
+    def refresh_folder(self):
+        from tg_folder_sync import read_shared_groups
+
+        path = self.config.data / "folder-groups.json"
+        try:
+            previous = self.previous_folder_groups
+            if previous is None:
+                prior_path = path if path.exists() else self.config.groups
+                previous = gotd_collector.load_groups(prior_path) if prior_path.exists() else []
+            # {意图：文件夹配置生效后，只接受完整快照。失败时暂停采集，避免继续读取已移出的群。}
+            with self.telegram_access():
+                verified = read_shared_groups(self.gotd.process, self.config.folder_id, previous)
+                groups = list(verified.values())
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self.stop_watch()
+            self.enabled_group_peers.clear()
+            self.folder_groups = None
+            self.folder_verified = None
+            self.folder_error = type(exc).__name__
+            raise
+        if verified != self.folder_verified:
+            self.stop_watch()
+            self.enabled_group_peers.clear()
+            with self._watch_status_lock:
+                self.watch_status.clear()
+        self.folder_groups = self.previous_folder_groups = groups
+        self.folder_verified = verified
+        self.folder_error = None
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps([{"peer": g.peer, "name": g.name} for g in groups], ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+
+    def collect_history(self, config):
+        if config.folder_id is None:
+            return _default_collect(config)
+        if self.folder_groups is None:
+            raise RuntimeError("shared folder is unavailable")
+        result = self.gotd.collect_batch(self.folder_groups, config.database,
+                                        limit=config.message_limit, discover=False, verify_groups=True,
+                                        verified=self.folder_verified)
+        return result.items, result.report
 
     def _watch_store(self):
         store = getattr(self._watch_local, "store", None)
@@ -272,14 +389,15 @@ class WebRuntime:
             self.watch_status[str(peer)] = {"status": status, "error": error}
 
     def start_watch(self):
-        groups = gotd_collector.load_groups(self.config.groups)
+        groups = self.monitor_groups()
         if not groups:
             raise RuntimeError("no enabled groups configured")
         self.enabled_group_peers = {group.peer for group in groups}
         watcher = self.gotd.watch_service(groups, self.persist_watch_event,
                                           on_status=self._watch_status, on_thread_exit=self.close_watch_store,
                                           operator_id=commands.ALLOWED_PEER if self.operator_enabled else "",
-                                          on_operator_activity=self.signal_operator_activity)
+                                          on_operator_activity=self.signal_operator_activity,
+                                          verified=self.folder_verified)
         resolved = {group.peer for group in watcher.groups.values()}
         for group in groups:
             if group.peer not in resolved:
@@ -342,14 +460,18 @@ class WebRuntime:
         return recovered
 
     def review_pending(self, enqueue_candidates=False, limit=MAX_BATCH):
+        revision, rule = self.active_rule()
+        self.refresh_rule_queue(revision)
         conn = review_round.connect(str(self.config.database))
         queue = ReviewQueue(self.config.database)
         try:
-            added = review_round.queue_candidates(conn, queue) if enqueue_candidates else 0
+            added = review_round.queue_candidates(conn, queue, threshold=self.config.threshold) if enqueue_candidates else 0
             if self.config.context != 20 or queue.status()["pending"]:
                 for row in queue.db.execute("SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue WHERE status='pending'").fetchall():
                     payload = json.loads(row["payload_json"])
-                    payload["target_profile"] = self.config.target_profile
+                    payload["target_profile"] = model_profile(self.config.target_profile, revision, rule)
+                    if revision:
+                        payload["operator_target_profile"] = payload["target_profile"]
                     if self.config.context != 20:
                         count = max(0, int(self.config.context))
                         payload["context_before"] = payload.get("context_before", [])[-count:] if count else []
@@ -371,6 +493,8 @@ class WebRuntime:
             counts = queue.status()
         finally:
             queue.close(); conn.close()
+        if processed:
+            self.faults.record("review", processed[-1]["status"] != "completed")
         return {"enqueued": added, "reviewed": sum(r.get("status") == "completed" for r in processed), "queue": counts,
                 "review_error": review_error,
                 "review_adapter": "available" if getattr(self.adapter, "available", False) else "unavailable_unconfigured_or_unverified"}
@@ -383,6 +507,9 @@ class WebRuntime:
                         "review_adapter": "not_run_paused"}
         finally:
             control.close()
+        revision, rule = self.active_rule()
+        if process:
+            self.refresh_rule_queue(revision)
         try:
             if collect_history:
                 with self.telegram_access():
@@ -393,6 +520,8 @@ class WebRuntime:
         except Exception as exc:
             items, report = [], []
             collector_error = type(exc).__name__
+        if collect_history:
+            self.faults.record("telegram", bool(collector_error or any(row.get("status") == "failed" for row in report)))
         store = TelegramStore(str(self.config.database))
         try:
             inserted = store.insert_messages(items)
@@ -401,18 +530,37 @@ class WebRuntime:
             if pending and not callable(self.jev):
                 raise RuntimeError("JEV is not configured")
             for item in pending:
-                item["target_profile"] = self.config.target_profile
-            results = self.jev(pending, workers=4, store=store) if pending else []
+                item["target_profile"] = model_profile(self.config.target_profile, revision, rule)
+            if pending:
+                with self.lead_lifecycle() as leads:
+                    observed = {row["sender_peer"] for row in leads.pending_confirmations(
+                        include_expired=False, rule_revision=revision, limit=None) if row["sender_peer"]}
+                    for item in pending:
+                        if item["sender_peer"] in observed:
+                            nearby = leads.observed_sender_context(item["sender_peer"], item["group_peer"], item["message_id"], limit=5)
+                            item["context"] = [row["text"] for row in nearby] + item["context"]
+            try:
+                results = self.jev(pending, workers=4, store=store) if pending else []
+            except Exception:
+                self.faults.record("jev", True)
+                raise
+            if results:
+                successes = any(not row.get("error") for row in results)
+                failures = any(row.get("error") and not row.get("quarantined") for row in results)
+                if successes or failures:
+                    self.faults.record("jev", not successes)
             for result in results:
                 item = result["item"]
                 key = (str(item["group_peer"]), str(item["message_id"]), str(item.get("sender_peer") or ""))
                 if result.get("error"):
-                    store.mark_failed([key], str(result["error"]))
+                    store.mark_failed([key], str(result["error"]),
+                                      max_attempts=5 if result.get("quarantined") else None)
                     continue
                 usage = result.get("usage") or {}
                 store.record_jev_classification(cache_key=result["cache_key"], usage_owner=bool(result.get("usage_owner", True)),
                     group_peer=key[0], message_id=key[1], sender_peer=key[2], model=result.get("model") or "",
-                    answers=result.get("answers") or {}, input_tokens=int(usage.get("input_tokens") or 0),
+                    answers={**(result.get("answers") or {}), "_operator_rule_revision": revision},
+                    input_tokens=int(usage.get("input_tokens") or 0),
                     output_tokens=int(usage.get("output_tokens") or 0))
                 store.mark_processed([key])
         finally:
@@ -423,32 +571,81 @@ class WebRuntime:
             result.update(self.review_pending(enqueue_candidates=True, limit=review_limit))
         return result
 
-    def report(self):
-        candidates = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=200,
-                                             confirmed_buyers=True, threshold=self.config.threshold)
-        rows = []
-        seen = set()
-        for row in candidates:
-            sender = str(row.get("sender_peer") or "")
-            if not sender.isdecimal() or sender in seen:
-                continue
-            seen.add(sender)
-            rows.append(row)
-            if len(rows) == commands.MAX_ITEMS:
-                break
+    def report(self, intent="targets", *, sent_senders=None):
+        revision, _rule = self.active_rule()
+        with self.lead_lifecycle() as leads:
+            leads.sync_completed()
+        self.sync_report_receipts()
+        with self.lead_lifecycle() as leads:
+            if intent == "pending_targets":
+                rows = leads.pending_confirmations(limit=commands.MAX_ITEMS, rule_revision=revision)
+            else:
+                rows = leads.reportable(limit=commands.MAX_ITEMS, only_new=intent == "new_targets",
+                                        rule_revision=revision)
+        if intent == "new_targets":
+            box = NotificationOutbox(self.config.outbox)
+            try:
+                box.db.execute(REPLY_RECEIPTS_SCHEMA)
+                waiting = {record[0] for record in box.db.execute("""SELECT r.sender_peer
+                    FROM lead_reply_receipts r JOIN private_notification_outbox o
+                    ON o.message_id=r.reply_key WHERE o.destination=? AND o.group_peer=?
+                    AND o.status IN ('pending','sending','unknown')""",
+                    (commands.DESTINATION, commands.REPLY_SCOPE))}
+            finally:
+                box.close()
+            if waiting:
+                with self.lead_lifecycle() as leads:
+                    candidates = leads.reportable(limit=commands.MAX_ITEMS + len(waiting),
+                                                  only_new=True, rule_revision=revision)
+                rows = [row for row in candidates if row["sender_peer"] not in waiting][:commands.MAX_ITEMS]
+        if sent_senders is not None and intent != "pending_targets":
+            sent_senders.extend(row["sender_peer"] for row in rows)
         if not rows:
-            return "当前没有确认符合条件的求购线索。"
+            return {"new_targets": "当前没有尚未汇报的确认线索。",
+                    "pending_targets": "当前没有待确认线索。"}.get(
+                        intent, "当前没有确认符合条件的求购线索。")
+        if intent == "pending_targets":
+            for row in rows:
+                observation = "观察已到期" if row["observation_expired"] else "观察中"
+                row["reason"] = f"{observation}。{row['reason']}"
         names = {str(row["group_peer"]): row["group_name"] for row in rows if row.get("group_name")}
-        return commands.render_targets(rows, live_names=names, label="确认求购")
+        label = "待确认" if intent == "pending_targets" else ("确认线索" if revision else "确认求购")
+        return commands.render_targets(rows, live_names=names, label=label)
+
+    def operator_report(self, intent, *, sent_senders=None):
+        if intent != "status":
+            return self.report(intent, sent_senders=sent_senders)
+        counts = commands.status_summary(str(self.config.database))
+        faults = self.faults.active()
+        fault_lines = [f"{FAULT_LABELS[key]}持续失败 {age // 60} 分钟" for key, age in faults.items()]
+        lines = [f"采集 {counts['messages']} 条消息，覆盖 {counts['groups']} 个群。",
+                 f"复核确认 {counts['llm_lead']} 条，待确认 {counts['llm_uncertain']} 条。"]
+        return "\n".join(lines + fault_lines)
+
+    def enqueue_reply(self, reply_key, payload, senders=()):
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            box.db.execute(REPLY_RECEIPTS_SCHEMA)
+            box.db.execute("BEGIN IMMEDIATE")
+            try:
+                if box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE, reply_key, payload):
+                    box.db.executemany("INSERT INTO lead_reply_receipts VALUES(?,?)",
+                                       ((reply_key, peer) for peer in dict.fromkeys(senders)))
+                box.db.execute("COMMIT")
+            except BaseException:
+                box.db.execute("ROLLBACK")
+                raise
+        finally:
+            box.close()
 
     def consume_instructions(self):
         store = commands.CommandStore(str(self.config.audit))
         scanned = False
         paused = store.scans_paused()
         try:
-            entries = store.db.execute("SELECT id,peer,message_id,intent FROM pending_instructions WHERE status='queued' ORDER BY id").fetchall()
+            entries = store.db.execute("SELECT id,peer,message_id,intent,payload FROM pending_instructions WHERE status='queued' ORDER BY id").fetchall()
             for entry in entries:
-                ident, peer, mid, intent = entry
+                ident, peer, mid, intent, payload = entry
                 if str(peer) != commands.ALLOWED_PEER or intent not in commands.INSTRUCTION_TEXT:
                     store.db.execute("UPDATE pending_instructions SET status='failed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
                     store.db.commit()
@@ -456,14 +653,19 @@ class WebRuntime:
                 store.db.execute("UPDATE pending_instructions SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='queued'", (ident,))
                 store.db.commit()
                 try:
-                    if intent == "pause_scan":
+                    report_senders = []
+                    if intent.startswith("rule_"):
+                        result = RuleBook(store.db).apply(intent, payload or "", f"{peer}:{mid}")
+                    elif intent == "pause_scan":
                         store.set_scans_paused(True)
                         self.stop_watch()
                         paused = True
                         result = "群扫描和分析已暂停；运营私聊监听继续。可发“启动采集”恢复。"
                     elif intent == "resume_scan":
                         store.set_scans_paused(False)
-                        if self.watcher is None and self.config.groups.is_file():
+                        if self.watcher is None and self.config.folder_id is not None:
+                            self.refresh_folder()
+                        if self.watcher is None and (self.config.folder_id is not None or self.config.groups.is_file()) and self.monitor_groups():
                             self.start_watch()
                         paused = False
                         result = "群扫描和分析已恢复；运营私聊监听继续。"
@@ -482,19 +684,15 @@ class WebRuntime:
                         result = f"复核处理 {data['reviewed']} 条，待复核 {data['queue']['pending']} 条；复核模型 {data['review_adapter']}。"
                     elif intent == "filter_review":
                         if paused:
-                            result = "群消息筛选已暂停。\n" + self.report()
+                            result = "群消息筛选已暂停。\n" + self.report(sent_senders=report_senders)
                         else:
                             data = self.scan(collect_history=False, review_limit=REVIEW_SLICE)
                             scanned = True
                             result = (f"本轮初筛 {data['batch_size']} 条，复核完成 {data['reviewed']} 条，"
-                                      f"待复核 {data['queue']['pending']} 条。\n\n" + self.report())
+                                      f"待复核 {data['queue']['pending']} 条。\n\n" + self.report(sent_senders=report_senders))
                     else:
-                        result = self.report()
-                    box = NotificationOutbox(self.config.outbox)
-                    try:
-                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE, f"cmd:{commands.ALLOWED_PEER}:{mid}:result", result)
-                    finally:
-                        box.close()
+                        result = self.report(sent_senders=report_senders)
+                    self.enqueue_reply(f"cmd:{commands.ALLOWED_PEER}:{mid}:result", result, report_senders)
                     store.db.execute("UPDATE pending_instructions SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
                 except Exception as exc:
                     store.db.execute("UPDATE pending_instructions SET status='failed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
@@ -588,12 +786,16 @@ class WebRuntime:
                     text = commands.sanitize_command(message.get("text") or "")
                     message_id = str(message["id"])
                     if text:
+                        senders = []
                         result = commands.handle(text, commands.ALLOWED_PEER, message_id,
-                                                 str(self.config.database), False, store, report=self.report)
+                            str(self.config.database), False, store,
+                            report=lambda intent: self.operator_report(intent, sent_senders=senders))
                         result["message_id"] = message_id
                         results.append(result)
-                        if result.get("first_time") and result.get("reply") and result.get("intent") != "filter_review":
-                            commands.queue_reply(store, message_id, result["reply"], outbox=str(self.config.outbox))
+                        if (result.get("first_time") and result.get("reply")
+                                and result.get("intent") != "filter_review"
+                                and not str(result.get("intent") or "").startswith("rule_")):
+                            self.enqueue_reply(f"cmd:{commands.ALLOWED_PEER}:{message_id}", result["reply"], senders)
                 last_id = int(message["id"])
                 store.db.execute(
                     "INSERT INTO runtime_control(key,value,updated_at) VALUES('operator_last_message_id',?,CURRENT_TIMESTAMP) "
@@ -637,12 +839,12 @@ class WebRuntime:
         box = NotificationOutbox(str(self.config.outbox))
         flushed = []
         try:
-            # {意图：继续本地筛选，私聊只出指令回复；历史自动汇报队列保留供核对。}
+            # {意图：只出指令回复与故障提醒，保留历史线索汇报记录。}
             rows = list(box.db.execute(
                 "SELECT group_peer,message_id FROM private_notification_outbox "
-                "WHERE destination=? AND group_peer=? AND status='pending' "
+                "WHERE destination=? AND group_peer IN (?,?) AND status='pending' "
                 "ORDER BY created_at,rowid LIMIT 20",
-                (commands.DESTINATION, commands.REPLY_SCOPE)))
+                (commands.DESTINATION, commands.REPLY_SCOPE, FAULT_SCOPE)))
             if rows:
                 with self.telegram_access():
                     for row in rows:
@@ -655,6 +857,8 @@ class WebRuntime:
                             flushed.append({"scope": row["group_peer"], "message_id": row["message_id"]})
         finally:
             box.close()
+        if flushed:
+            self.sync_report_receipts()
         return flushed
 
     def service_operator(self, state):
@@ -669,10 +873,11 @@ class WebRuntime:
             state["operator_identity_error"] = result.get("reason")
             self.next_operator_recovery = time.monotonic() + OPERATOR_RECOVERY_SECONDS
         sent = len(self.flush_operator()) if state.get("operator_identity_ok") else 0
-        controls = self.consume_instructions()
-        state["scans_paused"] = controls["paused"]
         if state.get("operator_identity_ok"):
+            controls = self.consume_instructions()
+            state["scans_paused"] = controls["paused"]
             state["operator_sent"] = sent + len(self.flush_operator())
+        state["active_faults"] = self.faults.active()
 
 
 def run(config, adapter=None):
@@ -714,16 +919,29 @@ def run(config, adapter=None):
                 try:
                     if now >= next_recovery and hasattr(runtime, "telegram_access"):
                         next_recovery = now + RECOVERY_SECONDS
+                        if config.folder_id is not None:
+                            try:
+                                runtime.refresh_folder()
+                            except Exception:
+                                runtime.faults.record("telegram", True)
+                                state["folder_error"] = runtime.folder_error
+                            else:
+                                state.pop("folder_error", None)
                         state["recovery"] = runtime.scan(process=False)
+                        if hasattr(runtime, "maintain_leads"):
+                            state["retention"] = runtime.maintain_leads()
                     if now >= next_watch and hasattr(runtime, "telegram_access") and runtime.watcher is None:
                         next_watch = now + WATCH_RETRY_SECONDS
-                        try:
-                            runtime.start_watch()
-                            state["watch_started"] = True
-                            state.pop("watch_start_error", None)
-                        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                        if config.folder_id is not None and not runtime.monitor_groups():
                             state["watch_started"] = False
-                            state["watch_start_error"] = type(exc).__name__
+                        else:
+                            try:
+                                runtime.start_watch()
+                                state["watch_started"] = True
+                                state.pop("watch_start_error", None)
+                            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                                state["watch_started"] = False
+                                state["watch_start_error"] = type(exc).__name__
                         write_status(config, **state)
                     delay = runtime.batch_delay()
                     if delay is not None and delay <= 0:
@@ -799,12 +1017,15 @@ def main():
     tg_executable = Path(settings.get("tg_executable") or default_tg_executable()).resolve()
     tg_config = Path(settings.get("tg_config") or (product_data / "gotd-cli" / "gotd.cli.yaml")).resolve()
     tg_proxy = str(settings.get("tg_proxy") or "").strip()
-    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile, message_limit, tg_executable, tg_config, tg_proxy)
+    folder_id = settings.get("folder_id")
+    if folder_id is not None and (type(folder_id) is not int or folder_id < 2):
+        ap.error("folder_id must be an integer greater than or equal to 2")
+    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile, message_limit, tg_executable, tg_config, tg_proxy, folder_id)
     try:
         config.groups.relative_to(product_data)
     except ValueError:
         ap.error("--groups must be inside this user's %LOCALAPPDATA%\\DSHTargetBot directory")
-    if args.mode == "run" and not config.groups.is_file():
+    if args.mode == "run" and config.folder_id is None and not config.groups.is_file():
         ap.error(f"groups configuration not found: {config.groups}")
     if args.mode == "run" and not config.tg_executable.is_file():
         ap.error(f"gotd executable not found: {config.tg_executable}")

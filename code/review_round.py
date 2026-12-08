@@ -43,10 +43,12 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-def queue_candidates(conn: sqlite3.Connection, queue) -> int:
+def queue_candidates(conn: sqlite3.Connection, queue, *, threshold: float = 0.50) -> int:
     """Persist all strictly-qualified candidates for resumable DSH review."""
     added = 0
     for candidate in candidates(conn):
+        if candidate["purchase_intent_score"] <= threshold:
+            continue
         key = (str(candidate["group_peer"]), str(candidate["message_id"]), str(candidate["sender_peer"]))
         queue.db.execute("BEGIN IMMEDIATE")
         try:
