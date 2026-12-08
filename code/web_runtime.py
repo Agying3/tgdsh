@@ -28,6 +28,7 @@ SCAN_SECONDS = 17 * 60
 POLL_SECONDS = 17
 RECOVERY_SECONDS = 300
 OPERATOR_RECOVERY_SECONDS = 300
+WATCH_RETRY_SECONDS = 30
 REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
 MAX_BATCH = 50
@@ -683,6 +684,7 @@ def run(config, adapter=None):
         config.stop.unlink(missing_ok=True)
         recovered = runtime.prepare()
         next_poll = next_recovery = time.monotonic()
+        next_watch = next_poll
         runtime.next_operator_recovery = next_poll
         next_review = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered, "review_adapter": "unavailable_unconfigured_or_unverified"}
@@ -713,10 +715,16 @@ def run(config, adapter=None):
                     if now >= next_recovery and hasattr(runtime, "telegram_access"):
                         next_recovery = now + RECOVERY_SECONDS
                         state["recovery"] = runtime.scan(process=False)
-                        if runtime.watcher is None:
+                    if now >= next_watch and hasattr(runtime, "telegram_access") and runtime.watcher is None:
+                        next_watch = now + WATCH_RETRY_SECONDS
+                        try:
                             runtime.start_watch()
                             state["watch_started"] = True
                             state.pop("watch_start_error", None)
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                            state["watch_started"] = False
+                            state["watch_start_error"] = type(exc).__name__
+                        write_status(config, **state)
                     delay = runtime.batch_delay()
                     if delay is not None and delay <= 0:
                         state["scan"] = runtime.scan(collect_history=False, review_limit=REVIEW_SLICE)
