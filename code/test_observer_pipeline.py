@@ -158,6 +158,12 @@ class ObserverPipelineTests(unittest.TestCase):
         self.assertNotEqual(base, cache_key({**item, "context": ["another public post"]}, "jev-latest"))
         self.assertNotEqual(base, cache_key(item, "jev-next"))
 
+    def test_cache_key_changes_with_target_profile(self):
+        item = result("1", .8)["item"]
+        buyer_key = cache_key({**item, "target_profile": "buyers"}, "jev-latest")
+        seller_key = cache_key({**item, "target_profile": "sellers"}, "jev-latest")
+        self.assertNotEqual(buyer_key, seller_key)
+
 
 if __name__ == "__main__":
     unittest.main()

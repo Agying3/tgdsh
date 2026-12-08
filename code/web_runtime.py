@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -25,6 +26,9 @@ from telegram_store import TelegramStore
 
 SCAN_SECONDS = 17 * 60
 POLL_SECONDS = 17
+RECOVERY_SECONDS = 300
+OPERATOR_RECOVERY_SECONDS = 300
+REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
 MAX_BATCH = 50
 
@@ -78,11 +82,11 @@ def load_runtime_settings(data: Path, groups: Path) -> dict:
     values = {}
     for path in (data / "gotd-cli" / "runtime.json", data / "runtime.json", data.parent / "gotd-cli" / "runtime.json", groups):
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
-            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "tg_executable", "tg_config", "tg_proxy", "jev_endpoint", "jev_model", "review_endpoint", "review_model", "review_profile", "model_review_endpoint", "model_review_model", "model_review_profile") if k in raw})
+            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "tg_executable", "tg_config", "tg_proxy", "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint", "model_review_model", "model_review_target_profile", "model_review_api_key_env") if k in raw})
     return values
 
 
@@ -161,7 +165,7 @@ def _default_collect(config):
     if not groups:
         raise RuntimeError("no enabled groups configured")
     result = _gotd_client(config).collect_batch(groups, config.database,
-        limit=max(1, config.message_limit), discover=True)
+        limit=max(1, config.message_limit), discover=False, verify_groups=True)
     return result.items, result.report
 
 
@@ -170,7 +174,7 @@ def default_tg_executable() -> Path:
 
 
 class DirectModelAdapter(DSHSessionAdapter):
-    """Boundary for an injected model; map its generic target_fit to legacy ccmax_fit.
+    """Boundary for a direct model API; map target_fit to ccmax_fit.
 
     # @ADR-0001：采集仅走 gotd/cli 只读边界；复核模型保持可替换且不扩大 Telegram 能力。
     """
@@ -239,7 +243,7 @@ def _enqueue_leads(database, outbox):
             payload = (f"复核目标：{row['sender']}\n群名：{row['group_name'] or '(未记录)'}（{row['group_peer']}）\n"
                        f"时间：{row['message_time'] or '(未记录)'} · 消息 {row['message_id']}\n"
                        f"JEV purchase_intent_score：{row['purchase_intent_score']:.2f}\n"
-                       f"原文摘录：{row['text'][:1200]}\nDSH decision：{row['decision']}\n"
+                       f"原文摘录：{row['text'][:1200]}\n复核结果：{row['decision']}\n"
                        f"适配度：{row['ccmax_fit']}\n理由：{row['reason'][:500]}\n原文证据：{row['evidence'][:500]}")
             box.db.execute("BEGIN IMMEDIATE")
             try:
@@ -269,6 +273,7 @@ class WebRuntime:
         self.operator_enabled = False
         self.operator_verified = False
         self.activity = threading.Event()
+        self.operator_activity = threading.Event()
         self.watch_status: dict[str, dict[str, str | None]] = {}
         self._watch_status_lock = threading.Lock()
         self._watch_local = threading.local()
@@ -292,16 +297,18 @@ class WebRuntime:
             return True
         return False
 
-    def close_watch_store(self, _peer=None):
+    def close_watch_store(self):
         store = getattr(self._watch_local, "store", None)
         if store is not None:
             store.close()
             del self._watch_local.store
 
-    def recover_watch_group(self, group):
-        """Backfill history before each stream start/reconnect to close event gaps."""
-        self.gotd.collect_batch([group], self.config.database,
-                                limit=max(1, self.config.message_limit), discover=False)
+    def telegram_access(self):
+        return self.watcher.exclusive() if self.watcher is not None else nullcontext()
+
+    def signal_operator_activity(self):
+        self.operator_activity.set()
+        self.activity.set()
 
     def _watch_status(self, peer, status, error):
         with self._watch_status_lock:
@@ -312,9 +319,17 @@ class WebRuntime:
         if not groups:
             raise RuntimeError("no enabled groups configured")
         self.enabled_group_peers = {group.peer for group in groups}
-        self.watcher = self.gotd.watch_service(
-            groups, self.persist_watch_event, on_status=self._watch_status,
-            before_watch=self.recover_watch_group, on_thread_exit=self.close_watch_store)
+        watcher = self.gotd.watch_service(groups, self.persist_watch_event,
+                                          on_status=self._watch_status, on_thread_exit=self.close_watch_store,
+                                          operator_id=commands.ALLOWED_PEER if self.operator_enabled else "",
+                                          on_operator_activity=self.signal_operator_activity)
+        resolved = {group.peer for group in watcher.groups.values()}
+        for group in groups:
+            if group.peer not in resolved:
+                self._watch_status(group.peer, "unavailable", "group_identity_not_resolved")
+        if not resolved:
+            raise gotd_collector.TgCliProtocolError("no configured group identities resolved")
+        self.watcher = watcher
         self.watcher.start()
 
     def stop_watch(self):
@@ -374,12 +389,14 @@ class WebRuntime:
         queue = ReviewQueue(self.config.database)
         try:
             added = review_round.queue_candidates(conn, queue) if enqueue_candidates else 0
-            if self.config.context != 20:
+            if self.config.context != 20 or queue.status()["pending"]:
                 for row in queue.db.execute("SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue WHERE status='pending'").fetchall():
                     payload = json.loads(row["payload_json"])
-                    count = max(0, int(self.config.context))
-                    payload["context_before"] = payload.get("context_before", [])[-count:] if count else []
-                    payload["context_after"] = payload.get("context_after", [])[:count]
+                    payload["target_profile"] = self.config.target_profile
+                    if self.config.context != 20:
+                        count = max(0, int(self.config.context))
+                        payload["context_before"] = payload.get("context_before", [])[-count:] if count else []
+                        payload["context_after"] = payload.get("context_after", [])[:count]
                     queue.db.execute("UPDATE review_queue SET payload_json=? WHERE group_peer=? AND message_id=? AND sender_peer=?",
                                      (json.dumps(payload, ensure_ascii=False), row["group_peer"], row["message_id"], row["sender_peer"]))
             processed = []
@@ -392,6 +409,8 @@ class WebRuntime:
                     review_error = type(exc).__name__
                 active = self.adapter if getattr(self.adapter, "interface_verified", False) and getattr(self.adapter, "available", False) else default_adapter()
                 processed = queue.run(ThresholdAdapter(active, self.config.threshold), limit=limit)
+                if processed and processed[-1]["status"] in ("unavailable", "deferred"):
+                    review_error = review_error or processed[-1]["status"]
             counts = queue.status()
         finally:
             queue.close(); conn.close()
@@ -411,7 +430,8 @@ class WebRuntime:
             control.close()
         try:
             if collect_history:
-                items, report = self.collector(self.config)
+                with self.telegram_access():
+                    items, report = self.collector(self.config)
                 collector_error = "all_groups_failed" if report and all(r.get("status") == "failed" for r in report) else None
             else:
                 items, report, collector_error = [], [], None
@@ -547,22 +567,27 @@ class WebRuntime:
     @staticmethod
     def _operator_chat_matches(row):
         peer = row.get("peer") if isinstance(row.get("peer"), dict) else row
-        return (str(peer.get("id") or "") == commands.ALLOWED_PEER
+        return (peer.get("type") == "user"
+                and str(peer.get("id") or "") == commands.ALLOWED_PEER
                 and str(peer.get("username") or "").lstrip("@").casefold() == commands.ALLOWED_USERNAME.casefold())
 
     def poll_operator_gotd(self):
         """Read commands after confirming the cached chat identity."""
+        stage = "chats"
+        self.operator_verified = False
         try:
-            chats = self.gotd.process.read("chats")
-            if not any(self._operator_chat_matches(row) for row in chats):
-                self.operator_verified = False
-                return {"identity_ok": False, "reason": "verified_operator_chat_not_found", "results": []}
-            self.operator_verified = True
-            messages = self.gotd.process.read("history", peer=f"id:{commands.ALLOWED_PEER}",
-                                              limit=max(200, int(self.config.message_limit)))
+            with self.telegram_access():
+                chats = self.gotd.process.read("chats")
+                if not any(self._operator_chat_matches(row) for row in chats):
+                    return {"identity_ok": False, "reason": "verified_operator_chat_not_found", "results": []}
+                stage = "history"
+                messages = self.gotd.process.read("history", peer=f"id:{commands.ALLOWED_PEER}",
+                                                  limit=max(50, self.config.message_limit),
+                                                  expected_peer=("user", commands.ALLOWED_PEER))
         except Exception as exc:
-            self.operator_verified = False
-            return {"identity_ok": False, "reason": type(exc).__name__, "results": []}
+            return {"identity_ok": False, "reason": f"{stage}:{exc}" if isinstance(exc, gotd_collector.TgCliProtocolError)
+                    else f"{stage}:{type(exc).__name__}", "results": []}
+        self.operator_verified = True
 
         store = commands.CommandStore(str(self.config.audit))
         results = []
@@ -589,7 +614,8 @@ class WebRuntime:
                 if int(message["id"]) <= last_id:
                     continue
                 sender = message.get("from") if isinstance(message.get("from"), dict) else {}
-                if message.get("out") is not True and str(sender.get("id") or "") == commands.ALLOWED_PEER:
+                # {意图：私聊历史已绑定到核验过的数字 ID，gotd 对部分私聊消息省略 from。}
+                if message.get("out") is False and (not sender or str(sender.get("id")) == commands.ALLOWED_PEER):
                     text = commands.sanitize_command(message.get("text") or "")
                     message_id = str(message["id"])
                     if text:
@@ -620,9 +646,10 @@ class WebRuntime:
         if self.config.tg_proxy:
             argv.extend(("--proxy", self.config.tg_proxy))
         argv.extend(("--output", "json", "send", "--peer",
-                     f"id:{commands.ALLOWED_PEER}", payload))
-        result = self.gotd.process.runner(argv, capture_output=True, encoding="utf-8",
-                                          check=True, shell=False, timeout=30)
+                     f"id:{commands.ALLOWED_PEER}", "--", payload))
+        with self.telegram_access():
+            result = self.gotd.process.runner(argv, capture_output=True, encoding="utf-8",
+                                              check=True, shell=False, timeout=30)
         rows = gotd_collector.parse_jsonl(getattr(result, "stdout", ""))
         for row in rows:
             for key in ("message_id", "id"):
@@ -647,14 +674,16 @@ class WebRuntime:
             rows = list(box.db.execute(
                 f"SELECT group_peer,message_id FROM private_notification_outbox "
                 f"WHERE destination=? AND group_peer IN ({marks}) AND status='pending' "
-                "ORDER BY created_at,rowid",
+                "ORDER BY created_at,rowid LIMIT 20",
                 (commands.DESTINATION, *commands.SENDABLE_SCOPES)))
-            for row in rows:
-                delivered = box.send_one(
-                    commands.DESTINATION, row["group_peer"], row["message_id"],
-                    lambda _destination, payload: self._send_operator_message(payload))
-                if delivered:
-                    flushed.append({"scope": row["group_peer"], "message_id": row["message_id"]})
+            if rows:
+                with self.telegram_access():
+                    for row in rows:
+                        delivered = box.send_one(
+                            commands.DESTINATION, row["group_peer"], row["message_id"],
+                            lambda _destination, payload: self._send_operator_message(payload))
+                        if delivered:
+                            flushed.append({"scope": row["group_peer"], "message_id": row["message_id"]})
         finally:
             box.close()
         return flushed
@@ -668,7 +697,8 @@ def run(config, adapter=None):
         runtime = WebRuntime(config, adapter=adapter)
         config.stop.unlink(missing_ok=True)
         recovered = runtime.prepare()
-        next_poll = time.monotonic()
+        next_poll = next_recovery = next_operator_recovery = time.monotonic()
+        next_review = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered, "review_adapter": "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))
         control = commands.CommandStore(str(config.audit))
@@ -676,39 +706,52 @@ def run(config, adapter=None):
             state["scans_paused"] = control.scans_paused()
         finally:
             control.close()
-        if not state["scans_paused"]:
-            try:
-                runtime.start_watch()
-                state["watch_started"] = True
-            except Exception as exc:
-                state["watch_started"] = False
-                state["watch_start_error"] = type(exc).__name__
         while not config.stop.exists():
             now = time.monotonic()
             if not state["scans_paused"]:
                 try:
+                    if now >= next_recovery and hasattr(runtime, "telegram_access"):
+                        next_recovery = now + RECOVERY_SECONDS
+                        state["recovery"] = runtime.scan(process=False)
+                        if runtime.watcher is None:
+                            runtime.start_watch()
+                            state["watch_started"] = True
+                            state.pop("watch_start_error", None)
                     delay = runtime.batch_delay()
                     if delay is not None and delay <= 0:
                         state["scan"] = runtime.scan(collect_history=False)
                         state["review_adapter"] = state["scan"].get("review_adapter", state["review_adapter"])
+                        next_review = time.monotonic() + REVIEW_RETRY_SECONDS
                         state.pop("scan_error", None)
-                    else:
-                        delay = None
-                    if delay is not None:
-                        state.pop("scan_error", None)
+                    elif now >= next_review and hasattr(runtime, "review_pending"):
+                        next_review = now + REVIEW_RETRY_SECONDS
+                        result = runtime.review_pending(enqueue_candidates=True)
+                        state["review"] = result
+                        state["review_adapter"] = result["review_adapter"]
                     state["watch_groups"] = dict(runtime.watch_status)
                 except Exception as exc:
                     state["scan_error"] = type(exc).__name__
+                    if getattr(runtime, "watcher", None) is None:
+                        state["watch_started"] = False
+                        state["watch_start_error"] = str(exc) if isinstance(exc, gotd_collector.TgCliProtocolError) else type(exc).__name__
             if time.monotonic() >= next_poll:
                 next_poll = time.monotonic() + POLL_SECONDS
                 try:
-                    result = runtime.poll_operator()
-                    state["operator_identity_ok"] = bool(result.get("identity_ok"))
+                    operator_activity = getattr(runtime, "operator_activity", None)
+                    poll_due = (operator_activity is None or getattr(runtime, "watcher", None) is None
+                                or operator_activity.is_set() or now >= next_operator_recovery)
+                    if poll_due:
+                        if operator_activity is not None:
+                            operator_activity.clear()
+                        result = runtime.poll_operator()
+                        state["operator_identity_ok"] = bool(result.get("identity_ok"))
+                        state["operator_identity_error"] = result.get("reason")
+                        next_operator_recovery = time.monotonic() + OPERATOR_RECOVERY_SECONDS
                     control_result = runtime.consume_instructions() if runtime.operator_enabled else {"scanned": False, "paused": state["scans_paused"]}
                     state["scans_paused"] = control_result["paused"]
-                    if result.get("identity_ok") and runtime.operator_enabled:
+                    if state.get("operator_identity_ok") and runtime.operator_enabled:
                         if hasattr(runtime, "flush_operator"):
-                            runtime.flush_operator()
+                            state["operator_sent"] = len(runtime.flush_operator())
                         else:
                             runtime.flush(config.cdp, str(config.outbox), send=True, dry_run=False)
                     state.pop("poll_error", None)
@@ -725,7 +768,6 @@ def run(config, adapter=None):
                     pass
             runtime.activity.clear()
             runtime.activity.wait(timeout)
-        runtime.stop_watch()
     finally:
         try:
             runtime.stop_watch()
@@ -740,7 +782,7 @@ def main():
     product_data = product_data_dir()
     default_data = (product_data / "web-runtime").resolve()
     bundled_groups = default_groups_file(product_data)
-    ap = argparse.ArgumentParser(description="Telegram Web runtime")
+    ap = argparse.ArgumentParser(description="Telegram gotd runtime")
     ap.add_argument("mode", choices=("run", "stop", "status"))
     ap.add_argument("--data-dir", type=Path, default=default_data)
     ap.add_argument("--groups", type=Path, default=bundled_groups)
@@ -751,6 +793,7 @@ def main():
     ap.add_argument("--context", type=int)
     ap.add_argument("--target-profile")
     args = ap.parse_args()
+    review_model = None
     data_dir = args.data_dir.resolve()
     try:
         data_dir.relative_to(product_data)
@@ -791,35 +834,32 @@ def main():
             "new TYPESAFE_API_KEY environment variable": os.environ.get("TYPESAFE_API_KEY"),
             "model review endpoint": settings.get("model_review_endpoint"),
             "model review model": settings.get("model_review_model"),
-            "model review profile": settings.get("model_review_profile"),
-            "MODEL_REVIEW_API_KEY environment variable": os.environ.get("MODEL_REVIEW_API_KEY"),
+            "model review target profile": settings.get("model_review_target_profile") or target_profile,
+            "MODEL_REVIEW_API_KEY environment variable": os.environ.get(str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY")),
         }
         missing = [name for name, value in required.items() if not str(value or "").strip()]
         if missing:
             ap.error("runtime is fail-closed; missing local configuration: " + ", ".join(missing))
         import jev_classify
         jev_classify.URL = str(settings["jev_endpoint"])
+        if not jev_classify.PROXIES and settings.get("jev_proxy"):
+            jev_classify.PROXIES = [str(settings["jev_proxy"])]
         os.environ["TYPESAFE_MODEL"] = str(settings["jev_model"])
         try:
             module = importlib.import_module("model_review_adapter")
         except ImportError as exc:
-            ap.error(f"fixed model_review_adapter unavailable: {exc}")
+            ap.error(f"model_review_adapter unavailable: {exc}")
         factory = getattr(module, "create_configured_adapter", None)
         if not callable(factory):
-            ap.error("fixed model_review_adapter must export create_configured_adapter()")
+            ap.error("model_review_adapter must export create_configured_adapter()")
         try:
-            review_env = {
-                "MODEL_REVIEW_ENDPOINT": str(settings["model_review_endpoint"]),
-                "MODEL_REVIEW_MODEL": str(settings["model_review_model"]),
-                "MODEL_REVIEW_TARGET_PROFILE": str(settings["model_review_profile"]),
-            }
-            review_key = os.environ["MODEL_REVIEW_API_KEY"]
             review_model = factory(
-                env=review_env,
-                auth_headers=lambda: {"Authorization": f"Bearer {review_key}"},
-            )
+                endpoint=str(settings["model_review_endpoint"]),
+                model=str(settings["model_review_model"]),
+                target_profile=str(settings.get("model_review_target_profile") or target_profile),
+                api_key_env=str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY"))
         except Exception as exc:
-            ap.error(f"review adapter initialization failed: {type(exc).__name__}")
+            ap.error(f"review model configuration failed: {type(exc).__name__}")
         if review_model is None or not callable(getattr(review_model, "review", None)):
             ap.error("configured model review adapter must implement review(candidate)")
     if args.mode == "status":

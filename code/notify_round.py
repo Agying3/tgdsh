@@ -25,10 +25,10 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import review_notify
-from web_collector import DEFAULT_CDP, Browser, with_reconnect
+
+DEFAULT_CDP = "http://127.0.0.1:9333"
 
 OUTBOX = "private-notify.sqlite3"
 SEARCH_ROWS = r"""JSON.stringify([...document.querySelectorAll('a.rp, .chatlist-chat')]
@@ -47,6 +47,8 @@ def verify(destination: str, cdp: str) -> dict:
     handle = destination.lstrip("@")
 
     async def run() -> dict:
+        from web_collector import Browser, with_reconnect
+
         async with Browser(cdp) as br:
             await br.js(
                 "(() => {const i = document.querySelector('.input-search-input');"
@@ -95,7 +97,7 @@ def beijing(stamp: str) -> str:
         return stamp or ""
     if value.tzinfo is None:
         return stamp
-    return value.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M (+08:00)")
+    return value.astimezone(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M (+08:00)")
 
 
 PUA = re.compile(r"[\ue000-\uf8ff\u200b-\u200f\u202a-\u202e]")
@@ -125,22 +127,33 @@ def build_payload(db: str, round_id: str, decisions: tuple[str, ...] = ("lead",)
     marks = ",".join("?" for _ in decisions)
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     try:
-        rows = conn.execute(
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "review_queue" not in tables:
+            rows = []
+        else:
+            review_columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
+            fit_expr = "r.ccmax_fit" if "ccmax_fit" in review_columns else "NULL"
+            rows = conn.execute(
             f"""SELECT r.message_id, r.sender_peer, r.decision, r.reason, r.purchase_intent_score,
+                       {fit_expr} AS ccmax_fit,
                        m.sender, m.group_peer, m.message_time, m.text,
                        (SELECT group_name FROM groups g WHERE g.group_peer = m.group_peer) AS gname,
                        (SELECT answers_json FROM jev_results j WHERE j.group_peer = m.group_peer
                           AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer LIMIT 1) AS answers
                 FROM llm_reviews r JOIN messages m
                   ON m.group_peer = r.group_peer AND m.message_id = r.message_id
+                 AND m.sender_peer IS r.sender_peer
+                JOIN review_queue q ON q.group_peer = r.group_peer AND q.message_id = r.message_id
+                 AND q.sender_peer = r.sender_peer AND q.status = 'completed'
                 WHERE r.decision IN ({marks})
+                  AND (r.decision <> 'lead' OR {fit_expr} = 'yes')
                 ORDER BY r.purchase_intent_score DESC""",
-            decisions,
-        ).fetchall()
+                decisions,
+            ).fetchall()
     finally:
         conn.close()
     lines = [f"TG 线索复核 {round_id}：{len(rows)} 条 lead"]
-    for i, (mid, sp, decision, reason, score, sender, gp, when, text, gname, answers) in enumerate(rows, 1):
+    for i, (mid, sp, decision, reason, score, fit, sender, gp, when, text, gname, answers) in enumerate(rows, 1):
         body = TAIL_CLOCK.sub("", clean(text))[:220].replace("\n", " / ").rstrip(" /")
         product = ""
         try:
@@ -162,7 +175,8 @@ def main() -> int:
     ap.add_argument("mode", choices=("verify", "preview", "enqueue", "status", "send"))
     ap.add_argument("--destination", default="@Agying3")
     ap.add_argument("--cdp", default=DEFAULT_CDP)
-    ap.add_argument("--db", default="telegram-observation.sqlite3")
+    ap.add_argument("--db", "--database", dest="db", default="telegram-observation.sqlite3",
+                    help="与审核命令共享的 Telegram observation SQLite 路径")
     ap.add_argument("--round", default="")
     ap.add_argument("--outbox", default=OUTBOX)
     ap.add_argument("--decisions", default="lead", help="comma separated review decisions to include")

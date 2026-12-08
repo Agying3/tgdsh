@@ -37,12 +37,47 @@ def connect(path: str) -> sqlite3.Connection:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
     if "ccmax_fit" not in columns:
         conn.execute("ALTER TABLE llm_reviews ADD COLUMN ccmax_fit TEXT")
+    from dsh_review import QUEUE_SCHEMA
+
+    conn.executescript(QUEUE_SCHEMA)
     return conn
 
 
 def queue_candidates(conn: sqlite3.Connection, queue) -> int:
     """Persist all strictly-qualified candidates for resumable DSH review."""
-    return queue.enqueue_many(candidates(conn))
+    added = 0
+    for candidate in candidates(conn):
+        key = (str(candidate["group_peer"]), str(candidate["message_id"]), str(candidate["sender_peer"]))
+        queue.db.execute("BEGIN IMMEDIATE")
+        try:
+            added += int(queue.enqueue(candidate))
+            row = queue.db.execute("SELECT payload_json FROM review_queue WHERE group_peer=? AND message_id=? AND sender_peer=? AND status='pending'", key).fetchone()
+            if row is not None:
+                payload = json.loads(row[0])
+                payload["context_before"] = candidate["context_before"]
+                payload["context_after"] = candidate["context_after"]
+                queue.db.execute("UPDATE review_queue SET payload_json=? WHERE group_peer=? AND message_id=? AND sender_peer=? AND status='pending'",
+                                 (json.dumps(payload, ensure_ascii=False), *key))
+            queue.db.execute("COMMIT")
+        except BaseException:
+            queue.db.execute("ROLLBACK")
+            raise
+    return added
+
+
+def adjacent_messages(conn: sqlite3.Connection, group_peer: str, message_id: str) -> tuple[list[str], list[str]]:
+    """Use only available messages from this group, ordered from older to newer."""
+    try:
+        mid = int(message_id)
+    except (TypeError, ValueError):
+        return [], []
+    def side(operator, direction):
+        return [row[0] for row in conn.execute(
+            f"SELECT text FROM messages WHERE group_peer=? AND CAST(message_id AS INTEGER) {operator} ? "
+            f"AND text IS NOT NULL AND text<>'' ORDER BY CAST(message_id AS INTEGER) {direction} LIMIT 20",
+            (str(group_peer), mid))]
+    before = side("<", "DESC")
+    return list(reversed(before)), side(">", "ASC")
 
 
 def candidates(conn: sqlite3.Connection) -> list[dict]:
@@ -53,6 +88,7 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
                   m.message_time, m.context_json
            FROM jev_results j
            JOIN messages m ON m.group_peer = j.group_peer AND m.message_id = j.message_id
+                              AND m.sender_peer IS j.sender_peer
            LEFT JOIN llm_reviews r ON r.group_peer = j.group_peer AND r.message_id = j.message_id
                                     AND r.sender_peer = j.sender_peer
            WHERE r.message_id IS NULL"""
@@ -67,6 +103,7 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
             context = json.loads(row["context_json"] or "[]")
         except ValueError:
             context = []
+        before, after = adjacent_messages(conn, row["group_peer"], row["message_id"])
         out.append(
             {
                 "group_peer": row["group_peer"],
@@ -76,6 +113,8 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
                 "time": row["message_time"],
                 "text": row["text"],
                 "context": [c for c in context if isinstance(c, str)][:5],
+                "context_before": before,
+                "context_after": after,
                 "purchase_intent_score": score,
                 "jev": {
                     "lead_type": (answers.get("lead_type") or {}).get("choice"),
@@ -91,7 +130,8 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Export or apply the model review of JEV candidates")
     ap.add_argument("mode", choices=("export", "apply", "list", "queue", "run", "status", "report", "recover"))
-    ap.add_argument("--db", default=DEFAULT_DB)
+    ap.add_argument("--db", "--database", dest="db", default=DEFAULT_DB,
+                    help="调用方共享的 Telegram observation SQLite 路径")
     ap.add_argument("--out")
     ap.add_argument("--in", dest="inp")
     ap.add_argument("--reviewer", default="deepseek-v4.1-flash")
@@ -145,8 +185,8 @@ def main() -> int:
             verdict = json.loads(line)
             key = (str(verdict["group_peer"]), str(verdict["message_id"]), str(verdict["sender_peer"]))
             row = conn.execute(
-                "SELECT answers_json, text, context_json FROM jev_results j JOIN messages m "
-                "ON m.group_peer=j.group_peer AND m.message_id=j.message_id "
+                "SELECT answers_json, text, context_json, m.sender, m.message_time FROM jev_results j JOIN messages m "
+                "ON m.group_peer=j.group_peer AND m.message_id=j.message_id AND m.sender_peer IS j.sender_peer "
                 "WHERE j.group_peer=? AND j.message_id=? AND j.sender_peer=?",
                 key,
             ).fetchone()
@@ -154,11 +194,12 @@ def main() -> int:
                 row = (None, verdict.get("text") or "", None)
                 rejected += 1
                 continue
+            answers = json.loads(row["answers_json"] or "{}")
             item = {"text": row["text"], "context": json.loads(row["context_json"] or "[]")}
             try:
                 from dsh_review import validate_verdict
 
-                score = review_notify.purchase_score(json.loads(row["answers_json"] or "{}"))
+                score = review_notify.purchase_score(answers)
                 if score is None or score <= 0.5:
                     raise ValueError("score gate")
                 if str(verdict.get("decision") or "").lower() in ("lead", "yes"):
@@ -179,6 +220,18 @@ def main() -> int:
                 "VALUES(?,?,?,?,?,?,?,?,?)",
                 (*key, checked["purchase_intent_score"], checked["decision"], checked["reason"], checked["evidence"], args.reviewer, checked["ccmax_fit"]),
             )
+            payload = json.dumps({
+                "group_peer": key[0], "message_id": key[1], "sender_peer": key[2],
+                "sender": row["sender"] or "", "time": row["message_time"] or "",
+                "text": item["text"], "context": item["context"],
+                "purchase_intent_score": score,
+                "jev": answers,
+            }, ensure_ascii=False)
+            conn.execute("""INSERT OR IGNORE INTO review_queue
+                (group_peer,message_id,sender_peer,purchase_intent_score,payload_json,status)
+                VALUES(?,?,?,?,?,'pending')""", (*key, score, payload))
+            conn.execute("""UPDATE review_queue SET status='completed',last_error='',updated_at=CURRENT_TIMESTAMP
+                WHERE group_peer=? AND message_id=? AND sender_peer=?""", key)
             applied += 1
         conn.commit()
         print(f"applied={applied} rejected={rejected}", file=sys.stderr)

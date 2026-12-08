@@ -26,7 +26,6 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
-from zoneinfo import ZoneInfo
 
 from notify_round import DEFAULT_LIMIT, FIT_LIMITS, TAIL_CLOCK, beijing, clean
 from review_notify import NotificationOutbox
@@ -55,7 +54,7 @@ MAX_REPLY = 3800
 MAX_COMMAND_LEN = 200
 MAX_ITEMS = 8
 
-CST = ZoneInfo("Asia/Shanghai")
+CST = dt.timezone(dt.timedelta(hours=8))
 
 
 # --------------------------------------------------------------------------- intent
@@ -98,6 +97,8 @@ def detect_mark_contacted(text: str) -> str | None:
 
 INTENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("notify", ("发送给我", "发给我", "通知我", "推送给我", "发我", "私信我")),
+    ("resume_scan", ("启动采集", "继续采集", "启动", "继续")),
+    ("pause_scan", ("停止采集", "暂停采集")),
     ("scan", ("重新扫描", "扫描一次", "再扫一次", "全量扫描", "扫描", "抓一轮", "跑一轮")),
     ("review", ("复核待处理", "待处理复核", "复核", "再判一遍", "模型复核")),
     ("report", ("生成目标报告", "目标报告", "生成报告", "报告一下", "出个报告", "总结一下")),
@@ -158,6 +159,11 @@ CREATE TABLE IF NOT EXISTS pending_instructions (
   updated_at TEXT NOT NULL,
   UNIQUE(peer, message_id, intent)
 );
+CREATE TABLE IF NOT EXISTS runtime_control (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 """
 
 
@@ -207,6 +213,16 @@ class CommandStore:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM pending_instructions ORDER BY id")]
 
+    def scans_paused(self) -> bool:
+        row = self.db.execute("SELECT value FROM runtime_control WHERE key='scans_paused'").fetchone()
+        return bool(row and row[0] == "1")
+
+    def set_scans_paused(self, paused: bool) -> None:
+        self.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('scans_paused',?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                        ("1" if paused else "0", _now()))
+        self.db.commit()
+
     def audit_rows(self, limit: int = 20) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM command_audit ORDER BY id DESC LIMIT ?", (limit,))]
@@ -223,13 +239,17 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
+        review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
+        fit_expr = "r.ccmax_fit" if "ccmax_fit" in review_columns else "NULL AS ccmax_fit"
         rows = conn.execute(
             f"""SELECT m.group_peer, g.group_name, g.handle, m.message_id, m.sender, m.sender_peer,
                        m.text, m.message_time, m.mentions_json,
                        r.purchase_intent_score, r.decision, r.reason, r.evidence, r.reviewer, r.reviewed_at,
+                       {fit_expr},
                        j.answers_json
                 FROM llm_reviews r
                 JOIN messages m ON m.group_peer = r.group_peer AND m.message_id = r.message_id
+                               AND m.sender_peer IS r.sender_peer
                 LEFT JOIN groups g ON g.group_peer = m.group_peer
                 LEFT JOIN jev_results j ON j.group_peer = m.group_peer
                      AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer
@@ -243,6 +263,9 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
     out = []
     for r in rows:
         d = dict(r)
+        if d["decision"] == "lead" and d.get("ccmax_fit") != "yes":
+            d["decision"] = "uncertain"
+            d["reason"] = f"CCMax 适配度缺失或未确认，按待核实处理：{d.get('reason') or ''}"[:1000]
         product = ""
         try:
             product = ((json.loads(d.get("answers_json") or "{}").get("product_need") or {}) or {}).get("choice") or ""
@@ -660,6 +683,7 @@ HELP_TEXT = (
     "可用指令：\n"
     "· 目标 / 有什么目标 / 下游 / 新目标 / 汇报目标 — 当前候选\n"
     "· 扫描一次 / 重新扫描 — 排队一轮只读采集\n"
+    "· 停止采集 / 启动采集 — 暂停或恢复群扫描和分析；运营私聊监听继续\n"
     "· 复核待处理 — 排队 DSV4.1F 复核\n"
     "· 生成目标报告 — 汇总报告\n"
     "· 检查状态 — 采集/复核计数\n"
@@ -671,6 +695,8 @@ INSTRUCTION_TEXT = {
     "scan": "已收到「扫描一次」，已作为 DSH 指令排队（只读 WebTG 副本采集 → SQLite → JEV）。执行后再回你结果。",
     "review": "已收到「复核待处理」，已作为 DSH 指令排队（DSV4.1F 对 purchase_intent_score > 0.5 的候选复核）。",
     "report": "已收到「生成目标报告」，已作为 DSH 指令排队。",
+    "pause_scan": "已收到停止采集请求，运行时确认后生效；运营私聊监听继续。",
+    "resume_scan": "已收到启动/继续请求，运行时确认后恢复群采集和分析。",
 }
 
 
@@ -743,7 +769,7 @@ def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, resu
         result["report_stats"] = rep["stats"]
         rows = candidate_rows(db)
         result["groups_unverified"] = sorted({str(r["group_peer"]) for r in rows} - set(names))
-    elif intent.kind in ("scan", "review", "report"):
+    elif intent.kind in ("scan", "review", "report", "pause_scan", "resume_scan"):
         if store and not dry_run:
             created = store.queue_instruction(peer, message_id, intent.kind, intent.text)
             result["queued_new"] = created
@@ -870,8 +896,6 @@ def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: b
     """Send queued replies to the verified peer only. Never retries `unknown`."""
     import asyncio
 
-    from send_once import identity_ok, goto_chat, open_page, send_text
-
     box = NotificationOutbox(outbox)
     out = []
     try:
@@ -888,6 +912,8 @@ def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: b
                 item["preview"] = (row["payload"] or "")[:200]
                 out.append(item)
                 continue
+            from send_once import identity_ok, goto_chat, open_page, send_text
+
             state = asyncio.run(goto_chat(cdp, ALLOWED_USERNAME, ALLOWED_PEER, ALLOWED_NAME))
             ok, why = identity_ok(state, ALLOWED_USERNAME, ALLOWED_PEER, ALLOWED_NAME)
             if not ok:

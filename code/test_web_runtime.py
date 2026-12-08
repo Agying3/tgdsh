@@ -114,6 +114,7 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(result["review_adapter"], "unavailable_unconfigured_or_unverified")
 
     def test_adjacent_context_is_persisted_and_delivered_after_restart(self):
+        self.config.target_profile = "CCmax API 下游采购者"
         adapter = FakeAdapter()
         adapter.interface_verified = False
         runtime = self.runtime([item(50)], adapter=adapter)
@@ -131,10 +132,12 @@ class WebRuntimeTests(unittest.TestCase):
         queue.close()
         self.assertEqual(payload["context_before"], [f"采购 CCMax {i}" for i in range(30, 50)])
         self.assertEqual(payload["context_after"], [f"采购 CCMax {i}" for i in range(51, 71)])
+        self.assertEqual(payload["target_profile"], self.config.target_profile)
         second = self.runtime()
         second.scan()
         self.assertEqual(self.adapter.calls[0]["context_before"], payload["context_before"])
         self.assertEqual(self.adapter.calls[0]["context_after"], payload["context_after"])
+        self.assertEqual(self.adapter.calls[0]["target_profile"], self.config.target_profile)
 
     def test_restart_recovers_local_work_even_when_cdp_fails(self):
         first = self.runtime([item(2)])
@@ -180,7 +183,7 @@ class WebRuntimeTests(unittest.TestCase):
             def read(self, operation, **kwargs):
                 self.calls.append((operation, kwargs))
                 if operation == "chats":
-                    return [{"peer": {"id": int(commands.ALLOWED_PEER), "username": commands.ALLOWED_USERNAME}}]
+                    return [{"peer": {"type": "user", "id": int(commands.ALLOWED_PEER), "username": commands.ALLOWED_USERNAME}}]
                 return list(self.history)
             def runner(self, argv, **kwargs):
                 self.calls.append(("send", argv))
@@ -194,8 +197,11 @@ class WebRuntimeTests(unittest.TestCase):
         first = runtime.poll_operator()
         self.assertTrue(first["identity_ok"])
         self.assertEqual(first["results"], [])
-        fake.history.append({"id": 11, "out": False,
-                             "from": {"id": commands.ALLOWED_PEER}, "text": "有什么目标"})
+        fake.history.extend([
+            {"id": 10, "out": False, "from": {"id": "111"}, "text": "有什么目标"},
+            {"id": 11, "out": False, "text": "有什么目标"},
+            {"id": 12, "out": True, "text": "有什么目标"},
+        ])
         second = runtime.poll_operator()
         third = runtime.poll_operator()
         self.assertEqual(len(second["results"]), 1)
@@ -210,7 +216,7 @@ class WebRuntimeTests(unittest.TestCase):
         class FakeProcess:
             def read(self, operation, **kwargs):
                 if operation == "chats":
-                    return [{"peer": {"id": int(commands.ALLOWED_PEER), "username": "someone-else"}}]
+                    return [{"peer": {"type": "user", "id": int(commands.ALLOWED_PEER), "username": "someone-else"}}]
                 raise AssertionError("history read must be blocked")
         runtime = self.runtime(poll=None)
         runtime.gotd.process = FakeProcess()
@@ -283,6 +289,7 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertIn("Start-Process", wrapper)
         self.assertIn("-WindowStyle Hidden", wrapper)
         self.assertIn("DSHTARGETBOT_HOME", wrapper)
+        self.assertIn("GetEnvironmentVariable($name, 'User')", wrapper)
 
     def test_poll_does_not_run_jev_or_review(self):
         runtime = self.runtime(poll=lambda *args: {"identity_ok": False}, flush=lambda *args, **kwargs: None)
@@ -330,6 +337,34 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(scans, [120.0])
         self.assertGreater(len(polls), 5)
         self.assertTrue(all(b - a >= 17 for a, b in zip(polls, polls[1:])))
+
+    def test_loop_drains_review_queue_without_new_group_messages(self):
+        current = [0.0]
+        attempts = []
+        config = self.config
+
+        class Runtime:
+            def __init__(self, cfg, adapter=None):
+                self.activity = self
+                self.watch_status = {}
+                self.operator_enabled = False
+            def prepare(self): return 0
+            def stop_watch(self): pass
+            def batch_delay(self): return None
+            def poll_operator(self): return {"identity_ok": False}
+            def clear(self): pass
+            def wait(self, seconds):
+                current[0] += seconds
+                if current[0] >= wr.REVIEW_RETRY_SECONDS + 2:
+                    config.stop.touch()
+            def review_pending(self, *, enqueue_candidates):
+                attempts.append((current[0], enqueue_candidates))
+                return {"review_adapter": "fake"}
+
+        with patch.object(wr, "WebRuntime", Runtime), \
+             patch.object(wr.time, "monotonic", side_effect=lambda: current[0]):
+            wr.run(config)
+        self.assertEqual(attempts, [(0.0, True), (float(wr.REVIEW_RETRY_SECONDS), True)])
 
     def test_event_batch_waits_for_quiet_or_max_age_and_never_exceeds_50(self):
         runtime = self.runtime([item(i) for i in range(60)])

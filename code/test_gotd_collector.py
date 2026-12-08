@@ -1,6 +1,8 @@
 import json
+import io
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -34,11 +36,28 @@ class GotdCollectorTests(unittest.TestCase):
         self.assertEqual(build_argv("tg.exe", "watch", peer="-1"),
                          ["tg.exe", "--output", "json", "watch", "-1"])
         with self.assertRaises(ValueError): build_argv("tg.exe", "send")
+        self.assertEqual(build_argv("tg.exe", "history", peer="@demo", prefix=["--config", "x.yaml", "--proxy", "socks5://127.0.0.1:1"])[1:5], ["--config", "x.yaml", "--proxy", "socks5://127.0.0.1:1"])
+        with self.assertRaises(ValueError): build_argv("tg.exe", "chats", prefix=["--shell", "x"])
 
     def test_jsonl_protocol_and_unknown_fields_are_isolated(self):
         rows = parse_jsonl('{"id":1,"text":"x","future_field":true}\n')
         self.assertEqual(rows[0]["id"], 1)
         with self.assertRaises(TgCliProtocolError): parse_jsonl("not-json\n")
+
+    def test_pretty_history_envelope_expands_to_message_rows(self):
+        raw = json.dumps({"schema": "tg.history.v1", "data": {
+            "peer": "-1", "messages": [{"id": 4, "text": "message", "from": {"id": 8}}]}},
+            ensure_ascii=False, indent=2)
+        self.assertEqual(parse_jsonl(raw), [{"id": 4, "text": "message", "from": {"id": 8}}])
+
+    def test_history_validates_type_and_id_before_returning_messages(self):
+        row = {"id": 4, "text": "message"}
+        fake = FakeProcess({"history": json.dumps({"data": {
+            "peer": {"type": "user", "id": 9}, "messages": [row]}})})
+        client = TgCliProcess(runner=fake)
+        self.assertEqual(client.read("history", peer="id:9", expected_peer=("user", "9")), [row])
+        with self.assertRaises(TgCliProtocolError):
+            client.read("history", peer="id:9", expected_peer=("channel", "9"))
 
     def test_nested_from_fields_keep_message_when_sender_id_is_missing(self):
         group = GroupSpec("@demo", "demo")
@@ -73,10 +92,77 @@ class GotdCollectorTests(unittest.TestCase):
             store.close()
 
     def test_watch_uses_read_only_array(self):
-        fake = FakeProcess({"watch": '{"id":2,"text":"live"}\n'})
-        GotdCollector(process=TgCliProcess(runner=fake)).watch("-1")
-        self.assertEqual(fake.calls[0][0], ["tg.exe", "--output", "json", "watch", "-1"])
-        self.assertTrue(all(call[1]["shell"] is False for call in fake.calls))
+        calls = []
+        class Stream:
+            stdout = io.StringIO('{"id":2,"text":"live"}\n')
+            def wait(self): return 0
+            def poll(self): return 0
+        def popen(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return Stream()
+        stream = GotdCollector(process=TgCliProcess("tg.exe", popen=popen)).watch("-1")
+        self.assertIsInstance(stream.stdout, io.StringIO)
+        self.assertEqual(calls[0][0], ["tg.exe", "--output", "json", "watch", "-1"])
+        self.assertFalse(calls[0][1]["shell"])
+
+    def test_watch_service_streams_only_the_configured_group(self):
+        calls = []
+        class Stream:
+            def __init__(self):
+                self.stdout = io.StringIO(
+                    '{"peer":{"type":"channel","id":1},"message":{"id":2,"out":false,"from":{"id":9},"text":"new","date":123}}\n'
+                    '{"peer":{"type":"user","id":1},"message":{"id":3,"out":false,"text":"private"}}\n'
+                    '{"peer":{"type":"channel","id":2},"message":{"id":4,"out":false,"text":"outside"}}\n'
+                    '{"message":{"id":5,"out":false,"text":"missing peer"}}\n'
+                    '{"peer":{"type":"channel","id":1},"message":{"id":6,"out":false,"media":"photo"}}\n'
+                    '{"peer":{"type":"user","id":11},"message":{"id":7,"out":false,"text":"operator query"}}\n')
+            def wait(self, timeout=None): return 0
+            def poll(self): return 0
+            def terminate(self): pass
+            def kill(self): pass
+        def popen(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return Stream()
+        items, statuses = [], []
+        disconnected = threading.Event()
+        operator = threading.Event()
+        def on_message(item):
+            items.append(item)
+        def on_status(peer, status, error):
+            statuses.append((peer, status, error))
+            if status == "disconnected":
+                disconnected.set()
+        runner = FakeProcess({"chats": '{"data":{"chats":[{"peer":{"type":"channel","id":1,"username":"Allowed"}}]}}'})
+        process = TgCliProcess("tg.exe", popen=popen, runner=runner)
+        service = GotdCollector(process=process).watch_service(
+            [GroupSpec("@allowed", "allowed"), GroupSpec("@unresolved")], on_message,
+            on_status=on_status,
+            operator_id="11", on_operator_activity=operator.set,
+            reconnect_delay=10)
+        service.start()
+        try:
+            self.assertTrue(disconnected.wait(2))
+        finally:
+            service.stop()
+        self.assertEqual([(item["group_peer"], item["message_id"], item["text"]) for item in items],
+                         [("@allowed", "2", "new")])
+        self.assertEqual([call[0] for call in calls], [["tg.exe", "--output", "json", "watch"]])
+        self.assertFalse(calls[0][1]["shell"])
+        self.assertIn(("@allowed", "watching", None), statuses)
+        self.assertTrue(operator.is_set())
+
+    def test_one_shot_work_terminates_watch_before_getting_access(self):
+        from gotd_collector import GotdWatchService
+        calls = []
+        class Stream:
+            def poll(self): return None
+            def terminate(self): calls.append("stop")
+            def wait(self, timeout): calls.append("wait")
+        watcher = GotdWatchService(None, {}, None)
+        watcher.proc = Stream()
+        with watcher.exclusive():
+            calls.append("one-shot request")
+        self.assertEqual(calls, ["stop", "wait", "one-shot request"])
 
 
 if __name__ == "__main__": unittest.main()

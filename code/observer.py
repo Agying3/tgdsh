@@ -144,7 +144,7 @@ def redact_public_text(value):
 
 def cache_key(item, model_name):
     import os
-    payload = json.dumps({"model": model_name, "cache_epoch": os.environ.get("TYPESAFE_CACHE_EPOCH", "1"), "group_peer": str(item.get("group_peer") or ""), "message_id": str(item.get("message_id") or ""), "sender_peer": str(item.get("sender_peer") or ""), "sender": redact_public_text(item.get("sender")), "text": redact_public_text(item.get("text")), "context": [redact_public_text(x) for x in item.get("context") or []]}, ensure_ascii=False, sort_keys=True)
+    payload = json.dumps({"model": model_name, "target_profile": str(item.get("target_profile") or os.environ.get("JEV_TARGET_PROFILE", "default")), "cache_epoch": os.environ.get("TYPESAFE_CACHE_EPOCH", "1"), "group_peer": str(item.get("group_peer") or ""), "message_id": str(item.get("message_id") or ""), "sender_peer": str(item.get("sender_peer") or ""), "sender": redact_public_text(item.get("sender")), "text": redact_public_text(item.get("text")), "context": [redact_public_text(x) for x in item.get("context") or []]}, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -193,7 +193,7 @@ def run_jev(items, workers=12, store=None):
     def one(pair):
         key, item = pair
         try:
-            raw = jev_classify.classify_public("public-group participant", redact_public_text(item["text"]), [redact_public_text(x) for x in item.get("context") or []])
+            raw = jev_classify.classify_public("public-group participant", redact_public_text(item["text"]), [redact_public_text(x) for x in item.get("context") or []], target_profile=item.get("target_profile"))
             result = {"answers": raw.get("answers", {}), "usage": raw.get("usage", {}), "model": raw.get("model"), "cached": False, "error": None}
             validate_jev_answers(result["answers"])
             return key, result

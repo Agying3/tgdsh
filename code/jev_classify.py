@@ -45,7 +45,7 @@ def _request(body, key):
     raise RuntimeError(f"JEV unavailable after {MAX_ATTEMPTS} attempts: {last_error}")
 
 
-def classify_public(sender, text, context=None):
+def classify_public(sender, text, context=None, target_profile=None):
     key = os.environ.get("TYPESAFE_API_KEY")
     if not key:
         key = (Path.home() / '.config' / 'jev-observer' / 'api-key').read_text(encoding='utf-8').strip()
@@ -55,7 +55,8 @@ def classify_public(sender, text, context=None):
     context_text = "\n".join(str(x)[:700] for x in context[:5])
     body = {
         "model": os.environ.get("TYPESAFE_MODEL", "jev-latest"),
-        "state": {"sender": sender, "message": text, "nearby_public_context": context_text},
+        "state": {"sender": sender, "message": text, "nearby_public_context": context_text,
+                  "target_profile": target_profile or os.environ.get("JEV_TARGET_PROFILE", "default")},
         "questions": {
             "lead_type": {
                 "type": "choice",

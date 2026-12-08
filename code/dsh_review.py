@@ -303,10 +303,11 @@ class ReviewQueue:
         """Report leads separately from uncertain targets; only fit=yes is a lead."""
         rows = self.db.execute("""SELECT r.group_peer,r.message_id,r.sender_peer,m.sender,m.text,q.payload_json,
                 r.purchase_intent_score,r.decision,r.ccmax_fit,r.reason,r.evidence
-            FROM llm_reviews r LEFT JOIN messages m
-              ON m.group_peer=r.group_peer AND m.message_id=r.message_id
-            LEFT JOIN review_queue q ON q.group_peer=r.group_peer AND q.message_id=r.message_id
-              AND q.sender_peer=r.sender_peer
+            FROM llm_reviews r JOIN review_queue q
+              ON q.group_peer=r.group_peer AND q.message_id=r.message_id
+             AND q.sender_peer=r.sender_peer AND q.status='completed'
+            LEFT JOIN messages m ON m.group_peer=r.group_peer AND m.message_id=r.message_id
+             AND m.sender_peer IS r.sender_peer
             WHERE r.decision IN ('lead','uncertain')
             ORDER BY r.purchase_intent_score DESC,r.reviewed_at DESC""").fetchall()
         report: dict[str, list[dict[str, Any]]] = {"lead": [], "uncertain": []}
