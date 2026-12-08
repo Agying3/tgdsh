@@ -17,7 +17,7 @@ class FakeProcess:
 
     def __call__(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
-        operation = argv[1]
+        operation = next(token for token in argv if token in {"folders", "chats", "history", "watch"})
         if operation in self.failures:
             raise subprocess.CalledProcessError(2, argv)
         class Result:
@@ -27,9 +27,12 @@ class FakeProcess:
 
 class GotdCollectorTests(unittest.TestCase):
     def test_only_read_operations_are_buildable(self):
-        self.assertEqual(build_argv("tg.exe", "folders"), ["tg.exe", "folders", "--json"])
+        self.assertEqual(build_argv("tg.exe", "folders"), ["tg.exe", "--output", "json", "folders", "list"])
+        self.assertEqual(build_argv("tg.exe", "chats"), ["tg.exe", "--output", "json", "chats", "list"])
         self.assertEqual(build_argv("tg.exe", "history", peer="-1", limit=3),
-                         ["tg.exe", "history", "--json", "--chat", "-1", "--limit", "3"])
+                         ["tg.exe", "--output", "json", "history", "-1", "--limit", "3"])
+        self.assertEqual(build_argv("tg.exe", "watch", peer="-1"),
+                         ["tg.exe", "--output", "json", "watch", "-1"])
         with self.assertRaises(ValueError): build_argv("tg.exe", "send")
 
     def test_jsonl_protocol_and_unknown_fields_are_isolated(self):
@@ -64,7 +67,7 @@ class GotdCollectorTests(unittest.TestCase):
     def test_watch_uses_read_only_array(self):
         fake = FakeProcess({"watch": '{"id":2,"text":"live"}\n'})
         GotdCollector(process=TgCliProcess(runner=fake)).watch("-1")
-        self.assertEqual(fake.calls[0][0][1:3], ["watch", "--json"])
+        self.assertEqual(fake.calls[0][0], ["tg.exe", "--output", "json", "watch", "-1"])
         self.assertTrue(all(call[1]["shell"] is False for call in fake.calls))
 
 
