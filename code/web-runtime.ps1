@@ -1,11 +1,13 @@
 param(
   [Parameter(Mandatory=$true)][ValidateSet('start','stop','status')][string]$Action,
   [string]$Python = 'python',
-  [string]$Groups = (Join-Path $env:LOCALAPPDATA 'DSHTargetBot\gotd-cli\groups.json'),
+  [string]$Groups = '',
   [string]$Cdp = 'http://127.0.0.1:9333'
 )
 $ErrorActionPreference = 'Stop'
-$data = Join-Path $env:LOCALAPPDATA 'DSHTargetBot\web-runtime'
+$productData = if ($env:DSHTARGETBOT_HOME) { $env:DSHTARGETBOT_HOME } else { Join-Path $env:LOCALAPPDATA 'DSHTargetBot' }
+if (-not $Groups) { $Groups = Join-Path $productData 'gotd-cli\groups.json' }
+$data = Join-Path $productData 'web-runtime'
 $runner = Join-Path $PSScriptRoot 'web_runtime.py'
 if ($Action -eq 'status') { & $Python $runner status --data-dir $data --groups $Groups --cdp $Cdp; exit $LASTEXITCODE }
 if ($Action -eq 'stop') { & $Python $runner stop --data-dir $data --groups $Groups --cdp $Cdp; exit $LASTEXITCODE }
