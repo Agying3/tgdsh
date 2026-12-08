@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -384,6 +385,42 @@ class WebRuntimeTests(unittest.TestCase):
              patch.object(wr.time, "monotonic", side_effect=lambda: current[0]):
             wr.run(config)
         self.assertEqual(attempts, [(0.0, True), (float(wr.REVIEW_RETRY_SECONDS), True)])
+
+    def test_watch_start_retries_without_waiting_for_next_history_recovery(self):
+        current = [0.0]
+        starts, recoveries = [], []
+        config = self.config
+
+        class Runtime:
+            def __init__(self, cfg, adapter=None):
+                self.activity = self
+                self.watch_status = {}
+                self.watcher = None
+                self.operator_enabled = False
+            def prepare(self): return 0
+            def stop_watch(self): pass
+            def batch_delay(self): return None
+            def poll_operator(self): return {"identity_ok": False}
+            def telegram_access(self): raise AssertionError("test performs no Telegram calls")
+            def scan(self, *, process):
+                recoveries.append(current[0])
+                return {}
+            def start_watch(self):
+                starts.append(current[0])
+                if len(starts) == 1:
+                    raise subprocess.TimeoutExpired("tg", 30)
+                self.watcher = object()
+            def clear(self): pass
+            def wait(self, seconds):
+                current[0] += seconds
+                if current[0] >= wr.WATCH_RETRY_SECONDS + 2:
+                    config.stop.touch()
+
+        with patch.object(wr, "WebRuntime", Runtime), \
+             patch.object(wr.time, "monotonic", side_effect=lambda: current[0]):
+            wr.run(config)
+        self.assertEqual(recoveries, [0.0])
+        self.assertEqual(starts, [0.0, float(wr.WATCH_RETRY_SECONDS)])
 
     def test_event_batch_waits_for_quiet_or_max_age_and_never_exceeds_50(self):
         runtime = self.runtime([item(i) for i in range(60)])
