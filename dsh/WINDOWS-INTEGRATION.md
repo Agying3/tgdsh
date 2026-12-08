@@ -85,3 +85,44 @@ Windows 服务。
 6. `status` 委托 resident runtime 报告进程和配置状态；不得读取 DSH Web 私有存储。
 
 DSH 会话 API 不是上述 runner 接口的一部分；其可用性见 [README-dsh.md](README-dsh.md)。
+
+## gotd/cli 与 v2rayN Windows 试验入口
+
+这是 ADR-0001 的隔离试验入口；不替代 Telethon resident runtime，也不改动 Web/CDP
+采集代码。gotd/cli 官方 Windows 二进制必须已放在
+%LOCALAPPDATA%\DSHTargetBot\gotd-cli\tg.exe。试验配置、账号 session、watch PID 和
+JSONL 消息日志都保存在 %LOCALAPPDATA%\DSHTargetBot\gotd，并对当前用户设置 ACL；
+不会读取或迁移已有的根目录 gotd session。
+
+先确认 v2rayN 在 loopback 提供 TCP 监听。默认候选端口为 ADR 中记录的 10808，可用
+-ProxyPort 显式指定。validate/status 只做 TCP 连通性观察；这不证明端口确实是 SOCKS5，
+也不证明 Telegram 可达。脚本不会读取 v2rayN 配置或服务器密码，也不负责启动、停止
+或改写 v2rayN。
+
+    cd code
+    pwsh -NoProfile -File .\gotd-windows.ps1 validate -WhatIf
+    pwsh -NoProfile -File .\gotd-windows.ps1 init
+    pwsh -NoProfile -File .\gotd-windows.ps1 login
+    pwsh -NoProfile -File .\gotd-windows.ps1 whoami
+    pwsh -NoProfile -File .\gotd-windows.ps1 folders
+    pwsh -NoProfile -File .\gotd-windows.ps1 chats
+    pwsh -NoProfile -File .\gotd-windows.ps1 start
+    pwsh -NoProfile -File .\gotd-windows.ps1 status
+    pwsh -NoProfile -File .\gotd-windows.ps1 stop
+
+login 使用独立配置在前台显示 QR；检测到同一 gotd 可执行文件已有进程时拒绝再开登录
+流程，不会重启或接管现有 QR 窗口。start 必须提供并校验一个显式 -Peer，只启动该 peer
+的白名单只读命令 tg watch [peer] --output json，不开放账号范围的无界监听。stop 只终止
+脚本通过 PID 标记且可验证为本机 watch 的进程。history 必须显式给 -Peer，且只读。
+wrapper 不接受任意 gotd 参数，没有 send、reply、delete、群管理或任意命令透传入口。
+消息 JSONL 属于敏感用户数据，留在私有目录，不应复制或提交。
+
+离线静态和入口 dry-run 检查：
+
+    cd code
+    pwsh -NoProfile -File .\test_gotd_windows.ps1
+
+-WhatIf 不运行 tg 子命令或连代理；真实 validate/status 也不会输出配置内容、session
+内容或 token。v2rayN 只记录为本机 TCP 代理前置条件，其协议兼容和 Telegram 会话仍需
+用户在独立配置下单独验收。仓库没有验证过的 v2rayN CLI 控制接口，所以代理启停继续
+通过用户现有的 v2rayN UI 操作；wrapper 不猜测 GUI/配置路径，也不读取服务器密码。
