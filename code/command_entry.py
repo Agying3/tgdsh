@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from notify_round import DEFAULT_LIMIT, FIT_LIMITS, TAIL_CLOCK, beijing, clean
 from review_notify import NotificationOutbox
@@ -54,7 +55,10 @@ MAX_REPLY = 3800
 MAX_COMMAND_LEN = 200
 MAX_ITEMS = 8
 
-CST = dt.timezone(dt.timedelta(hours=8))
+try:
+    CST = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:  # Windows deployments may not ship the IANA database.
+    CST = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
 
 
 # --------------------------------------------------------------------------- intent
@@ -181,6 +185,12 @@ class CommandStore:
     def close(self):
         self.db.close()
 
+    def has_incoming(self, peer: str, message_id: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM command_audit WHERE peer=? AND message_id=? AND direction='incoming'",
+            (str(peer), str(message_id)),
+        ).fetchone() is not None
+
     def record_incoming(self, peer: str, message_id: str, intent: str, allowed: bool, reason: str, text: str) -> bool:
         """Insert one audit row per incoming message; False when it was already handled."""
         cur = self.db.execute(
@@ -239,6 +249,9 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"review_queue", "llm_reviews"} <= tables:
+            return []
         review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
         fit_expr = "r.ccmax_fit" if "ccmax_fit" in review_columns else "NULL AS ccmax_fit"
         rows = conn.execute(
@@ -248,12 +261,14 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
                        {fit_expr},
                        j.answers_json
                 FROM llm_reviews r
+                JOIN review_queue q ON q.group_peer = r.group_peer AND q.message_id = r.message_id
+                     AND q.sender_peer = r.sender_peer AND q.status = 'completed'
                 JOIN messages m ON m.group_peer = r.group_peer AND m.message_id = r.message_id
                                AND m.sender_peer IS r.sender_peer
                 LEFT JOIN groups g ON g.group_peer = m.group_peer
                 LEFT JOIN jev_results j ON j.group_peer = m.group_peer
                      AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer
-                WHERE r.decision IN ({marks})
+                WHERE r.decision IN ({marks}) AND r.purchase_intent_score > 0.5
                 ORDER BY r.purchase_intent_score DESC, m.message_time DESC
                 LIMIT ?""",
             params,
@@ -589,8 +604,9 @@ def _mark_lead_reported(candidate_key_value: str) -> None:
 
 
 def is_pushable(row: dict) -> bool:
-    """Only a model verdict of `lead` may be pushed; uncertain/negative stay in the log."""
-    return str(row.get("decision") or "").lower() not in ("uncertain", "no", "not_lead")
+    """Only a completed, fit-confirmed lead may be pushed."""
+    return (str(row.get("decision") or "").lower() == "lead"
+            and str(row.get("ccmax_fit") or "").lower() == "yes")
 
 
 def build_report(db: str, states: "LeadStates", live_names: dict[str, str] | None = None,

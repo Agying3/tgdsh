@@ -28,6 +28,10 @@ def make_observation_db() -> str:
             answers_json TEXT, input_tokens INTEGER, output_tokens INTEGER, estimated_usd REAL, classified_at TEXT);
         CREATE TABLE llm_reviews (group_peer TEXT, message_id TEXT, sender_peer TEXT, purchase_intent_score REAL,
             decision TEXT, reason TEXT, evidence TEXT, reviewer TEXT, reviewed_at TEXT, ccmax_fit TEXT);
+        CREATE TABLE review_queue (group_peer TEXT, message_id TEXT, sender_peer TEXT, purchase_intent_score REAL,
+            payload_json TEXT, status TEXT, attempts INTEGER DEFAULT 0, last_error TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(group_peer, message_id, sender_peer));
         """
     )
     db.execute("INSERT INTO groups VALUES ('-3888422704','claudecode_cn','Claude Code中文社区',1,NULL,NULL,NULL,0,0,'ok',NULL)")
@@ -42,7 +46,11 @@ def make_observation_db() -> str:
     db.execute("""INSERT INTO llm_reviews VALUES ('-3888422704','4295090528','6813157586',0.69,'lead',
         '采购清单具体且给出验收口径','采购：Claude 官Key / AWSB','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','yes')""")
     db.execute("""INSERT INTO llm_reviews VALUES ('-3888422704','4295090544','9285623003',0.66,'uncertain',
-        '明写拒绝二道贩子，需人工判断','拒二道贩子加价转手','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','no')""")
+        '明写拒绝二道贩子，需人工判断','拒二道贩子加价转手','deepseek-v4.1-flash','2026-12-04T09:30:00+00:00','unclear')""")
+    db.executemany("INSERT INTO review_queue(group_peer,message_id,sender_peer,purchase_intent_score,payload_json,status) VALUES(?,?,?,?,?,'completed')", [
+        ('-3888422704','4295090528','6813157586',0.69,'{}'),
+        ('-3888422704','4295090544','9285623003',0.66,'{}'),
+    ])
     db.commit()
     db.close()
     return str(path)
@@ -117,6 +125,21 @@ class GateTests(unittest.TestCase):
         self.assertIn("意向 ", res["reply"])
         self.assertIn("意向 0.69 / lead", res["reply"])
         self.assertIn("+08:00", res["reply"])
+
+    def test_candidates_require_completed_queue_and_sender_key(self):
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE review_queue SET status='pending' WHERE message_id='4295090528'")
+        conn.execute("INSERT INTO messages VALUES ('-3888422704','4295090528','wrong','错配',NULL,'错配原文','[]','[]','x',NULL,1,0,NULL,NULL,0)")
+        conn.commit(); conn.close()
+        rows = ce.candidate_rows(self.db)
+        self.assertEqual([row['message_id'] for row in rows], ['4295090544'])
+
+    def test_push_requires_fit_yes(self):
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE llm_reviews SET ccmax_fit='unclear' WHERE message_id='4295090528'")
+        conn.commit(); conn.close()
+        rows = ce.candidate_rows(self.db)
+        self.assertFalse(ce.is_pushable(rows[0]))
 
     def test_empty_candidates_say_no_targets(self):
         empty = Path(tempfile.mkdtemp()) / "empty.sqlite3"

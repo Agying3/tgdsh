@@ -25,6 +25,7 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import review_notify
 
@@ -44,6 +45,8 @@ SEARCH_ROWS = r"""JSON.stringify([...document.querySelectorAll('a.rp, .chatlist-
 
 def verify(destination: str, cdp: str) -> dict:
     """Return the peer proven by the search row; never opens the private chat."""
+    if Browser is None or with_reconnect is None:
+        raise RuntimeError("Telegram Web dependencies are not installed")
     handle = destination.lstrip("@")
 
     async def run() -> dict:
@@ -97,7 +100,11 @@ def beijing(stamp: str) -> str:
         return stamp or ""
     if value.tzinfo is None:
         return stamp
-    return value.astimezone(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M (+08:00)")
+    try:
+        zone = ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        zone = dt.timezone(dt.timedelta(hours=8), name="Asia/Shanghai")
+    return value.astimezone(zone).strftime("%Y-%m-%d %H:%M (+08:00)")
 
 
 PUA = re.compile(r"[\ue000-\uf8ff\u200b-\u200f\u202a-\u202e]")
@@ -128,32 +135,34 @@ def build_payload(db: str, round_id: str, decisions: tuple[str, ...] = ("lead",)
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     try:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "review_queue" not in tables:
+        if "review_queue" not in tables or "llm_reviews" not in tables:
             rows = []
         else:
             review_columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
-            fit_expr = "r.ccmax_fit" if "ccmax_fit" in review_columns else "NULL"
-            rows = conn.execute(
-            f"""SELECT r.message_id, r.sender_peer, r.decision, r.reason, r.purchase_intent_score,
-                       {fit_expr} AS ccmax_fit,
-                       m.sender, m.group_peer, m.message_time, m.text,
-                       (SELECT group_name FROM groups g WHERE g.group_peer = m.group_peer) AS gname,
-                       (SELECT answers_json FROM jev_results j WHERE j.group_peer = m.group_peer
-                          AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer LIMIT 1) AS answers
-                FROM llm_reviews r JOIN messages m
-                  ON m.group_peer = r.group_peer AND m.message_id = r.message_id
-                 AND m.sender_peer IS r.sender_peer
-                JOIN review_queue q ON q.group_peer = r.group_peer AND q.message_id = r.message_id
-                 AND q.sender_peer = r.sender_peer AND q.status = 'completed'
-                WHERE r.decision IN ({marks})
-                  AND (r.decision <> 'lead' OR {fit_expr} = 'yes')
-                ORDER BY r.purchase_intent_score DESC""",
-                decisions,
-            ).fetchall()
+            if "ccmax_fit" not in review_columns:
+                rows = []
+            else:
+                rows = conn.execute(
+                    f"""SELECT r.message_id, r.sender_peer, r.decision, r.ccmax_fit, r.reason, r.purchase_intent_score,
+                               m.sender, m.group_peer, m.message_time, m.text,
+                               (SELECT group_name FROM groups g WHERE g.group_peer = m.group_peer) AS gname,
+                               (SELECT answers_json FROM jev_results j WHERE j.group_peer = m.group_peer
+                                  AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer LIMIT 1) AS answers
+                        FROM llm_reviews r JOIN messages m
+                          ON m.group_peer = r.group_peer AND m.message_id = r.message_id
+                         AND m.sender_peer = r.sender_peer
+                        JOIN review_queue q
+                          ON q.group_peer = r.group_peer AND q.message_id = r.message_id
+                         AND q.sender_peer = r.sender_peer AND q.status = 'completed'
+                        WHERE r.decision IN ({marks}) AND r.purchase_intent_score > 0.5
+                          AND (r.decision <> 'lead' OR r.ccmax_fit = 'yes')
+                        ORDER BY r.purchase_intent_score DESC""",
+                    decisions,
+                ).fetchall()
     finally:
         conn.close()
     lines = [f"TG 线索复核 {round_id}：{len(rows)} 条 lead"]
-    for i, (mid, sp, decision, reason, score, fit, sender, gp, when, text, gname, answers) in enumerate(rows, 1):
+    for i, (mid, sp, decision, fit, reason, score, sender, gp, when, text, gname, answers) in enumerate(rows, 1):
         body = TAIL_CLOCK.sub("", clean(text))[:220].replace("\n", " / ").rstrip(" /")
         product = ""
         try:

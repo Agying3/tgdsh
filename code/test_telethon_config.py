@@ -26,6 +26,9 @@ class GroupConfigTests(unittest.TestCase):
                 self.assertEqual(os.environ["TELEGRAM_API_HASH"], "hash-value")
 
     def test_rejects_world_readable_env_file(self):
+        import os
+        if os.name == "nt":
+            self.skipTest("Windows uses ACLs instead of POSIX mode bits")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "env"
             path.write_text("TELEGRAM_API_ID=12345\\n", encoding="utf-8")

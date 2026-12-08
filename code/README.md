@@ -2,6 +2,8 @@
 
 Windows gotd runtime for collecting configured Telegram group messages, scoring them with JEV, reviewing qualified leads through a configurable HTTP model API, and reporting confirmed leads to the verified operator account. The runtime does not require DSH.
 
+当前需求和运行验收见 [项目文档](../docs/README.md)。
+
 ## Windows gotd runtime
 
 The QR-authenticated gotd/cli session and 13-group allowlist are expected under `%LOCALAPPDATA%\DSHTargetBot\gotd-cli`. The allowlist file is `groups.json`. The runtime stores its SQLite database, review queue, notification outbox, and logs under `%LOCALAPPDATA%\DSHTargetBot\web-runtime`.
@@ -128,6 +130,20 @@ python3 review_round.py apply --in /tmp/verdicts.jsonl   # validated verdicts ->
 python3 notify_round.py verify                            # recipient proof, clicks nothing
 python3 notify_round.py enqueue --round <id>              # idempotent queue, status pending
 ```
+
+### Windows Telegram Web entry
+
+Run code/start-telegram-web.ps1 to open Telegram Web in an independent Edge
+profile at %LOCALAPPDATA%\\DSHTargetBot\\telegram-web-profile. It does not copy,
+open, or modify the desktop browser profile. The script uses loopback CDP on
+127.0.0.1:9333 and refuses to launch when that port already has a listener.
+Sign in manually in the new Edge profile; the collector remains read-only and
+is run separately after the session is ready.
+
+Use -WhatIf first to inspect the resolved browser and profile paths:
+
+    pwsh -NoProfile -File .\\start-telegram-web.ps1 -WhatIf
+    pwsh -NoProfile -File .\\start-telegram-web.ps1
 
 `web_collector.py` verifies group identity from each message's `data-peer-id` against the
 configured peer before accepting the page, skips message IDs at or below the stored cursor
