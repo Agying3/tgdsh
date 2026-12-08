@@ -35,6 +35,7 @@ class Config:
     threshold: float = 0.50
     context: int = 20
     target_profile: str = "default"
+    message_limit: int = 200
 
     @property
     def database(self): return self.data / "telegram-observation.sqlite3"
@@ -66,7 +67,7 @@ def load_runtime_settings(data: Path, groups: Path) -> dict:
         except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
-            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "jev_endpoint", "jev_model", "review_endpoint", "review_model", "review_profile", "review_adapter_module") if k in raw})
+            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "jev_endpoint", "jev_model", "review_endpoint", "review_model", "review_profile", "review_adapter_module") if k in raw})
     return values
 
 
@@ -135,7 +136,7 @@ def _default_collect(config):
     if not groups:
         raise RuntimeError("no enabled groups configured")
     result = gotd_collector.GotdCollector().collect_batch(
-        groups, config.database, limit=max(1, config.scroll), discover=True
+        groups, config.database, limit=max(1, config.message_limit), discover=True
     )
     return result.items, result.report
 
@@ -321,6 +322,8 @@ class WebRuntime:
             stored = store.insert_messages(items)
             peers = [row[0] for row in store.conn.execute("SELECT DISTINCT group_peer FROM messages WHERE processed=0 AND dead_letter=0")]
             pending = [item for peer in peers for item in store.pending_messages(peer, 300)]
+            for item in pending:
+                item["target_profile"] = self.config.target_profile
             results = self.jev(pending, workers=4, store=store) if pending else []
             for result in results:
                 item = result["item"]
@@ -509,9 +512,10 @@ def main():
     threshold = args.threshold if args.threshold is not None else float(settings.get("threshold", 0.50))
     context = args.context if args.context is not None else int(settings.get("context", 20))
     target_profile = args.target_profile or str(settings.get("target_profile", "default"))
-    if interval < 1 or threshold < 0.50 or threshold >= 1 or context < 0:
+    message_limit = int(settings.get("message_limit", 200))
+    if interval < 1 or threshold < 0.50 or threshold >= 1 or context < 0 or message_limit < 1:
         ap.error("interval must be positive, threshold in [0.50,1), context non-negative")
-    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile)
+    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile, message_limit)
     try:
         config.groups.relative_to(product_data)
     except ValueError:
