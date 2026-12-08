@@ -78,6 +78,41 @@ class ReviewRoundTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_valid_apply_marks_shared_queue_completed(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "t.sqlite3"
+            make_db(db, [("1", 0.9, "长期采购 CCMax API 额度")])
+            verdicts = Path(td) / "verdicts.jsonl"
+            verdicts.write_text(json.dumps({
+                "group_peer": "-100", "message_id": "1", "sender_peer": "555",
+                "decision": "lead", "ccmax_fit": "yes", "reason": "明确求购",
+                "evidence": "长期采购 CCMax API 额度",
+            }, ensure_ascii=False) + "\n", encoding="utf-8")
+            import sys
+            from unittest.mock import patch
+            with patch.object(sys, "argv", ["review_round.py", "apply", "--database", str(db), "--in", str(verdicts)]):
+                self.assertEqual(review_round.main(), 0)
+            conn = sqlite3.connect(db)
+            try:
+                self.assertEqual(conn.execute("SELECT decision,ccmax_fit FROM llm_reviews").fetchone(), ("lead", "yes"))
+                self.assertEqual(conn.execute("SELECT status FROM review_queue WHERE group_peer='-100' AND message_id='1' AND sender_peer='555'").fetchone()[0], "completed")
+            finally:
+                conn.close()
+
+    def test_candidate_source_join_uses_sender_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "t.sqlite3"
+            make_db(db, [("1", 0.9, "买方原文")])
+            conn = sqlite3.connect(db)
+            conn.execute("INSERT INTO messages VALUES('-100','1','666','wrong sender','now','错配原文','[]','[]','test',0,0,CURRENT_TIMESTAMP,'',0)")
+            conn.commit(); conn.close()
+            conn = review_round.connect(str(db))
+            try:
+                rows = review_round.candidates(conn)
+            finally:
+                conn.close()
+            self.assertEqual([(row["sender_peer"], row["text"]) for row in rows], [("555", "买方原文")])
+
 
 if __name__ == "__main__":
     unittest.main()

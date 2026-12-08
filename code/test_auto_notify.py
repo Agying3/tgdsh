@@ -80,6 +80,7 @@ class PlanTests(unittest.TestCase):
                      "'2026-12-04T09:00:00+00:00',1,0,NULL,NULL,0)")
         conn.execute("INSERT INTO llm_reviews VALUES ('-3888422704','missing-fit','6813157586',0.7,"
                      "'lead','缺少适配度','想买 Claude API','test','2026-12-04T09:00:00+00:00',NULL)")
+        conn.execute("INSERT INTO review_queue VALUES ('-3888422704','missing-fit','6813157586',0.7,'{}','completed',0,'','','')")
         conn.commit(); conn.close()
         self.assertEqual(auto_notify.enqueue(db, outbox)["queued"], [])
 
