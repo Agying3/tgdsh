@@ -110,6 +110,25 @@ class DSHReviewQueueTests(unittest.TestCase):
         self.assertEqual(tuple(row), ("lead", "yes", "长期采购 CCMax API 额度", "verified-test-dsh"))
         self.assertEqual(self.queue.status()["completed"], 1)
 
+    def test_invalid_verdict_cools_down_without_blocking_other_candidates(self):
+        self.queue.enqueue(candidate("invalid", 0.9))
+        self.queue.enqueue(candidate("valid", 0.8))
+        good = FakeAdapter()
+
+        class InvalidFirst:
+            available = True
+
+            def review(self, item):
+                if item["message_id"] == "invalid":
+                    raise dr.ReviewValidationError("evidence omitted")
+                return good.review(item)
+
+        results = self.queue.run(InvalidFirst())
+        self.assertEqual([result["status"] for result in results], ["invalid_verdict", "completed"])
+        self.assertEqual(self.queue.run(good), [])
+        self.queue.db.execute("UPDATE review_queue SET updated_at=datetime('now','-2 minutes') WHERE status='pending'")
+        self.assertEqual(self.queue.run(good)[0]["status"], "completed")
+
     def test_missing_fit_cannot_become_lead(self):
         verdict = dr.validate_verdict(
             {"decision": "lead", "reason": "需求明确", "evidence": "长期采购 CCMax API 额度"},

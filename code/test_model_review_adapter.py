@@ -2,7 +2,7 @@ import json
 import urllib.error
 import unittest
 
-from dsh_review import DSHUnavailable
+from dsh_review import DSHUnavailable, ReviewValidationError
 from model_review_adapter import (ModelReviewAdapter, ModelReviewConfig,
                                   create_configured_adapter)
 
@@ -38,7 +38,7 @@ class ModelReviewAdapterTests(unittest.TestCase):
     def test_evidence_must_be_literal_and_invalid_output_fails_closed(self):
         adapter, _ = self.make(self.response({"decision": "lead", "target_fit": "yes",
             "reason": "match", "evidence": "not in source"}))
-        with self.assertRaises(DSHUnavailable):
+        with self.assertRaises(ReviewValidationError):
             adapter.review({"text": "source"})
 
     def test_retry_transient_transport_then_succeed(self):

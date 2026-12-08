@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from dsh_review import DSHSessionAdapter, DSHUnavailable
+from dsh_review import DSHSessionAdapter, DSHUnavailable, ReviewValidationError
 
 
 @dataclass(frozen=True)
@@ -34,17 +34,17 @@ class ModelReviewConfig:
 
 def validate_verdict(value: Any, source_text: str) -> dict[str, str]:
     if not isinstance(value, dict):
-        raise DSHUnavailable("review response must be a JSON object")
+        raise ReviewValidationError("review response must be a JSON object")
     decision = str(value.get("decision") or "").strip().lower()
     fit = str(value.get("target_fit") or "unclear").strip().lower()
     reason = value.get("reason")
     evidence = value.get("evidence")
     if decision not in {"lead", "uncertain", "not_lead"} or fit not in {"yes", "no", "unclear"}:
-        raise DSHUnavailable("review response has an invalid decision or target_fit")
+        raise ReviewValidationError("review response has an invalid decision or target_fit")
     if not isinstance(reason, str) or not reason.strip():
-        raise DSHUnavailable("review response is missing a reason")
+        raise ReviewValidationError("review response is missing a reason")
     if not isinstance(evidence, str) or not evidence.strip() or evidence not in source_text:
-        raise DSHUnavailable("review evidence is not a literal excerpt of the candidate")
+        raise ReviewValidationError("review evidence is not a literal excerpt of the candidate")
     if decision == "lead" and fit != "yes":
         decision = "uncertain"
     return {"decision": decision, "target_fit": fit,
@@ -114,8 +114,10 @@ class ModelReviewAdapter(DSHSessionAdapter):
                     raise DSHUnavailable(f"review transport failure {type(exc).__name__}") from None
             except DSHUnavailable:
                 raise
+            except ReviewValidationError:
+                raise
             except (KeyError, IndexError, TypeError, ValueError) as exc:
-                raise DSHUnavailable(f"invalid review response: {type(exc).__name__}") from None
+                raise ReviewValidationError(f"invalid review response: {type(exc).__name__}") from None
             self.sleeper(min(2 ** attempt, 8))
         raise DSHUnavailable("review request failed")
 
