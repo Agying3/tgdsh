@@ -1,0 +1,72 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from dsh_sdk_adapter import DshSdkAdapter, create_dsh_sdk_adapter
+
+
+class FakeTransport:
+    def __init__(self, complete=True, resume_error=False):
+        self.calls = []
+        self.events = []
+        self.complete = complete
+        self.resume_error = resume_error
+
+    def request(self, method, params=None):
+        self.calls.append((method, params))
+        if method == "initialize":
+            return {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
+        if method == "session/resume" and self.resume_error:
+            from dsh_review import DSHUnavailable
+            raise DSHUnavailable("missing")
+        if method == "session/query":
+            self.events.append({"method": "session.event", "params": {"sessionId": "telegram-review",
+                "event": {"type": "assistant/message", "data": {"message": {"content": [
+                    {"type": "text", "text": json.dumps({"decision": "lead", "target_fit": "yes",
+                        "reason": "match", "evidence": "buy"})}]}}}}})
+            if self.complete:
+                self.events.append({"method": "session.event", "params": {"sessionId": "telegram-review",
+                    "event": {"type": "turn/end", "data": {"reason": {"kind": "completed"}}}}})
+            return {"kind": "prompt", "messageId": "receipt-only"}
+        return {}
+
+    def notifications(self):
+        events, self.events = self.events, []
+        return events
+
+    def close(self):
+        pass
+
+
+class DshSdkAdapterTests(unittest.TestCase):
+    def test_factory_requires_explicit_command_and_route(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(create_dsh_sdk_adapter(command=None, provider="p", model="m", workspace=td))
+            self.assertIsNone(create_dsh_sdk_adapter(command=["dsh"], provider="", model="m", workspace=td))
+
+    def test_long_lived_session_waits_for_turn_end_and_parses_answer(self):
+        with tempfile.TemporaryDirectory() as td:
+            transport = FakeTransport(resume_error=True)
+            adapter = DshSdkAdapter(command=["dsh", "serve"], provider="p", model="m", workspace=td,
+                                    transport_factory=lambda: transport)
+            self.assertTrue(adapter.start())
+            verdict = adapter.review({"text": "buy"})
+            self.assertEqual(verdict["decision"], "lead")
+            self.assertEqual([method for method, _ in transport.calls],
+                             ["initialize", "session/resume", "session/query", "session/wait"])
+            adapter.close()
+
+    def test_receipt_without_completed_turn_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as td:
+            transport = FakeTransport(complete=False)
+            adapter = DshSdkAdapter(command=["dsh"], provider="p", model="m", workspace=td,
+                                    transport_factory=lambda: transport)
+            self.assertTrue(adapter.start())
+            from dsh_review import DSHUnavailable
+            with self.assertRaises(DSHUnavailable):
+                adapter.review({"text": "buy"})
+
+
+if __name__ == "__main__":
+    unittest.main()
