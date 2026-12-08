@@ -132,10 +132,10 @@ class GotdCollectorTests(unittest.TestCase):
             statuses.append((peer, status, error))
             if status == "disconnected":
                 disconnected.set()
-        runner = FakeProcess({"chats": '{"data":{"chats":[{"peer":{"type":"channel","id":1,"username":"Allowed"}}]}}'})
+        runner = FakeProcess({"chats": '{"data":{"chats":[{"peer":{"type":"channel","id":1,"username":"Allowed"}},{"peer":{"type":"user","id":2,"username":"unresolved"}}]}}'})
         process = TgCliProcess("tg.exe", popen=popen, runner=runner)
         service = GotdCollector(process=process).watch_service(
-            [GroupSpec("@allowed", "allowed"), GroupSpec("@unresolved")], on_message,
+            [GroupSpec("allowed", "allowed"), GroupSpec("@unresolved")], on_message,
             on_status=on_status,
             operator_id="11", on_operator_activity=operator.set,
             reconnect_delay=10)
@@ -145,10 +145,10 @@ class GotdCollectorTests(unittest.TestCase):
         finally:
             service.stop()
         self.assertEqual([(item["group_peer"], item["message_id"], item["text"]) for item in items],
-                         [("@allowed", "2", "new")])
+                         [("allowed", "2", "new")])
         self.assertEqual([call[0] for call in calls], [["tg.exe", "--output", "json", "watch"]])
         self.assertFalse(calls[0][1]["shell"])
-        self.assertIn(("@allowed", "watching", None), statuses)
+        self.assertIn(("allowed", "watching", None), statuses)
         self.assertTrue(operator.is_set())
 
     def test_one_shot_work_terminates_watch_before_getting_access(self):
