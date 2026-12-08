@@ -73,6 +73,11 @@ class ParseTests(unittest.TestCase):
     def test_report_beats_targets(self):
         self.assertEqual(ce.parse("生成目标报告").kind, "report")
 
+    def test_filter_review_conversational_requests(self):
+        for text in ("你要筛选复查呀…", "帮我筛选复查一下", "请重新筛选", "复查一下线索"):
+            self.assertEqual(ce.parse(text).kind, "filter_review", text)
+        self.assertEqual(ce.parse("不用筛选复查").kind, "unrelated")
+
     def test_unknown_text_is_unrelated(self):
         self.assertEqual(ce.parse("今天天气不错").kind, "unrelated")
 

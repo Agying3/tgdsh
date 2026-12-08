@@ -30,7 +30,9 @@ class FakeAdapter(DSHSessionAdapter):
 
 
 def fake_jev(items, workers, store):
-    return [{"item": i, "answers": {"purchase_intent_score": {"noul": 0.5 if i["message_id"] == "1" else 0.7}},
+    return [{"item": i, "answers": {"purchase_intent_score": {"noul": 0.5 if i["message_id"] == "1" else 0.7},
+            "lead_type": {"choice": "seller" if i["message_id"] == "4" else "buyer"},
+            "buyer_signal": {"choice": "explicit"}, "fit": {"choice": "compatible"}},
              "model": "fake", "cache_key": "k" + i["group_peer"] + i["message_id"], "usage": {}, "error": None}
             for i in items]
 
@@ -53,16 +55,18 @@ class WebRuntimeTests(unittest.TestCase):
         runtime.prepare()
         return runtime
 
-    def test_strict_threshold_and_single_sender_notification(self):
-        runtime = self.runtime([item(1), item(2), item(3, "-456")])
+    def test_strict_threshold_and_on_demand_confirmed_buyers(self):
+        runtime = self.runtime([item(1), item(2), item(3, "-456"), item(4, sender="66")])
         result = runtime.scan()
-        self.assertEqual(result["enqueued"], 2)
-        self.assertEqual([c["message_id"] for c in self.adapter.calls], ["2", "3"])
-        self.assertEqual(result["lead_notifications"], 1)
+        self.assertEqual(result["enqueued"], 3)
+        self.assertCountEqual([c["message_id"] for c in self.adapter.calls], ["2", "3", "4"])
+        report = runtime.report()
+        self.assertIn("目标 1 条", report)
+        self.assertNotIn("消息号 4", report)
         db = sqlite3.connect(self.config.outbox)
         try:
             self.assertEqual(db.execute("SELECT destination,group_peer FROM private_notification_outbox").fetchall(),
-                             [(commands.DESTINATION, commands.LEAD_SCOPE)])
+                             [])
         finally:
             db.close()
 
@@ -85,7 +89,7 @@ class WebRuntimeTests(unittest.TestCase):
         result = runtime.scan()
         self.assertEqual(result["queue"]["completed"], 1)
         self.assertEqual(len(model.calls), 1)
-        self.assertEqual(runtime.scan()["lead_notifications"], 0)
+        self.assertEqual(runtime.scan()["reviewed"], 0)
         self.assertEqual(len(model.calls), 1)
         db = sqlite3.connect(self.config.database)
         self.assertEqual(db.execute("SELECT decision,ccmax_fit FROM llm_reviews").fetchone(), ("lead", "yes"))
@@ -197,6 +201,12 @@ class WebRuntimeTests(unittest.TestCase):
         first = runtime.poll_operator()
         self.assertTrue(first["identity_ok"])
         self.assertEqual(first["results"], [])
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            box.enqueue(commands.DESTINATION, commands.LEAD_SCOPE, "old-lead", "旧线索")
+            box.enqueue(commands.DESTINATION, commands.ACK_SCOPE, "old-ack", "1")
+        finally:
+            box.close()
         fake.history.extend([
             {"id": 10, "out": False, "from": {"id": "111"}, "text": "有什么目标"},
             {"id": 11, "out": False, "text": "有什么目标"},
@@ -207,10 +217,19 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(len(second["results"]), 1)
         self.assertEqual(third["results"], [])
         flushed = runtime.flush_operator()
-        self.assertEqual(len(flushed), 2)
+        self.assertEqual(len(flushed), 1)
         send_calls = [argv for operation, argv in fake.calls if operation == "send"]
-        self.assertEqual(len(send_calls), 2)
+        self.assertEqual(len(send_calls), 1)
         self.assertTrue(all(argv[argv.index("--peer") + 1] == f"id:{commands.ALLOWED_PEER}" for argv in send_calls))
+
+        fake.history.append({"id": 13, "out": False, "text": "你要筛选复查呀…"})
+        self.assertEqual(runtime.poll_operator()["results"][0]["intent"], "filter_review")
+        self.assertEqual(runtime.flush_operator(), [])
+        self.assertTrue(runtime.consume_instructions()["scanned"])
+        self.assertEqual(len(runtime.flush_operator()), 1)
+        sends = [argv for operation, argv in fake.calls if operation == "send"]
+        self.assertIn("本轮初筛", sends[-1][-1])
+        self.assertEqual(len(sends), 2)
 
     def test_gotd_operator_requires_matching_cached_identity(self):
         class FakeProcess:
@@ -357,7 +376,7 @@ class WebRuntimeTests(unittest.TestCase):
                 current[0] += seconds
                 if current[0] >= wr.REVIEW_RETRY_SECONDS + 2:
                     config.stop.touch()
-            def review_pending(self, *, enqueue_candidates):
+            def review_pending(self, *, enqueue_candidates, limit):
                 attempts.append((current[0], enqueue_candidates))
                 return {"review_adapter": "fake"}
 
@@ -427,7 +446,7 @@ class WebRuntimeTests(unittest.TestCase):
             rows = list(box.db.execute("SELECT destination,payload FROM private_notification_outbox"))
             self.assertEqual(len(rows), 3)
             self.assertTrue(all(row[0] == commands.DESTINATION for row in rows))
-            self.assertTrue(any("没有新目标" in row[1] for row in rows))
+            self.assertTrue(any("没有确认符合条件" in row[1] for row in rows))
         finally: box.close()
 
 if __name__ == "__main__": unittest.main()
