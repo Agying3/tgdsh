@@ -88,11 +88,12 @@ DSH 会话 API 不是上述 runner 接口的一部分；其可用性见 [README-
 
 ## gotd/cli 与 v2rayN Windows 试验入口
 
-这是 ADR-0001 的隔离试验入口；不替代 Telethon resident runtime，也不改动 Web/CDP
-采集代码。gotd/cli 官方 Windows 二进制必须已放在
-%LOCALAPPDATA%\DSHTargetBot\gotd-cli\tg.exe。试验配置、账号 session、watch PID 和
-JSONL 消息日志都保存在 %LOCALAPPDATA%\DSHTargetBot\gotd，并对当前用户设置 ACL；
-不会读取或迁移已有的根目录 gotd session。
+这是 ADR-0001 的 gotd Windows 试验入口；不替代 Telethon resident runtime，也不改动
+Web/CDP 采集代码。gotd/cli 官方 Windows 二进制和当前 QR 登录所用配置/session 位于
+%LOCALAPPDATA%\DSHTargetBot\gotd-cli。wrapper 复用该目录的 gotd.cli.yaml 和现有
+gotd.session.*.json；watch PID 与 JSONL 日志放在 gotd-cli\runtime，并只对这个新运行
+子目录设置当前用户 ACL。wrapper 不提供 init/login 命令，不会创建第二份配置、登录
+session 或第二个 QR 流程。
 
 先确认 v2rayN 在 loopback 提供 TCP 监听。默认候选端口为 ADR 中记录的 10808，可用
 -ProxyPort 显式指定。validate/status 只做 TCP 连通性观察；这不证明端口确实是 SOCKS5，
@@ -101,8 +102,7 @@ JSONL 消息日志都保存在 %LOCALAPPDATA%\DSHTargetBot\gotd，并对当前�
 
     cd code
     pwsh -NoProfile -File .\gotd-windows.ps1 validate -WhatIf
-    pwsh -NoProfile -File .\gotd-windows.ps1 init
-    pwsh -NoProfile -File .\gotd-windows.ps1 login
+    # 使用当前已有的 gotd-cli 配置和扫码 session
     pwsh -NoProfile -File .\gotd-windows.ps1 whoami
     pwsh -NoProfile -File .\gotd-windows.ps1 folders
     pwsh -NoProfile -File .\gotd-windows.ps1 chats
@@ -110,8 +110,7 @@ JSONL 消息日志都保存在 %LOCALAPPDATA%\DSHTargetBot\gotd，并对当前�
     pwsh -NoProfile -File .\gotd-windows.ps1 status
     pwsh -NoProfile -File .\gotd-windows.ps1 stop
 
-login 使用独立配置在前台显示 QR；检测到同一 gotd 可执行文件已有进程时拒绝再开登录
-流程，不会重启或接管现有 QR 窗口。start 必须提供并校验一个显式 -Peer，只启动该 peer
+start 必须提供并校验一个显式 -Peer，只启动该 peer
 的白名单只读命令 tg watch [peer] --output json，不开放账号范围的无界监听。stop 只终止
 脚本通过 PID 标记且可验证为本机 watch 的进程。history 必须显式给 -Peer，且只读。
 wrapper 不接受任意 gotd 参数，没有 send、reply、delete、群管理或任意命令透传入口。
