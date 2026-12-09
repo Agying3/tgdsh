@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -69,6 +70,19 @@ class TelegramFolderTests(unittest.TestCase):
         self.assertIsNone(self.runtime._folder_command("2", "12", self.store))
         self.store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('folder_choices','[]',datetime('now','-1 hour'))")
         self.assertIn("重新发 #群", self.runtime._folder_command("2", "13", self.store))
+
+    def test_private_chat_fallback_repolls_within_30_seconds_even_if_watch_is_alive(self):
+        self.runtime.operator_enabled = True
+        self.runtime.watcher = object()
+        self.runtime.next_operator_recovery = time.monotonic() + 30
+        self.runtime.poll_operator = unittest.mock.Mock(return_value={"identity_ok": False})
+        self.runtime.consume_instructions = unittest.mock.Mock(return_value={"paused": False})
+        state = {"operator_identity_ok": False}
+        self.runtime.service_operator(state)
+        self.runtime.poll_operator.assert_not_called()
+        self.runtime.next_operator_recovery = 0
+        self.runtime.service_operator(state)
+        self.runtime.poll_operator.assert_called_once()
 
 
 if __name__ == "__main__":

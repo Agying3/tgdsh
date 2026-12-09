@@ -27,7 +27,7 @@ from telegram_store import TelegramStore
 SCAN_SECONDS = 17 * 60
 POLL_SECONDS = 17
 RECOVERY_SECONDS = 300
-OPERATOR_RECOVERY_SECONDS = 300
+OPERATOR_RECOVERY_SECONDS = 30
 WATCH_RETRY_SECONDS = 30
 REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
@@ -749,8 +749,7 @@ class WebRuntime:
         if not self.operator_enabled or self.config.stop.exists():
             return
         now = time.monotonic()
-        if (self.watcher is None or self.operator_activity.is_set()
-                or now >= self.next_operator_recovery):
+        if self.operator_activity.is_set() or now >= self.next_operator_recovery:
             self.operator_activity.clear()
             result = self.poll_operator()
             state["operator_identity_ok"] = bool(result.get("identity_ok"))
