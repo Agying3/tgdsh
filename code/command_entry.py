@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import html
 import json
 import os
 import re
@@ -52,6 +53,7 @@ ACK_TEXT = "1"
 # intentionally excluded so old pending summaries are never re-sent.
 SENDABLE_SCOPES = (ACK_SCOPE, REPLY_SCOPE, LEAD_SCOPE)
 MAX_REPLY = 3800
+REPORT_PART_SEPARATOR = "\n\n<!-- REPORT PART -->\n\n"
 MAX_COMMAND_LEN = 200
 MAX_ITEMS = 8
 
@@ -509,41 +511,111 @@ def _one_line(text: str, limit: int = 36) -> str:
     return body[:limit]
 
 
+def _report_target_key(row: dict) -> str:
+    return str(row.get("sender_peer") or row.get("username") or row.get("sender") or "unknown")
+
+
+def _report_html(value: object) -> str:
+    return html.escape(clean(str(value or "")), quote=True)
+
+
+def render_target_chunks(rows: list[dict], live_names: dict[str, str] | None = None,
+                         label: str | None = None, limit: int = MAX_REPLY) -> list[str]:
+    """Merge each target's hits and split Telegram HTML reports only at target boundaries."""
+    if not rows:
+        return ["当前没有新目标。"]
+    live_names = live_names or {}
+    merged: dict[str, list[dict]] = {}
+    for row in rows:
+        merged.setdefault(_report_target_key(row), []).append(row)
+    sections: list[str] = []
+    for target_index, target_rows in enumerate(merged.values(), 1):
+        target_rows.sort(key=lambda row: float(row.get("purchase_intent_score") or 0), reverse=True)
+        first = target_rows[0]
+        sender = clean(first.get("sender")) or "(未知)"
+        username = str(first.get("username") or "无")
+        groups: list[str] = []
+        for row in target_rows:
+            group = live_names.get(str(row.get("group_peer") or "")) or clean(row.get("group_name")) or "(未记录)"
+            if group not in groups:
+                groups.append(group)
+        need = first.get("product") or _one_line(first.get("reason") or "") or "未明确"
+        quote = clean(first.get("evidence") or "") or excerpt(first.get("text") or "")
+        reason = _one_line(first.get("reason") or "") or "模型未提供理由"
+        legacy_group = live_names.get(str(first.get("group_peer") or "")) or "打不开，未核对"
+        lines = [f"{target_index}. {_report_html(legacy_group)}（{_report_html(sender)}）",
+                 f"🎯 <b>{_report_html(sender)}</b>", f"账号：<code>{_report_html(username)}</code>",
+                 f"{_report_html(sender)} · {_report_html(username)} · {_report_html(beijing(first.get('message_time') or ''))}",
+                 f"👥 相关群：<code>{_report_html('、'.join(groups))}</code>",
+                 f"一句话需求：{_report_html(need)}", f"💬 最有力原话：“{_report_html(quote)}”",
+                 f"判断理由：{_report_html(reason)}"]
+        sources = []
+        for row in target_rows:
+            handle = str(row.get("handle") or "").lstrip("@").strip()
+            mid = str(row.get("message_id") or "").strip()
+            if handle and mid.isdigit():
+                url = html.escape(f"https://t.me/{handle}/{mid}", quote=True)
+                sources.append(f'<a href="{url}">打开原消息</a>')
+            else:
+                group = live_names.get(str(row.get("group_peer") or "")) or clean(row.get("group_name")) or "(未记录)"
+                sources.append(f"{_report_html(group)} · {_report_html(beijing(row.get('message_time') or ''))}")
+        lines.append("来源：" + "；".join(dict.fromkeys(sources)))
+        lines.append(f"原文：「{_report_html(quote)}」")
+        lines.append(f"意向 {float(first.get('purchase_intent_score') or 0):.2f} / {_report_html(first.get('decision') or '')}")
+        lines.append(f"判断补充：{_report_html(first.get('reason') or '')}")
+        lines.append(f"（备注）群号 {_report_html(first.get('group_peer') or '')} · 消息号 {_report_html(first.get('message_id') or '')} · 库内名 {_report_html(first.get('group_name') or '')}")
+        sections.append("\n".join(lines))
+    summary = ["<b>重点摘要</b>"]
+    for target_rows in merged.values():
+        first = target_rows[0]
+        groups = []
+        for row in target_rows:
+            group = live_names.get(str(row.get("group_peer") or "")) or clean(row.get("group_name")) or "(未记录)"
+            if group not in groups:
+                groups.append(group)
+        need = first.get("product") or _one_line(first.get("reason") or "") or "未明确"
+        identity = first.get("username") or first.get("sender") or "无"
+        summary.append(f"🎯 <code>{_report_html(identity)}</code> · {_report_html('、'.join(groups))} · {_report_html(need)}")
+    summary_text = "\n".join(summary)
+    current = (f"{_report_html(label)} · " if label else "") + f"目标 {len(merged)} 条"
+    chunks: list[str] = []
+    expanded: list[str] = []
+    for section in sections:
+        if len(section) <= limit:
+            expanded.append(section)
+            continue
+        lines = section.splitlines()
+        part_lines: list[str] = []
+        for line in lines:
+            if part_lines and len("\n".join(part_lines + [line])) > limit:
+                expanded.append("\n".join(part_lines) + "\n（续）")
+                part_lines = []
+            part_lines.append(line)
+        if part_lines:
+            expanded.append("\n".join(part_lines))
+    sections = expanded
+    for section in sections:
+        candidate = current + "\n\n" + section
+        if len(candidate) <= limit or current == (f"{_report_html(label)} · " if label else "") + f"目标 {len(merged)} 条":
+            current = candidate
+        else:
+            chunks.append(current)
+            current = section
+    chunks.append(current)
+    if len(chunks[-1]) + len(summary_text) + 2 <= limit:
+        chunks[-1] += "\n\n" + summary_text
+    else:
+        chunks.append(summary_text)
+    if len(chunks) > 1:
+        total = len(chunks)
+        chunks = [f"第 {i} 部分/{total}\n{chunk}" for i, chunk in enumerate(chunks, 1)]
+    return chunks
+
+
 def render_targets(rows: list[dict], live_names: dict[str, str] | None = None,
                    label: str | None = None) -> str:
-    """Four-line-per-lead report: group name first, then who/when, a searchable excerpt, a verdict.
-
-    Line 1 is always the chat title read from Telegram Web; peers that could not be
-    opened say "打不开，未核对" instead of borrowing a stored name. Group and message
-    ids are demoted to a single remark line at the end of each entry.
-    """
-    if not rows:
-        return "当前没有新目标。"
-    live_names = live_names or {}
-    head = (f"{label} · " if label else "") + f"目标 {len(rows)} 条（群名=Telegram 群标题原文，直接在群里搜群名或引号里的摘录）"
-    lines = [head]
-    for i, r in enumerate(rows, 1):
-        peer = str(r.get("group_peer") or "")
-        live = live_names.get(peer)
-        stored = clean(r.get("group_name")) or "(未记录)"
-        name_line = live if live else "打不开，未核对"
-        user = r.get("username") or "无"
-        lines.append(f"\n{i}. {name_line}")
-        lines.append(f"   {clean(r.get('sender')) or '(未知)'} · {user} · {beijing(r.get('message_time') or '')}")
-        lines.append(f"   「{excerpt(r.get('text') or '')}」")
-        fit = str(r.get("ccmax_fit") or "").lower()
-        if fit == "unclear":
-            lines.append("   【试探】他可能要官key，先试探能不能接受中转")
-        lines.append(f"   意向 {float(r.get('purchase_intent_score') or 0):.2f} / {r.get('decision')}："
-                     f"{_one_line(r.get('reason') or '')}")
-        remark = f"   （备注）群号 {peer} · 消息号 {r.get('message_id')}"
-        if not live and stored != "(未记录)":
-            remark += f" · 库内名 {stored}"
-        lines.append(remark)
-    lines.append("\n群号/消息号仅供你核对，正常搜索用群名。")
-    lines.append("公开群只读采集，未私聊、未发送；需求未经对方确认。")
-    text = "\n".join(lines)
-    return text[:MAX_REPLY] + ("\n…（超出长度已截断）" if len(text) > MAX_REPLY else "")
+    """Compatibility wrapper for callers that store one report payload."""
+    return REPORT_PART_SEPARATOR.join(render_target_chunks(rows, live_names=live_names, label=label))
 
 
 def pending_lead_keys(outbox: str = OUTBOX, states: "LeadStates | None" = None) -> set[str]:
@@ -582,10 +654,14 @@ def push_new_leads(db: str, outbox: str = OUTBOX, now: float | None = None) -> d
         key = f"lead:batch:{int(now if now is not None else time.time())}"
         box = NotificationOutbox(outbox)
         try:
-            created = box.enqueue(DESTINATION, LEAD_SCOPE, key, rep["text"])
+            parts = rep["text"].split(REPORT_PART_SEPARATOR)
+            created_count = 0
+            for index, part in enumerate(parts, 1):
+                part_key = key if len(parts) == 1 else f"{key}:part{index}"
+                created_count += int(box.enqueue(DESTINATION, LEAD_SCOPE, part_key, part))
         finally:
             box.close()
-        return {"queued": 1 if created else 0, "key": key, "text": rep["text"],
+        return {"queued": created_count, "key": key, "text": rep["text"],
                 "keys": states.last_report_keys()}
     finally:
         states.close()
@@ -928,7 +1004,12 @@ def queue_ack(message_id: str, peer: str = ALLOWED_PEER, outbox: str = OUTBOX) -
 def queue_reply(store: CommandStore, message_id: str, reply: str, outbox: str = OUTBOX) -> bool:
     box = NotificationOutbox(outbox)
     try:
-        return box.enqueue(DESTINATION, REPLY_SCOPE, f"cmd:{ALLOWED_PEER}:{message_id}", reply)
+        chunks = reply.split(REPORT_PART_SEPARATOR)
+        created = False
+        for index, chunk in enumerate(chunks, 1):
+            key = f"cmd:{ALLOWED_PEER}:{message_id}" if len(chunks) == 1 else f"cmd:{ALLOWED_PEER}:{message_id}:part{index}"
+            created = box.enqueue(DESTINATION, REPLY_SCOPE, key, chunk) or created
+        return created
     finally:
         box.close()
 

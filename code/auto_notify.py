@@ -26,7 +26,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from command_entry import ALLOWED_PEER, DESTINATION, REPLY_SCOPE, candidate_rows, render_targets
+from command_entry import ALLOWED_PEER, DESTINATION, REPLY_SCOPE, REPORT_PART_SEPARATOR, candidate_rows, render_targets
 from review_notify import NotificationOutbox
 
 DB = "telegram-observation.sqlite3"
@@ -116,8 +116,14 @@ def enqueue(db: str = DB, outbox: str = OUTBOX) -> dict:
             if already_known(outbox, row):
                 skipped.append(key)
                 continue
-            if box.enqueue(DESTINATION, LEAD_SCOPE, key, render_targets([row])):
-                created.append({"key": key, "status": "pending"})
+            parts = render_targets([row]).split(REPORT_PART_SEPARATOR)
+            queued = 0
+            for index, part in enumerate(parts, 1):
+                part_key = key if len(parts) == 1 else f"{key}:part{index}"
+                queued += int(box.enqueue(DESTINATION, LEAD_SCOPE, part_key, part))
+            if queued:
+                created.extend({"key": key if len(parts) == 1 else f"{key}:part{i}", "status": "pending"}
+                               for i in range(1, len(parts) + 1))
             else:
                 skipped.append(key)
     finally:

@@ -451,7 +451,7 @@ class TelethonRuntime:
                 box.db.execute("UPDATE private_notification_outbox SET status='sending',attempt=attempt+1,updated_at=CURRENT_TIMESTAMP WHERE destination=? AND group_peer=? AND message_id=?", key)
                 box.db.execute("COMMIT")
                 try:
-                    remote = await self.client.send_message(ALLOWED_PEER, row["payload"])
+                    remote = await self.client.send_message(ALLOWED_PEER, row["payload"], parse_mode="html")
                     box._finish(key, "sent", None, str(getattr(remote, "id", remote))[:128])
                     sent += 1
                 except Exception as exc:

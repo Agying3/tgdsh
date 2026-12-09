@@ -50,8 +50,8 @@ class FakeClient:
                 yield message
         return rows()
 
-    async def send_message(self, peer, payload):
-        self.sent.append((str(peer), payload))
+    async def send_message(self, peer, payload, **kwargs):
+        self.sent.append((str(peer), payload, kwargs))
         return SimpleNamespace(id=len(self.sent))
 
 
@@ -140,7 +140,7 @@ class RuntimeTests(unittest.TestCase):
         box.enqueue("@attacker", "__cmd__", "cmd:2", "不应发送")
         box.close()
         self.assertEqual(asyncio.run(self.runtime.deliver_pending()), 1)
-        self.assertEqual(client.sent, [(ALLOWED_PEER, "回复")])
+        self.assertEqual(client.sent, [(ALLOWED_PEER, "回复", {"parse_mode": "html"})])
         self.assertEqual(asyncio.run(self.runtime.deliver_pending()), 0)
 
     def test_scan_interval_is_seventeen_minutes(self):
