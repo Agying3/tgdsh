@@ -84,6 +84,27 @@ class TelegramFolderTests(unittest.TestCase):
         self.runtime.service_operator(state)
         self.runtime.poll_operator.assert_called_once()
 
+    def test_watch_operator_event_is_processed_without_waiting_for_fallback_poll(self):
+        self.runtime.operator_enabled = True
+        self.runtime.operator_verified = True
+        self.runtime.flush = lambda *args, **kwargs: []
+        self.runtime.poll_operator = unittest.mock.Mock(side_effect=AssertionError("event path must not poll history"))
+        self.runtime.consume_instructions = unittest.mock.Mock(return_value={"paused": False})
+        self.runtime.persist_operator_event({"id": 22, "out": False, "text": "命令"})
+        state = {"operator_identity_ok": True}
+        self.runtime.service_operator(state)
+        self.runtime.poll_operator.assert_not_called()
+        self.assertTrue(state["operator_event_triggered"])
+        box = runtime_module.NotificationOutbox(self.config.outbox)
+        try:
+            row = box.db.execute("SELECT status,payload FROM private_notification_outbox WHERE message_id=?",
+                                 (f"cmd:{commands.ALLOWED_PEER}:22",)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "pending")
+            self.assertIn("可用指令", row["payload"])
+        finally:
+            box.close()
+
 
 if __name__ == "__main__":
     unittest.main()

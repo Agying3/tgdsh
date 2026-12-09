@@ -126,6 +126,7 @@ class GotdCollectorTests(unittest.TestCase):
         items, statuses = [], []
         disconnected = threading.Event()
         operator = threading.Event()
+        operator_messages = []
         def on_message(item):
             items.append(item)
         def on_status(peer, status, error):
@@ -138,6 +139,7 @@ class GotdCollectorTests(unittest.TestCase):
             [GroupSpec("allowed", "allowed"), GroupSpec("@unresolved")], on_message,
             on_status=on_status,
             operator_id="11", on_operator_activity=operator.set,
+            on_operator_message=operator_messages.append,
             reconnect_delay=10)
         service.start()
         try:
@@ -150,6 +152,8 @@ class GotdCollectorTests(unittest.TestCase):
         self.assertFalse(calls[0][1]["shell"])
         self.assertIn(("allowed", "watching", None), statuses)
         self.assertTrue(operator.is_set())
+        self.assertEqual([(m["id"], m["text"], m["from"]["id"]) for m in operator_messages],
+                         [(7, "operator query", 11)])
 
     def test_one_shot_work_terminates_watch_before_getting_access(self):
         from gotd_collector import GotdWatchService

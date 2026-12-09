@@ -272,6 +272,8 @@ class WebRuntime:
         self._watch_local = threading.local()
         self.watcher = None
         self.enabled_group_peers: set[str] = set()
+        self._operator_events: list[dict] = []
+        self._operator_events_lock = threading.Lock()
 
     def _watch_store(self):
         store = getattr(self._watch_local, "store", None)
@@ -295,6 +297,13 @@ class WebRuntime:
         if store is not None:
             store.close()
             del self._watch_local.store
+
+    def persist_operator_event(self, message: dict) -> None:
+        """Queue a private operator message received directly from the live watch stream."""
+        with self._operator_events_lock:
+            self._operator_events.append(dict(message))
+        self.operator_activity.set()
+        self.activity.set()
 
     def _folder_command(self, text: str, message_id: str, store) -> str | None:
         intent = commands.parse(text)
@@ -361,7 +370,8 @@ class WebRuntime:
         watcher = self.gotd.watch_service(groups, self.persist_watch_event,
                                           on_status=self._watch_status, on_thread_exit=self.close_watch_store,
                                           operator_id=commands.ALLOWED_PEER if self.operator_enabled else "",
-                                          on_operator_activity=self.signal_operator_activity)
+                                          on_operator_activity=self.signal_operator_activity,
+                                          on_operator_message=self.persist_operator_event)
         resolved = {group.peer for group in watcher.groups.values()}
         for group in groups:
             if group.peer not in resolved:
@@ -615,6 +625,47 @@ class WebRuntime:
         finally:
             store.close()
 
+    def process_operator_events(self) -> dict:
+        with self._operator_events_lock:
+            events, self._operator_events = self._operator_events, []
+        if not events:
+            return {"identity_ok": self.operator_verified, "results": [], "messages": 0}
+        self.operator_verified = True
+        store = commands.CommandStore(str(self.config.audit))
+        results = []
+        try:
+            for message in sorted(events, key=lambda item: int(str(item.get("id") or 0))):
+                message_id = str(message.get("id") or "")
+                if not message_id.isdigit() or message.get("out") is not False:
+                    continue
+                if store.has_incoming(commands.ALLOWED_PEER, message_id):
+                    continue
+                text = commands.sanitize_command(message.get("text") or "")
+                if not text:
+                    continue
+                folder_reply = self._folder_command(text, message_id, store)
+                result = (commands.handle(text, commands.ALLOWED_PEER, message_id,
+                                          str(self.config.database), False, store, report=self.report)
+                          if folder_reply is None else
+                          {"allowed": True, "first_time": store.record_incoming(
+                              commands.ALLOWED_PEER, message_id, commands.parse(text).kind,
+                              True, "folder selection", text), "intent": commands.parse(text).kind,
+                           "reply": folder_reply})
+                result["message_id"] = message_id
+                results.append(result)
+                if result.get("first_time"):
+                    if commands.should_ack(result):
+                        commands.queue_ack(message_id, outbox=str(self.config.outbox))
+                    if result.get("reply"):
+                        commands.queue_reply(store, message_id, result["reply"], outbox=str(self.config.outbox))
+                store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('operator_last_message_id',?,CURRENT_TIMESTAMP) "
+                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                                 (message_id,))
+                store.db.commit()
+        finally:
+            store.close()
+        return {"identity_ok": True, "results": results, "messages": len(events), "event_triggered": True}
+
     @staticmethod
     def _operator_chat_matches(row):
         peer = row.get("peer") if isinstance(row.get("peer"), dict) else row
@@ -749,7 +800,11 @@ class WebRuntime:
         if not self.operator_enabled or self.config.stop.exists():
             return
         now = time.monotonic()
-        if self.operator_activity.is_set() or now >= self.next_operator_recovery:
+        event_result = self.process_operator_events()
+        if event_result.get("event_triggered"):
+            state["operator_identity_ok"] = True
+            state["operator_event_triggered"] = True
+        elif self.operator_activity.is_set() or now >= self.next_operator_recovery:
             self.operator_activity.clear()
             result = self.poll_operator()
             state["operator_identity_ok"] = bool(result.get("identity_ok"))

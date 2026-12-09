@@ -211,12 +211,15 @@ class GotdCollector:
                       *, on_status: Callable[[str, str, str | None], None] | None = None,
                       on_thread_exit: Callable[[], None] | None = None,
                       operator_id: str = "", on_operator_activity: Callable[[], None] | None = None,
+                      on_operator_message: Callable[[dict[str, Any]], None] | None = None,
                       reconnect_delay: float = 1.0) -> "GotdWatchService":
         mapping = resolve_groups(groups, self.process.read("chats"))
-        return GotdWatchService(self.process, mapping, on_message, on_status=on_status,
+        watcher = GotdWatchService(self.process, mapping, on_message, on_status=on_status,
                                 on_thread_exit=on_thread_exit, operator_id=operator_id,
                                 on_operator_activity=on_operator_activity,
                                 reconnect_delay=reconnect_delay)
+        watcher.on_operator_message = on_operator_message or (lambda message: None)
+        return watcher
 
     def collect_batch(self, groups: Iterable[GroupSpec], db_path: str | Path, *, limit: int = DEFAULT_LIMIT,
                       discover: bool = True, verify_groups: bool = False) -> BatchResult:
@@ -308,6 +311,7 @@ class GotdWatchService:
         self.on_thread_exit = on_thread_exit or (lambda: None)
         self.operator_id = operator_id
         self.on_operator_activity = on_operator_activity or (lambda: None)
+        self.on_operator_message = lambda message: None
         self.reconnect_delay = max(0.1, float(reconnect_delay))
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
@@ -337,6 +341,7 @@ class GotdWatchService:
                     continue
                 if self.operator_id and peer.get("type") == "user" and str(peer.get("id")) == self.operator_id:
                     self.on_operator_activity()
+                    self.on_operator_message({**message, "from": message.get("from") or peer})
                     continue
                 group = self.groups.get(peer_key(peer))
                 if group is None:
