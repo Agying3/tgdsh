@@ -102,6 +102,7 @@ def detect_mark_contacted(text: str) -> str | None:
 
 
 INTENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("folders", ("#群",)),
     ("notify", ("发送给我", "发给我", "通知我", "推送给我", "发我", "私信我")),
     ("resume_scan", ("启动采集", "继续采集", "启动", "继续")),
     ("pause_scan", ("停止采集", "暂停采集")),
@@ -791,6 +792,7 @@ def status_summary(db: str) -> dict:
 
 HELP_TEXT = (
     "可用指令：\n"
+    "· #群 — 列出 Telegram 群文件夹；回复编号切换监听范围\n"
     "· 目标 / 有什么目标 / 下游 / 新目标 / 汇报目标 — 当前候选\n"
     "· 筛选复查 — 处理一批待筛消息，再回一份确认求购线索\n"
     "· 扫描一次 / 重新扫描 — 排队一轮只读采集\n"

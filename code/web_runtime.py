@@ -162,6 +162,42 @@ def _gotd_client(config):
     return gotd_collector.GotdCollector(executable, prefix=prefix)
 
 
+def read_telegram_folders(config) -> list[dict]:
+    """Read visible chat-list folders from the signed-in Telegram Web session."""
+    bridge = Path(__file__).with_name("telegram_folder_bridge.mjs")
+    result = subprocess.run(["node", str(bridge)], capture_output=True, encoding="utf-8",
+                            check=True, shell=False, timeout=20)
+    folders = json.loads(result.stdout).get("folders")
+    if not isinstance(folders, list):
+        raise RuntimeError("Telegram folder bridge returned invalid data")
+    return folders
+
+
+def select_folder_groups(config, folder: dict) -> list[dict]:
+    """Atomically replace the monitored group list with readable members of a folder."""
+    available = []
+    for member in folder.get("members", []):
+        if not isinstance(member, dict) or "forbidden" in str(member.get("type") or "").casefold():
+            continue
+        ident = str(member.get("id") or "").strip()
+        if not ident.isdigit():
+            continue
+        username = str(member.get("username") or "").strip().lstrip("@")
+        available.append({"peer": username or f"id:{ident}",
+                          "name": str(member.get("name") or ident), "enabled": True})
+    if not available:
+        raise RuntimeError("selected folder has no readable group chats")
+    document = {"folder": str(folder.get("title") or ""), "folder_id": folder.get("id"),
+                "groups": available, "interval_seconds": config.interval,
+                "threshold": config.threshold, "context_before": config.context,
+                "context_after": config.context, "target_profile": config.target_profile}
+    config.groups.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config.groups.with_suffix(".tmp")
+    tmp.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(config.groups)
+    return available
+
+
 def _default_collect(config):
     groups = gotd_collector.load_groups(config.groups)
     if not groups:
@@ -259,6 +295,52 @@ class WebRuntime:
         if store is not None:
             store.close()
             del self._watch_local.store
+
+    def _folder_command(self, text: str, message_id: str, store) -> str | None:
+        intent = commands.parse(text)
+        if intent.kind == "folders":
+            folders = read_telegram_folders(self.config)
+            visible = [{**folder, "members": [m for m in folder.get("members", [])
+                                                 if m.get("type") != "channelForbidden"]}
+                       for folder in folders]
+            visible = [folder for folder in visible if folder["members"]]
+            store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('folder_choices',?,CURRENT_TIMESTAMP) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                             (json.dumps(visible, ensure_ascii=False),))
+            store.db.commit()
+            if not visible:
+                return "Telegram 没有可监听的群文件夹。"
+            rows = ["可用群文件夹（按数字选择）："]
+            for index, folder in enumerate(visible, 1):
+                total = len(folder.get("members", []))
+                rows.append(f"{index}. {folder.get('title') or '未命名'}（可读群 {total} 个）")
+            rows.append("选择后会立即切换监听群并补读最近消息。")
+            return "\n".join(rows)
+        if not text.strip().isdigit():
+            return None
+        row = store.db.execute("SELECT value, updated_at, "
+                               "updated_at >= datetime('now','-10 minutes') AS fresh "
+                               "FROM runtime_control WHERE key='folder_choices'").fetchone()
+        if not row:
+            return None
+        if not row["fresh"]:
+            return "文件夹列表已过期，请重新发 #群 查看并选择。"
+        try:
+            choices = json.loads(row[0])
+            index = int(text.strip()) - 1
+            folder = choices[index]
+        except (ValueError, IndexError, TypeError, json.JSONDecodeError):
+            return "编号无效，请重新发 #群 查看列表。"
+        self.stop_watch()
+        try:
+            selected = select_folder_groups(self.config, folder)
+            result = self.scan(collect_history=True, process=True)
+        finally:
+            self.start_watch()
+        missed = len(folder.get("members", [])) - len(selected)
+        detail = f"；{missed} 个受限/不可读取群已跳过" if missed else ""
+        return (f"已切换到「{folder.get('title')}」文件夹：监听 {len(selected)} 个群{detail}。"
+                f"\n本次补读 {result.get('stored', 0)} 条消息；待复核 {result.get('queue', {}).get('pending', 0)} 条。")
 
     def telegram_access(self):
         return self.watcher.exclusive() if self.watcher is not None else nullcontext()
@@ -588,8 +670,14 @@ class WebRuntime:
                     text = commands.sanitize_command(message.get("text") or "")
                     message_id = str(message["id"])
                     if text:
-                        result = commands.handle(text, commands.ALLOWED_PEER, message_id,
-                                                 str(self.config.database), False, store, report=self.report)
+                        folder_reply = self._folder_command(text, message_id, store)
+                        result = (commands.handle(text, commands.ALLOWED_PEER, message_id,
+                                                  str(self.config.database), False, store, report=self.report)
+                                  if folder_reply is None else
+                                  {"allowed": True, "first_time": store.record_incoming(
+                                      commands.ALLOWED_PEER, message_id, commands.parse(text).kind,
+                                      True, "folder selection", text), "intent": commands.parse(text).kind,
+                                   "reply": folder_reply})
                         result["message_id"] = message_id
                         results.append(result)
                         if result.get("first_time") and result.get("reply") and result.get("intent") != "filter_review":
@@ -612,7 +700,7 @@ class WebRuntime:
             argv.extend(("--config", str(self.config.tg_config)))
         if self.config.tg_proxy:
             argv.extend(("--proxy", self.config.tg_proxy))
-        argv.extend(("--output", "json", "send", "--peer",
+        argv.extend(("--output", "json", "send", "--html", "--peer",
                      f"id:{commands.ALLOWED_PEER}", "--", payload))
         with self.telegram_access():
             result = self.gotd.process.runner(argv, capture_output=True, encoding="utf-8",

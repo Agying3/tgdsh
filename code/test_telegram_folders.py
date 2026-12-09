@@ -1,0 +1,75 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import command_entry as commands
+import web_runtime as runtime_module
+
+
+class TelegramFolderTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.config = runtime_module.Config(self.root, self.root / "groups.json")
+        self.runtime = runtime_module.WebRuntime(
+            self.config, collector=lambda _: ([], []), jev=lambda *_a, **_k: [],
+            adapter=type("Adapter", (), {"available": True, "review": lambda *_: None})())
+        self.store = commands.CommandStore(str(self.config.audit))
+
+    def tearDown(self):
+        self.store.close()
+        self.temp.cleanup()
+
+    def test_list_folders_formats_numbered_choices_and_persists_snapshot(self):
+        folders = [
+            {"id": 3, "title": "gr oups", "members": [{"type": "channel", "id": "1", "name": "群一"}]},
+            {"id": 5, "title": "🤢", "members": [{"type": "channel", "id": "2", "name": "群二"}]},
+        ]
+        with patch.object(runtime_module, "read_telegram_folders", return_value=folders):
+            reply = self.runtime._folder_command("#群", "10", self.store)
+        self.assertIn("1. gr oups", reply)
+        self.assertIn("2. 🤢", reply)
+        saved = json.loads(self.store.db.execute(
+            "SELECT value FROM runtime_control WHERE key='folder_choices'").fetchone()[0])
+        self.assertEqual([item["title"] for item in saved], ["gr oups", "🤢"])
+
+    def test_number_selects_folder_replaces_group_file_and_restarts_watch(self):
+        choices = [{"id": 5, "title": "🤢", "members": [
+            {"id": "123", "username": "publicgroup", "name": "目标群", "type": "channel"},
+            {"id": "456", "username": "", "name": "受限群", "type": "channelForbidden"},
+        ]}]
+        self.store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('folder_choices',?,CURRENT_TIMESTAMP)",
+                              (json.dumps(choices, ensure_ascii=False),))
+        with (patch.object(runtime_module, "select_folder_groups", return_value=[{"peer": "publicgroup"}]) as select,
+              patch.object(self.runtime, "stop_watch") as stop,
+              patch.object(self.runtime, "start_watch") as start,
+              patch.object(self.runtime, "scan", return_value={"stored": 7, "queue": {"pending": 2}})):
+            reply = self.runtime._folder_command("1", "11", self.store)
+        select.assert_called_once_with(self.config, choices[0])
+        stop.assert_called_once()
+        start.assert_called_once()
+        self.assertIn("监听 1 个群", reply)
+        self.assertIn("1 个受限/不可读取群已跳过", reply)
+        self.assertIn("补读 7 条", reply)
+
+    def test_readable_group_selection_is_written_without_touching_restricted_members(self):
+        folder = {"id": 5, "title": "🤢", "members": [
+            {"id": "123", "username": "publicgroup", "name": "目标群", "type": "channel"},
+            {"id": "456", "username": "", "name": "受限群", "type": "channelForbidden"},
+        ]}
+        selected = runtime_module.select_folder_groups(self.config, folder)
+        self.assertEqual(selected, [{"peer": "publicgroup", "name": "目标群", "enabled": True}])
+        saved = json.loads(self.config.groups.read_text(encoding="utf-8"))
+        self.assertEqual(saved["folder"], "🤢")
+        self.assertEqual(len(saved["groups"]), 1)
+
+    def test_numeric_reply_without_recent_folder_list_cannot_change_scope(self):
+        self.assertIsNone(self.runtime._folder_command("2", "12", self.store))
+        self.store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('folder_choices','[]',datetime('now','-1 hour'))")
+        self.assertIn("重新发 #群", self.runtime._folder_command("2", "13", self.store))
+
+
+if __name__ == "__main__":
+    unittest.main()
