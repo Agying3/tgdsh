@@ -66,10 +66,60 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertNotIn("消息号 4", report)
         db = sqlite3.connect(self.config.outbox)
         try:
-            self.assertEqual(db.execute("SELECT destination,group_peer FROM private_notification_outbox").fetchall(),
-                             [])
+            rows = db.execute("SELECT destination,group_peer FROM private_notification_outbox").fetchall()
+            self.assertEqual(rows, [(commands.DESTINATION, wr.LIVE_LEAD_SCOPE)])
         finally:
             db.close()
+
+    def test_new_confirmed_lead_is_sent_immediately_and_old_backlog_is_untouched(self):
+        runtime = self.runtime([item(81), item(82, "-456")])
+        result = runtime.scan()
+        self.assertEqual(result["leads_queued"], 1)
+        box = NotificationOutbox(str(self.config.outbox))
+        try:
+            box.enqueue(commands.DESTINATION, commands.LEAD_SCOPE, "legacy-lead", "历史积压")
+            live = box.db.execute(
+                "SELECT group_peer,message_id,status,payload FROM private_notification_outbox WHERE group_peer=?",
+                (wr.LIVE_LEAD_SCOPE,)).fetchone()
+            self.assertIsNotNone(live)
+            self.assertEqual(live[2], "pending")
+            self.assertIn("目标", live[3])
+        finally:
+            box.close()
+
+        runtime.flush = None
+        runtime.operator_enabled = runtime.operator_verified = True
+        from contextlib import nullcontext
+        with patch.object(runtime, "telegram_access", return_value=nullcontext()), \
+             patch.object(runtime, "_send_operator_message", return_value="tg-900") as send:
+            flushed = runtime.flush_operator()
+        self.assertEqual(len(flushed), 1)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(flushed[0]["scope"], wr.LIVE_LEAD_SCOPE)
+        states = commands.LeadStates()
+        try:
+            targets = commands.candidate_rows(str(self.config.database), decisions=("lead",),
+                                               confirmed_buyers=True)
+            self.assertTrue(any(states.status_of(commands.candidate_key(row)).get("status") == "reported"
+                                for row in targets))
+            marked = commands.mark_contacted(str(self.config.database), states, "55")
+            self.assertEqual(len(marked["marked"]), 2)
+            self.assertTrue(all(states.status_of(commands.candidate_key(row)).get("status") == "contacted"
+                                for row in targets))
+        finally:
+            states.close()
+        box = NotificationOutbox(str(self.config.outbox))
+        try:
+            self.assertEqual(box.get(commands.DESTINATION, commands.LEAD_SCOPE, "legacy-lead")["status"], "pending")
+        finally:
+            box.close()
+
+    def test_already_completed_lead_is_not_enqueued_again(self):
+        runtime = self.runtime([item(82)])
+        first = runtime.scan()
+        second = runtime.review_pending(enqueue_candidates=True)
+        self.assertEqual(first["leads_queued"], 1)
+        self.assertEqual(second["leads_queued"], 0)
 
     def test_fake_gotd_jev_model_persistence_and_dedupe_end_to_end(self):
         class Process:

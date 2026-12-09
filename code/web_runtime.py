@@ -33,6 +33,7 @@ REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
 MAX_BATCH = 50
 REVIEW_SLICE = 5
+LIVE_LEAD_SCOPE = "__lead_live__"
 
 
 @dataclass
@@ -437,6 +438,10 @@ class WebRuntime:
         conn = review_round.connect(str(self.config.database))
         queue = ReviewQueue(self.config.database)
         try:
+            # Only leads completed during this call are eligible for immediate
+            # delivery. Old completed reviews must never become a surprise backlog.
+            prior_completed = {(str(r[0]), str(r[1]), str(r[2])) for r in queue.db.execute(
+                "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")}
             added = review_round.queue_candidates(conn, queue) if enqueue_candidates else 0
             if self.config.context != 20 or queue.status()["pending"]:
                 for row in queue.db.execute("SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue WHERE status='pending'").fetchall():
@@ -461,11 +466,49 @@ class WebRuntime:
                 review_error = review_error or next(
                     (item["status"] for item in reversed(processed) if item["status"] != "completed"), None)
             counts = queue.status()
+            completed_now = {(str(r[0]), str(r[1]), str(r[2])) for r in queue.db.execute(
+                "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")
+                if (str(r[0]), str(r[1]), str(r[2])) not in prior_completed}
         finally:
             queue.close(); conn.close()
+        queued_leads = self._queue_new_leads(completed_now)
         return {"enqueued": added, "reviewed": sum(r.get("status") == "completed" for r in processed), "queue": counts,
+                "leads_queued": queued_leads,
                 "review_error": review_error,
                 "review_adapter": "available" if getattr(self.adapter, "available", False) else "unavailable_unconfigured_or_unverified"}
+
+    def _queue_new_leads(self, completed_keys):
+        if not completed_keys:
+            return 0
+        rows = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=MAX_BATCH,
+                                       confirmed_buyers=True, threshold=self.config.threshold)
+        groups = {}
+        states = commands.LeadStates()
+        already_reported = set()
+        try:
+            for existing in commands.candidate_rows(str(self.config.database), decisions=("lead", "uncertain"),
+                                                     limit=MAX_BATCH * 4, threshold=self.config.threshold):
+                if states.status_of(commands.candidate_key(existing)).get("status") in ("reported", "contacted", "ignored"):
+                    already_reported.add(str(existing.get("sender_peer") or ""))
+            for row in rows:
+                triple = (str(row.get("group_peer") or ""), str(row.get("message_id") or ""),
+                          str(row.get("sender_peer") or ""))
+                if triple not in completed_keys or triple[2] in already_reported:
+                    continue
+                groups.setdefault(triple[2] or commands.candidate_key(row), []).append(row)
+        finally:
+            states.close()
+        box = NotificationOutbox(str(self.config.outbox))
+        queued = 0
+        try:
+            for identity, hits in groups.items():
+                first = hits[0]
+                key = f"lead:{first.get('group_peer')}:{first.get('message_id')}"
+                payload = commands.render_targets(hits, label="新确认目标")
+                queued += int(box.enqueue(commands.DESTINATION, LIVE_LEAD_SCOPE, key, payload))
+        finally:
+            box.close()
+        return queued
 
     def scan(self, *, collect_history=True, process=True, review_limit=MAX_BATCH):
         control = commands.CommandStore(str(self.config.audit))
@@ -776,12 +819,12 @@ class WebRuntime:
         box = NotificationOutbox(str(self.config.outbox))
         flushed = []
         try:
-            # {意图：继续本地筛选，私聊只出指令回复；历史自动汇报队列保留供核对。}
+            # {意图：指令回执和本轮新复核的线索即时发送；旧版批量队列不自动回放。}
             rows = list(box.db.execute(
                 "SELECT group_peer,message_id FROM private_notification_outbox "
-                "WHERE destination=? AND group_peer=? AND status='pending' "
+                "WHERE destination=? AND group_peer IN (?,?) AND status='pending' "
                 "ORDER BY created_at,rowid LIMIT 20",
-                (commands.DESTINATION, commands.REPLY_SCOPE)))
+                (commands.DESTINATION, commands.REPLY_SCOPE, LIVE_LEAD_SCOPE)))
             if rows:
                 with self.telegram_access():
                     for row in rows:
@@ -792,6 +835,10 @@ class WebRuntime:
                             lambda _destination, payload: self._send_operator_message(payload))
                         if delivered:
                             flushed.append({"scope": row["group_peer"], "message_id": row["message_id"]})
+                            if row["group_peer"] == LIVE_LEAD_SCOPE:
+                                parts = str(row["message_id"]).split(":")
+                                if len(parts) >= 3:
+                                    commands._mark_lead_reported(f"{parts[1]}:{parts[2]}")
         finally:
             box.close()
         return flushed
@@ -829,7 +876,9 @@ def run(config, adapter=None):
         next_watch = next_poll
         runtime.next_operator_recovery = next_poll
         next_review = time.monotonic()
-        state = {"pid": os.getpid(), "recovered": recovered, "review_adapter": "unavailable_unconfigured_or_unverified"}
+        state = {"pid": os.getpid(), "recovered": recovered,
+                 "review_adapter": "available" if getattr(runtime.adapter, "available", False)
+                 else "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))
         control = commands.CommandStore(str(config.audit))
         try:

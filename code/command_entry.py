@@ -74,7 +74,7 @@ class Intent:
 
 # Ordered: the first family with a hit wins, so "生成目标报告" is a report, not a目标 query.
 CONTACT_WORDS = ("联系", "私聊", "处理")
-CONTACT_NEGATIVE = re.compile(r"(怎么|如何|能不能|是否|要不要|联系不上|没联系)")
+CONTACT_NEGATIVE = re.compile(r"(怎么|如何|能不能|是否|要不要|联系不上|没联系|哪些|谁|什么目标)")
 CONTACT_VERB = re.compile(r"(联系|私聊|处理)")
 CONTACT_PAST = re.compile(r"(联系|私聊|处理)(过|了|完了)")
 CONTACT_ALL = re.compile(r"(已|都已|已经|全都|全|这三|那三|三条|全部|刚才|上面|这几个|那几个)")
@@ -93,6 +93,26 @@ def detect_mark_contacted(text: str) -> str | None:
         return None
     if not (CONTACT_PAST.search(t) or CONTACT_ALL.search(t)):
         return None
+    handles = re.findall(r"@[A-Za-z0-9_]{3,32}", t)
+    if handles:
+        return ",".join(dict.fromkeys(handles))
+    numeric_ids = re.findall(r"(?<!\d)\d{5,15}(?!\d)", t)
+    if numeric_ids:
+        return ",".join(dict.fromkeys(numeric_ids))
+    after = re.search(r"(?:联系|私聊|处理)(?:过|了|完了)?\s*([\u4e00-\u9fa5A-Za-z0-9 _.,、，和与@-]{2,80})", t)
+    if after:
+        tail = re.split(r"[，。；;！!？?]", after.group(1), maxsplit=1)[0].strip()
+        tail = re.sub(r"^(?:了|过|完了|一下|都)", "", tail).strip()
+        tail = re.sub(r"(?:这些|那些|上面|刚才)?(?:目标|客户|线索)$", "", tail).strip()
+        tokens = [part.strip() for part in re.split(r"[,，、\s]+|和|与", tail) if part.strip()]
+        if tokens and not any(token in {"目标", "客户", "线索", "了", "过"} for token in tokens):
+            return ",".join(dict.fromkeys(tokens))
+    before = re.search(r"([\u4e00-\u9fa5A-Za-z0-9_@.,、，和与 -]{2,100}?)\s*(?:已经|已|都)?\s*(?:联系|私聊|处理)(?:过|了|完了)", t)
+    if before:
+        prefix = re.sub(r"^(?:我|我们|都|已经|已)\s*", "", before.group(1)).strip()
+        tokens = [part.strip() for part in re.split(r"[,，、\s]+|和|与", prefix) if part.strip()]
+        if tokens and not any(token in {"目标", "客户", "线索", "联系", "私聊", "处理"} for token in tokens):
+            return ",".join(dict.fromkeys(tokens))
     m = (re.search(r"([A-Za-z][A-Za-z0-9 ._\-]{1,18}?)\s*(?:已经|已|都)?\s*(?:联系|私聊|处理)", t)
          or re.search(r"([\u4e00-\u9fa5]{2,6})\s*(?:已经|已|都)?\s*(?:联系|私聊|处理)", t))
     batch = re.search(r"(这三|那三|三条|全部|全都|这几个|那几个|上面|刚才)", t)
@@ -748,11 +768,22 @@ def mark_contacted(db: str, states: "LeadStates", who: str = "") -> dict:
     """Mark candidates as contacted: one named lead, or the batch from the latest report."""
     rows = candidate_rows(db)
     if who:
-        needle = who.lower()
-        keys = [candidate_key(r) for r in rows
-                if needle in str(r.get("sender") or "").lower() or needle == str(r.get("message_id"))]
+        tokens = [part.strip().lstrip("@") for part in re.split(r"[,，、\s]+|和|与", who) if part.strip()]
+        matched_peers = set()
+        for row in rows:
+            sender = str(row.get("sender") or "").casefold()
+            peer = str(row.get("sender_peer") or "")
+            username = str(row.get("username") or "").lstrip("@").casefold()
+            if any(token.casefold() in sender or token == peer or token.casefold() == username for token in tokens):
+                matched_peers.add(peer)
+        keys = [candidate_key(r) for r in rows if str(r.get("sender_peer") or "") in matched_peers]
     else:
         keys = states.last_report_keys() or [candidate_key(r) for r in rows]
+        by_key_for_expansion = {candidate_key(r): r for r in rows}
+        selected_peers = {str(by_key_for_expansion[key].get("sender_peer") or "")
+                          for key in keys if key in by_key_for_expansion}
+        keys = [candidate_key(r) for r in rows
+                if candidate_key(r) in keys or str(r.get("sender_peer") or "") in selected_peers]
     marked = []
     by_key = {candidate_key(r): r for r in rows}
     for key in keys:

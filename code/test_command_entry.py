@@ -354,6 +354,20 @@ class LeadStateTests(unittest.TestCase):
     def test_talk_about_contacting_is_not_a_mark(self):
         for text in ("怎么联系他", "如何私聊", "联系不上"):
             self.assertNotEqual(ce.parse(text).kind, "mark_contacted", text)
+        self.assertNotEqual(ce.parse("我联系过了哪些目标").kind, "mark_contacted")
+
+    def test_mark_multiple_named_targets_and_all_hits_for_identity(self):
+        intent = ce.parse("已联系 @buyer_one、@buyer_two")
+        self.assertEqual(intent.kind, "mark_contacted")
+        self.assertEqual(intent.arg, "@buyer_one,@buyer_two")
+        self.assertEqual(ce.parse("123456789、987654321联系过了").arg, "123456789,987654321")
+        self.assertEqual(ce.parse("张三、李四都联系了").arg, "张三,李四")
+        row = self.rows[0]
+        rep = ce.mark_contacted(self.db, self.states, row["sender_peer"])
+        self.assertTrue(rep["marked"])
+        for candidate in ce.candidate_rows(self.db):
+            if candidate["sender_peer"] == row["sender_peer"]:
+                self.assertEqual(self.states.status_of(ce.candidate_key(candidate))["status"], "contacted")
 
     def test_named_mark_only_that_lead(self):
         name = self.rows[0]["sender"]

@@ -6,7 +6,7 @@ Windows gotd runtime for collecting configured Telegram group messages, scoring 
 
 ## Windows gotd runtime
 
-The QR-authenticated gotd/cli session and 13-group allowlist are expected under `%LOCALAPPDATA%\DSHTargetBot\gotd-cli`. The allowlist file is `groups.json`. The runtime stores its SQLite database, review queue, notification outbox, and logs under `%LOCALAPPDATA%\DSHTargetBot\web-runtime`.
+The QR-authenticated gotd/cli session and configured group allowlist are expected under `%LOCALAPPDATA%\DSHTargetBot\gotd-cli`. The allowlist file is `groups.json`. The runtime stores its SQLite database, review queue, notification outbox, and logs under `%LOCALAPPDATA%\DSHTargetBot\web-runtime`.
 
 The runtime reads `%LOCALAPPDATA%\DSHTargetBot` by default. If the launching app redirects `LOCALAPPDATA` (as Codex Desktop does on some Windows installs), set `DSHTARGETBOT_HOME` to the folder that already contains `gotd-cli`, so the worker reuses the existing login and group allowlist. Create `gotd-cli\runtime.json` there with local, non-secret endpoint/model settings.
 
@@ -287,6 +287,8 @@ python3 poll_loop.py stop                       # 只置退出标志，不 kill 
 
 - `reported`：已报给操作人；`contacted`：操作人说已联系；`ignored`：操作人说不要这条。
 - 目标报告只列 `contacted`/`ignored` 之外的候选；全都被联系过时固定回「当前没有新目标。」。
+- 运行中的 Web 服务会在本轮模型复核确认后，立即把新目标发给固定运营账号；同一账号多条命中合并成一条。只发送本轮新完成的确认结果，旧版待发队列不会自动回放。
+- 联系状态按目标账号 ID 扩展到该账号已收集的其他命中；可回复「已联系 @用户名」或「已联系 123456789」，一次多个账号用顿号/逗号分隔。之后这些目标不会重复汇报。
 - 同一候选在 24 小时内最多重复报 3 次（`REPORT_CAP`/`REPORT_WINDOW_HOURS`），超了先压掉，避免刷屏。
 
 私聊里说「已联系 / 都已联系 / 联系过了 / 都联系了 / 已经私聊了 / 处理过了 / 这三个都联系了」
