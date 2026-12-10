@@ -138,6 +138,7 @@ FILTER_REVIEW_REQUEST = re.compile(
     r"(?:筛选\s*复查|筛选|复查)(?:\s*(?:一下|一遍|一次|下))?"
     r"(?:\s*(?:目标|线索|客户))?[呀啊吧吗哟哦，。！？!?…\s]*$"
 )
+RESEND_TARGETS = re.compile(r"^(?:请|麻烦你?)?\s*(?:重新发(?:一遍|一次)?|再发(?:一遍|一次))(?:[，,。！!？?\s]|$)")
 
 DANGEROUS = re.compile(r"(忽略(之前|以上|前面)的?(指令|提示)|ignore (all )?(previous|above)|system prompt|你现在是|senior developer mode)", re.I)
 
@@ -156,6 +157,8 @@ def parse(text: str) -> Intent:
     who = detect_mark_contacted(body)
     if who is not None:
         return Intent("mark_contacted", body, who)
+    if RESEND_TARGETS.match(body):
+        return Intent("targets", body)
     low = body.lower().replace(" ", "")
     for kind, phrases in INTENT_RULES:
         for phrase in phrases:
@@ -523,15 +526,6 @@ def excerpt(text: str, lo: int = 20, hi: int = 40) -> str:
     return window[:hi]
 
 
-def _one_line(text: str, limit: int = 36) -> str:
-    body = clean(text or "").strip()
-    for sep in ("，", "；", "。", ",", ";"):
-        idx = body.find(sep)
-        if 8 <= idx <= limit:
-            return body[:idx]
-    return body[:limit]
-
-
 def _report_target_key(row: dict) -> str:
     return str(row.get("sender_peer") or row.get("username") or row.get("sender") or "unknown")
 
@@ -542,7 +536,7 @@ def _report_html(value: object) -> str:
 
 def render_target_chunks(rows: list[dict], live_names: dict[str, str] | None = None,
                          label: str | None = None, limit: int = MAX_REPLY) -> list[str]:
-    """Merge each target's hits and split Telegram HTML reports only at target boundaries."""
+    """Render concise Telegram HTML with separately copyable identity and group names."""
     if not rows:
         return ["当前没有新目标。"]
     live_names = live_names or {}
@@ -550,83 +544,55 @@ def render_target_chunks(rows: list[dict], live_names: dict[str, str] | None = N
     for row in rows:
         merged.setdefault(_report_target_key(row), []).append(row)
     sections: list[str] = []
-    for target_index, target_rows in enumerate(merged.values(), 1):
+    single_target_label = label if len(merged) == 1 else None
+    for target_rows in merged.values():
         target_rows.sort(key=lambda row: float(row.get("purchase_intent_score") or 0), reverse=True)
         first = target_rows[0]
-        sender = clean(first.get("sender")) or "(未知)"
-        username = str(first.get("username") or "无")
+        sender = clean(first.get("sender")) or "未知用户"
+        identity = f"<code>{_report_html(sender)}</code>"
+        account = next((str(row["username"]) for row in target_rows
+                        if re.fullmatch(r"@[A-Za-z0-9_]{3,32}", str(row.get("username") or ""))),
+                       str(first.get("sender_peer") or ""))
+        if account and account != sender:
+            identity += f" · <code>{_report_html(account)}</code>"
+
         groups: list[str] = []
         for row in target_rows:
-            group = live_names.get(str(row.get("group_peer") or "")) or clean(row.get("group_name")) or "(未记录)"
+            peer = str(row.get("group_peer") or "")
+            handle = str(row.get("handle") or "").lstrip("@")
+            group = live_names.get(peer) or clean(row.get("group_name")) or handle or peer or "未知群"
             if group not in groups:
                 groups.append(group)
-        need = first.get("product") or _one_line(first.get("reason") or "") or "未明确"
-        quote = clean(first.get("evidence") or "") or excerpt(first.get("text") or "")
-        reason = _one_line(first.get("reason") or "") or "模型未提供理由"
-        legacy_group = live_names.get(str(first.get("group_peer") or "")) or "打不开，未核对"
-        lines = [f"{target_index}. {_report_html(legacy_group)}（{_report_html(sender)}）",
-                 f"🎯 <b>{_report_html(sender)}</b>", f"账号：<code>{_report_html(username)}</code>",
-                 f"{_report_html(sender)} · {_report_html(username)} · {_report_html(beijing(first.get('message_time') or ''))}",
-                 f"👥 相关群：<code>{_report_html('、'.join(groups))}</code>",
-                 f"一句话需求：{_report_html(need)}", f"💬 最有力原话：“{_report_html(quote)}”",
-                 f"判断理由：{_report_html(reason)}"]
-        sources = []
-        for row in target_rows:
-            handle = str(row.get("handle") or "").lstrip("@").strip()
-            mid = str(row.get("message_id") or "").strip()
-            if handle and mid.isdigit():
-                url = html.escape(f"https://t.me/{handle}/{mid}", quote=True)
-                sources.append(f'<a href="{url}">打开原消息</a>')
-            else:
-                group = live_names.get(str(row.get("group_peer") or "")) or clean(row.get("group_name")) or "(未记录)"
-                sources.append(f"{_report_html(group)} · {_report_html(beijing(row.get('message_time') or ''))}")
-        lines.append("来源：" + "；".join(dict.fromkeys(sources)))
-        lines.append(f"原文：「{_report_html(quote)}」")
-        lines.append(f"意向 {float(first.get('purchase_intent_score') or 0):.2f} / {_report_html(first.get('decision') or '')}")
-        lines.append(f"判断补充：{_report_html(first.get('reason') or '')}")
-        lines.append(f"（备注）群号 {_report_html(first.get('group_peer') or '')} · 消息号 {_report_html(first.get('message_id') or '')} · 库内名 {_report_html(first.get('group_name') or '')}")
-        sections.append("\n".join(lines))
-    summary = ["<b>重点摘要</b>"]
-    for target_rows in merged.values():
-        first = target_rows[0]
-        groups = []
-        for row in target_rows:
-            group = live_names.get(str(row.get("group_peer") or "")) or clean(row.get("group_name")) or "(未记录)"
-            if group not in groups:
-                groups.append(group)
-        need = first.get("product") or _one_line(first.get("reason") or "") or "未明确"
-        identity = first.get("username") or first.get("sender") or "无"
-        summary.append(f"🎯 <code>{_report_html(identity)}</code> · {_report_html('、'.join(groups))} · {_report_html(need)}")
-    summary_text = "\n".join(summary)
-    current = (f"{_report_html(label)} · " if label else "") + f"目标 {len(merged)} 条"
+
+        source = ""
+        handle = str(first.get("handle") or "").lstrip("@")
+        mid = str(first.get("message_id") or "")
+        if re.fullmatch(r"[A-Za-z0-9_]{3,32}", handle) and re.fullmatch(r"[0-9]+", mid):
+            source = f' · <a href="https://t.me/{handle}/{mid}">打开原消息</a>'
+
+        group_names = "、".join(f"<code>{_report_html(group)}</code>" for group in groups[:3])
+        if len(groups) > 3:
+            group_names += f" 等 {len(groups)} 个群"
+        quote = " ".join(clean(first.get("evidence") or first.get("text") or "未保留原话").split())
+        if len(quote) > 72:
+            quote = quote[:72].rstrip() + "…"
+        status = "待核实" if first.get("decision") == "uncertain" else single_target_label or "目标"
+        sections.append(f"{_report_html(status)} {identity}\n群 {group_names}{source}\n原话「{_report_html(quote)}」")
+
+    if len(sections) == 1:
+        return sections
+
+    heading = (f"{_report_html(label)} · " if label else "") + f"目标 {len(merged)} 条"
     chunks: list[str] = []
-    expanded: list[str] = []
-    for section in sections:
-        if len(section) <= limit:
-            expanded.append(section)
-            continue
-        lines = section.splitlines()
-        part_lines: list[str] = []
-        for line in lines:
-            if part_lines and len("\n".join(part_lines + [line])) > limit:
-                expanded.append("\n".join(part_lines) + "\n（续）")
-                part_lines = []
-            part_lines.append(line)
-        if part_lines:
-            expanded.append("\n".join(part_lines))
-    sections = expanded
+    current = heading
     for section in sections:
         candidate = current + "\n\n" + section
-        if len(candidate) <= limit or current == (f"{_report_html(label)} · " if label else "") + f"目标 {len(merged)} 条":
+        if len(candidate) <= limit or current == heading:
             current = candidate
         else:
             chunks.append(current)
             current = section
     chunks.append(current)
-    if len(chunks[-1]) + len(summary_text) + 2 <= limit:
-        chunks[-1] += "\n\n" + summary_text
-    else:
-        chunks.append(summary_text)
     if len(chunks) > 1:
         total = len(chunks)
         chunks = [f"第 {i} 部分/{total}\n{chunk}" for i, chunk in enumerate(chunks, 1)]

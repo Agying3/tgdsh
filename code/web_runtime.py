@@ -625,11 +625,7 @@ class WebRuntime:
                                       f"待复核 {data['queue']['pending']} 条。\n\n" + self.report())
                     else:
                         result = self.report()
-                    box = NotificationOutbox(self.config.outbox)
-                    try:
-                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE, f"cmd:{commands.ALLOWED_PEER}:{mid}:result", result)
-                    finally:
-                        box.close()
+                    commands.queue_reply(store, f"{mid}:result", result, outbox=str(self.config.outbox))
                     store.db.execute("UPDATE pending_instructions SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
                 except Exception as exc:
                     store.db.execute("UPDATE pending_instructions SET status='failed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
@@ -794,7 +790,7 @@ class WebRuntime:
             argv.extend(("--config", str(self.config.tg_config)))
         if self.config.tg_proxy:
             argv.extend(("--proxy", self.config.tg_proxy))
-        argv.extend(("--output", "json", "send", "--html", "--peer",
+        argv.extend(("--output", "json", "send", "--html", "--nowebpage", "--peer",
                      f"id:{commands.ALLOWED_PEER}", "--", payload))
         with self.telegram_access():
             result = self.gotd.process.runner(argv, capture_output=True, encoding="utf-8",
@@ -877,7 +873,7 @@ def run(config, adapter=None):
         runtime.next_operator_recovery = next_poll
         next_review = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered,
-                 "review_adapter": "available" if getattr(runtime.adapter, "available", False)
+                 "review_adapter": "available" if getattr(getattr(runtime, "adapter", None), "available", False)
                  else "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))
         control = commands.CommandStore(str(config.audit))

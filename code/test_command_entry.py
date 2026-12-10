@@ -60,6 +60,7 @@ class ParseTests(unittest.TestCase):
     def test_target_synonyms(self):
         for text in ("目标", "有什么目标", "下游", "新目标", "汇报目标", "目标汇报", "有没有目标"):
             self.assertEqual(ce.parse(text).kind, "targets", text)
+        self.assertEqual(ce.parse("重新发，你这发的太长了").kind, "targets")
 
     def test_instruction_synonyms(self):
         self.assertEqual(ce.parse("扫描一次").kind, "scan")
@@ -116,20 +117,12 @@ class GateTests(unittest.TestCase):
         res = ce.handle("有什么目标", ce.ALLOWED_PEER, "m2", self.db, False, self.store)
         self.assertTrue(res["allowed"])
         self.assertEqual(res["intent"], "targets")
-        self.assertIn("打不开，未核对", res["reply"])
         self.assertIn("「", res["reply"])
-        self.assertIn("库内名 Claude Code中文社区", res["reply"])
-        self.assertIn("-3888422704", res["reply"])
-        self.assertIn("4295090528", res["reply"])
-        self.assertIn("阳光 季珩", res["reply"])
-        self.assertIn("· 无 ·", res["reply"])
-        self.assertIn("0.69", res["reply"])
-        self.assertIn("lead", res["reply"])
-        self.assertIn("采购清单具体且给出验收口径", res["reply"])
+        self.assertIn("<code>Claude Code中文社区</code>", res["reply"])
+        self.assertIn("https://t.me/claudecode_cn/4295090528", res["reply"])
+        self.assertIn("<code>阳光 季珩</code> · <code>6813157586</code>", res["reply"])
         self.assertIn("Claude 官Key", res["reply"])
-        self.assertIn("意向 ", res["reply"])
-        self.assertIn("意向 0.69 / lead", res["reply"])
-        self.assertIn("+08:00", res["reply"])
+        self.assertIn("待核实", res["reply"])
 
     def test_candidates_require_completed_queue_and_sender_key(self):
         conn = sqlite3.connect(self.db)
@@ -179,7 +172,7 @@ class GateTests(unittest.TestCase):
         rows = ce.candidate_rows(self.db)
         live = {"-3888422704": "Claude Code中文社区（线上完整标题）"}
         text = ce.render_targets(rows, live_names=live)
-        self.assertIn("1. Claude Code中文社区（线上完整标题）", text)
+        self.assertIn("<code>Claude Code中文社区（线上完整标题）</code>", text)
 
     def test_same_message_processed_once(self):
         first = ce.handle("目标", ce.ALLOWED_PEER, "dup-1", self.db, False, self.store)

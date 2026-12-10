@@ -62,8 +62,8 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(result["enqueued"], 3)
         self.assertCountEqual([c["message_id"] for c in self.adapter.calls], ["2", "3", "4"])
         report = runtime.report()
-        self.assertIn("目标 1 条", report)
-        self.assertNotIn("消息号 4", report)
+        self.assertIn("确认求购 <code>buyer</code>", report)
+        self.assertNotIn("采购 CCMax 4", report)
         db = sqlite3.connect(self.config.outbox)
         try:
             rows = db.execute("SELECT destination,group_peer FROM private_notification_outbox").fetchall()
@@ -83,7 +83,8 @@ class WebRuntimeTests(unittest.TestCase):
                 (wr.LIVE_LEAD_SCOPE,)).fetchone()
             self.assertIsNotNone(live)
             self.assertEqual(live[2], "pending")
-            self.assertIn("目标", live[3])
+            self.assertEqual(len(live[3].splitlines()), 3)
+            self.assertIn("<code>buyer</code> · <code>55</code>", live[3])
         finally:
             box.close()
 
@@ -272,6 +273,7 @@ class WebRuntimeTests(unittest.TestCase):
         send_calls = [argv for operation, argv in fake.calls if operation == "send"]
         self.assertEqual(len(send_calls), 1)
         self.assertTrue(all(argv[argv.index("--peer") + 1] == f"id:{commands.ALLOWED_PEER}" for argv in send_calls))
+        self.assertIn("--nowebpage", send_calls[0])
 
         fake.history.append({"id": 13, "out": False, "text": "你要筛选复查呀…"})
         self.assertEqual(runtime.poll_operator()["results"][0]["intent"], "filter_review")
