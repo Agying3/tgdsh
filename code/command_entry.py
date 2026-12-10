@@ -315,7 +315,7 @@ STATUS_TEXT = {"lead": "已复核·待联系", "uncertain": "待人工核实"}
 
 
 def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), limit: int = MAX_ITEMS,
-                   *, confirmed_buyers=False, threshold=0.50) -> list[dict]:
+                   *, confirmed_buyers=False, threshold=0.50, live_notifications_only=False) -> list[dict]:
     marks = ",".join("?" for _ in decisions)
     params = [*decisions, threshold, limit]
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
@@ -335,6 +335,8 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
                   AND json_extract(j.answers_json, '$.fit.choice')='compatible'
                   AND length(trim(r.evidence)) > 0 AND instr(m.text, r.evidence) > 0
         """ if confirmed_buyers else ""
+        live_join = """JOIN live_review_notifications n ON n.group_peer = r.group_peer
+                     AND n.message_id = r.message_id AND n.sender_peer = r.sender_peer""" if live_notifications_only else ""
         rows = conn.execute(
             f"""SELECT m.group_peer, g.group_name, g.handle, m.message_id, m.sender, m.sender_peer,
                        m.text, m.message_time, m.mentions_json,
@@ -342,6 +344,7 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
                        {fit_expr},
                        j.answers_json
                 FROM llm_reviews r
+                {live_join}
                 JOIN review_queue q ON q.group_peer = r.group_peer AND q.message_id = r.message_id
                      AND q.sender_peer = r.sender_peer AND q.status = 'completed'
                 JOIN messages m ON m.group_peer = r.group_peer AND m.message_id = r.message_id
@@ -351,7 +354,7 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
                      AND j.message_id = m.message_id AND j.sender_peer = r.sender_peer
                 WHERE r.decision IN ({marks}) AND r.purchase_intent_score > ?
                 {buyer_gate}
-                ORDER BY r.purchase_intent_score DESC, m.message_time DESC
+                ORDER BY r.purchase_intent_score DESC, m.message_time DESC, m.group_peer, m.message_id
                 LIMIT ?""",
             params,
         ).fetchall()

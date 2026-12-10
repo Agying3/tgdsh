@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS review_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_review_queue_pending
     ON review_queue(status, purchase_intent_score DESC, created_at);
+CREATE TABLE IF NOT EXISTS live_review_notifications (
+    group_peer TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sender_peer TEXT NOT NULL,
+    PRIMARY KEY(group_peer, message_id, sender_peer)
+);
 """
 
 
@@ -242,27 +248,26 @@ class ReviewQueue:
             (error[:500], _now(), row["group_peer"], row["message_id"], row["sender_peer"]),
         )
 
-    def _complete(self, row: dict[str, Any], verdict: dict[str, Any], reviewer: str) -> None:
-        self.db.execute("""CREATE TABLE IF NOT EXISTS llm_reviews (
-            group_peer TEXT NOT NULL, message_id TEXT NOT NULL, sender_peer TEXT NOT NULL,
-            purchase_intent_score REAL NOT NULL, decision TEXT NOT NULL,
-            reason TEXT NOT NULL, evidence TEXT NOT NULL, reviewer TEXT NOT NULL,
-            reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ccmax_fit TEXT,
-            PRIMARY KEY(group_peer,message_id,sender_peer))""")
-        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(llm_reviews)")}
-        if "ccmax_fit" not in columns:
-            self.db.execute("ALTER TABLE llm_reviews ADD COLUMN ccmax_fit TEXT")
-        self.db.execute(
-            "INSERT OR REPLACE INTO llm_reviews(group_peer,message_id,sender_peer,purchase_intent_score,decision,reason,evidence,reviewer,ccmax_fit) VALUES(?,?,?,?,?,?,?,?,?)",
-            (row["group_peer"], row["message_id"], row["sender_peer"], verdict["purchase_intent_score"],
-             verdict["decision"], verdict["reason"], verdict["evidence"], reviewer, verdict["ccmax_fit"]),
-        )
-        self.db.execute(
-            "UPDATE review_queue SET status='completed', last_error='', updated_at=? WHERE group_peer=? AND message_id=? AND sender_peer=?",
-            (_now(), row["group_peer"], row["message_id"], row["sender_peer"]),
-        )
+    def _complete(self, row: dict[str, Any], verdict: dict[str, Any], reviewer: str,
+                  *, notify_live: bool) -> None:
+        key = _key(row)
+        self.db.execute("BEGIN IMMEDIATE")
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO llm_reviews(group_peer,message_id,sender_peer,purchase_intent_score,decision,reason,evidence,reviewer,ccmax_fit) VALUES(?,?,?,?,?,?,?,?,?)",
+                (*key, verdict["purchase_intent_score"], verdict["decision"], verdict["reason"],
+                 verdict["evidence"], reviewer, verdict["ccmax_fit"]),
+            )
+            self.db.execute(
+                "UPDATE review_queue SET status='completed', last_error='', updated_at=? WHERE group_peer=? AND message_id=? AND sender_peer=?",
+                (_now(), *key),
+            )
+            # Record only live completions so an upgrade cannot replay historical results.
+            if notify_live and verdict["decision"] == "lead":
+                self.db.execute("INSERT OR IGNORE INTO live_review_notifications VALUES(?,?,?)", key)
 
-    def run_once(self, adapter: DSHSessionAdapter, *, threshold: float = SCORE_THRESHOLD) -> dict[str, Any]:
+    def run_once(self, adapter: DSHSessionAdapter, *, threshold: float = SCORE_THRESHOLD,
+                 notify_live: bool = False) -> dict[str, Any]:
         with self._db_lock:
             row = self._claim(threshold=threshold)
             if row is None:
@@ -283,14 +288,14 @@ class ReviewQueue:
             except Exception as exc:  # adapter failures must be recoverable
                 self._defer(row, f"adapter_error: {type(exc).__name__}")
                 return {"status": "deferred", "key": _key(row), "pending": True}
-            self._complete(row, verdict, str(getattr(adapter, "name", "dsh")))
+            self._complete(row, verdict, str(getattr(adapter, "name", "dsh")), notify_live=notify_live)
             return {"status": "completed", "key": _key(row), "decision": verdict["decision"]}
 
     def run(self, adapter: DSHSessionAdapter, limit: int | None = None, *,
-            threshold: float = SCORE_THRESHOLD) -> list[dict[str, Any]]:
+            threshold: float = SCORE_THRESHOLD, notify_live: bool = False) -> list[dict[str, Any]]:
         results = []
         while limit is None or len(results) < limit:
-            result = self.run_once(adapter, threshold=threshold)
+            result = self.run_once(adapter, threshold=threshold, notify_live=notify_live)
             if result["status"] == "idle":
                 break
             results.append(result)

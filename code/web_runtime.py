@@ -424,10 +424,7 @@ class WebRuntime:
         conn = review_round.connect(str(self.config.database))
         queue = ReviewQueue(self.config.database)
         try:
-            # Only leads completed during this call are eligible for immediate
-            # delivery. Old completed reviews must never become a surprise backlog.
-            prior_completed = {(str(r[0]), str(r[1]), str(r[2])) for r in queue.db.execute(
-                "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")}
+            queued_leads = self._queue_new_leads(queue)
             added = review_round.queue_candidates(conn, queue, threshold=self.config.threshold) if enqueue_candidates else 0
             processed = []
             review_error = None
@@ -452,26 +449,26 @@ class WebRuntime:
                 except Exception as exc:
                     review_error = type(exc).__name__
                 active = self.adapter if getattr(self.adapter, "interface_verified", False) and getattr(self.adapter, "available", False) else default_adapter()
-                processed = queue.run(active, limit=limit, threshold=self.config.threshold)
+                processed = queue.run(active, limit=limit, threshold=self.config.threshold, notify_live=True)
                 review_error = review_error or next(
                     (item["status"] for item in reversed(processed) if item["status"] != "completed"), None)
             counts = queue.status(threshold=self.config.threshold)
-            completed_now = {(str(r[0]), str(r[1]), str(r[2])) for r in queue.db.execute(
-                "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")
-                if (str(r[0]), str(r[1]), str(r[2])) not in prior_completed}
+            queued_leads += self._queue_new_leads(queue)
         finally:
             queue.close(); conn.close()
-        queued_leads = self._queue_new_leads(completed_now)
         return {"enqueued": added, "reviewed": sum(r.get("status") == "completed" for r in processed), "queue": counts,
                 "leads_queued": queued_leads,
                 "review_error": review_error,
                 "review_adapter": "available" if getattr(self.adapter, "available", False) else "unavailable_unconfigured_or_unverified"}
 
-    def _queue_new_leads(self, completed_keys):
-        if not completed_keys:
+    def _queue_new_leads(self, queue):
+        notification_keys = [tuple(row) for row in queue.db.execute(
+            "SELECT group_peer,message_id,sender_peer FROM live_review_notifications")]
+        if not notification_keys:
             return 0
-        rows = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=MAX_BATCH,
-                                       confirmed_buyers=True, threshold=self.config.threshold)
+        rows = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=-1,
+                                       confirmed_buyers=True, threshold=self.config.threshold,
+                                       live_notifications_only=True)
         groups = {}
         states = commands.LeadStates()
         already_reported = set()
@@ -483,7 +480,7 @@ class WebRuntime:
             for row in rows:
                 triple = (str(row.get("group_peer") or ""), str(row.get("message_id") or ""),
                           str(row.get("sender_peer") or ""))
-                if triple not in completed_keys or triple[2] in already_reported:
+                if triple[2] in already_reported:
                     continue
                 groups.setdefault(triple[2] or commands.candidate_key(row), []).append(row)
         finally:
@@ -491,13 +488,18 @@ class WebRuntime:
         box = NotificationOutbox(str(self.config.outbox))
         queued = 0
         try:
-            for identity, hits in groups.items():
+            for hits in groups.values():
                 first = hits[0]
                 key = f"lead:{first.get('group_peer')}:{first.get('message_id')}"
                 payload = commands.render_targets(hits, label="新确认目标")
                 queued += int(box.enqueue(commands.DESTINATION, LIVE_LEAD_SCOPE, key, payload))
         finally:
             box.close()
+        # Keep the full batch until every idempotent outbox insert succeeds.
+        queue.db.execute("BEGIN IMMEDIATE")
+        with queue.db:
+            queue.db.executemany("DELETE FROM live_review_notifications WHERE group_peer=? AND message_id=? AND sender_peer=?",
+                                 notification_keys)
         return queued
 
     def scan(self, *, collect_history=True, process=True, review_limit=MAX_BATCH):

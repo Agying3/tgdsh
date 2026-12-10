@@ -122,6 +122,50 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(first["leads_queued"], 1)
         self.assertEqual(second["leads_queued"], 0)
 
+    def test_restart_recovers_completed_live_lead_without_replaying_historical_review(self):
+        unavailable = FakeAdapter()
+        unavailable.interface_verified = False
+        historical = self.runtime([item(80, sender="60")], adapter=unavailable)
+        self.assertEqual(historical.scan()["queue"]["pending"], 1)
+        queue = ReviewQueue(self.config.database)
+        try:
+            self.assertEqual(queue.run_once(wr.DirectModelAdapter(self.adapter))["status"], "completed")
+        finally:
+            queue.close()
+
+        runtime = self.runtime([item(81)])
+        with patch.object(NotificationOutbox, "enqueue", side_effect=OSError("simulated write interruption")):
+            with self.assertRaises(OSError):
+                runtime.scan()
+        result = self.runtime().review_pending(enqueue_candidates=True)
+        self.assertEqual(result["reviewed"], 0)
+        self.assertEqual(result["leads_queued"], 1)
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            self.assertEqual(box.get(commands.DESTINATION, wr.LIVE_LEAD_SCOPE, "lead:-123:81")["status"], "pending")
+            self.assertIsNone(box.get(commands.DESTINATION, wr.LIVE_LEAD_SCOPE, "lead:-123:80"))
+        finally:
+            box.close()
+
+    def test_retry_after_outbox_insert_does_not_enqueue_another_notification(self):
+        runtime = self.runtime([item(82)])
+        queue = ReviewQueue(self.config.database)
+        try:
+            queue.db.execute("""CREATE TRIGGER simulate_interruption BEFORE DELETE ON live_review_notifications
+                BEGIN SELECT RAISE(ABORT, 'simulated acknowledgement failure'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                runtime.scan()
+            queue.db.execute("DROP TRIGGER simulate_interruption")
+            self.assertEqual(runtime.review_pending()["leads_queued"], 0)
+            self.assertEqual(queue.db.execute("SELECT count(*) FROM live_review_notifications").fetchone()[0], 0)
+        finally:
+            queue.close()
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            self.assertEqual(box.db.execute("SELECT count(*) FROM private_notification_outbox").fetchone()[0], 1)
+        finally:
+            box.close()
+
     def test_uncertain_delivery_does_not_mark_a_lead_reported(self):
         from review_notify import DefinitelyNotSent
 
