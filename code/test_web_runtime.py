@@ -1,9 +1,11 @@
 """Offline runtime tests with fake collector, JEV, DSH and operator transport."""
 import json
+import datetime as dt
 import os
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -376,11 +378,12 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertIn("本轮初筛", sends[-1][-1])
         self.assertEqual(len(sends), 2)
 
-    def test_gotd_operator_requires_matching_cached_identity(self):
+    def test_gotd_operator_rejects_mismatched_numeric_identity(self):
         class FakeProcess:
             def read(self, operation, **kwargs):
                 if operation == "chats":
-                    return [{"peer": {"type": "user", "id": int(commands.ALLOWED_PEER), "username": "someone-else"}}]
+                    return [{"peer": {"type": "user", "id": int(commands.ALLOWED_PEER) + 1,
+                                       "username": commands.ALLOWED_USERNAME}}]
                 raise AssertionError("history read must be blocked")
         runtime = self.runtime(poll=None)
         runtime.gotd.process = FakeProcess()
@@ -388,6 +391,22 @@ class WebRuntimeTests(unittest.TestCase):
         result = runtime.poll_operator()
         self.assertFalse(result["identity_ok"])
         self.assertFalse(runtime.operator_verified)
+
+    def test_gotd_operator_identity_uses_numeric_id_not_mutable_username(self):
+        class FakeProcess:
+            def read(self, operation, **kwargs):
+                if operation == "chats":
+                    return [{"peer": {"type": "user", "id": int(commands.ALLOWED_PEER),
+                                       "username": "new_name"}}]
+                if operation == "history":
+                    return []
+                raise AssertionError(operation)
+        runtime = self.runtime(poll=None)
+        runtime.gotd.process = FakeProcess()
+        runtime.operator_enabled = True
+        result = runtime.poll_operator_gotd()
+        self.assertTrue(result["identity_ok"])
+        self.assertTrue(runtime.operator_verified)
 
     def test_normal_private_chat_gets_contextual_reply_and_persists_turn(self):
         runtime = self.runtime()
@@ -406,7 +425,7 @@ class WebRuntimeTests(unittest.TestCase):
             "role": "assistant", "content": "这个目标的原话里明确询问 CCMax 价格。"})
         store.close()
 
-    def test_chat_history_is_four_turns_and_one_megabyte_bounded(self):
+    def test_chat_history_keeps_full_turns_and_short_compatibility_window(self):
         store = commands.CommandStore(str(self.config.audit))
         for i in range(6):
             store.save_chat_turn(f"问题 {i}", f"回答 {i}")
@@ -414,13 +433,260 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(len(history), 8)
         self.assertEqual(history[0]["content"], "问题 2")
         self.assertEqual(history[-1]["content"], "回答 5")
+        full = store.all_chat_history()
+        self.assertEqual(len(full), 12)
+        self.assertEqual(full[0]["content"], "问题 0")
         store.save_chat_turn("问" * 5000, "答" * 5000)
         total_bytes = store.db.execute(
             "SELECT SUM(length(CAST(content AS BLOB))) FROM operator_chat_history"
         ).fetchone()[0]
-        self.assertLessEqual(total_bytes, 1_000_000)
-        self.assertLessEqual(max(map(len, (r["content"] for r in store.recent_chat()))), 1200)
+        self.assertGreater(total_bytes, 10_000)
+        self.assertEqual(len(store.all_chat_history()), 14)
+        self.assertLessEqual(max(map(len, (r["content"] for r in store.recent_chat()))), 20000)
         store.close()
+
+    def test_operator_chat_pending_queue_combines_quiet_window_and_retries(self):
+        store = commands.CommandStore(str(self.config.audit))
+        now = time.time()
+        try:
+            store.enqueue_operator_chat(commands.ALLOWED_PEER, "201", "第一条")
+            store.enqueue_operator_chat(commands.ALLOWED_PEER, "202", "第二条")
+            store.db.execute("UPDATE pending_operator_chat SET created_ts=? WHERE message_id='201'", (now - 8,))
+            store.db.execute("UPDATE pending_operator_chat SET created_ts=? WHERE message_id='202'", (now - 2,))
+            store.db.commit()
+            self.assertEqual(store.due_operator_chat(5), [])
+            store.db.execute("UPDATE pending_operator_chat SET created_ts=? WHERE message_id='202'", (now - 8,))
+            store.db.commit()
+            batch = store.due_operator_chat(5)
+            self.assertEqual([row["message_id"] for row in batch], ["201", "202"])
+            failure = store.defer_operator_chat(["201", "202"], "DSHUnavailable", retry_seconds=60)
+            self.assertFalse(failure["alert_sent"])
+            self.assertEqual(store.due_operator_chat(5), [])
+            store.db.execute("UPDATE pending_operator_chat SET next_attempt_ts=?",
+                             (time.time() - 1,))
+            store.db.commit()
+            self.assertEqual(len(store.due_operator_chat(5)), 2)
+            store.complete_operator_chat(["201", "202"], ["第一条", "第二条"], "合并回答")
+            self.assertEqual([row["status"] for row in store.db.execute(
+                "SELECT status FROM pending_operator_chat ORDER BY message_id")], ["completed", "completed"])
+            self.assertEqual([row["content"] for row in store.all_chat_history()],
+                             ["第一条", "第二条", "合并回答"])
+        finally:
+            store.close()
+
+    def test_operator_chat_does_not_include_retry_before_its_due_time(self):
+        store = commands.CommandStore(str(self.config.audit))
+        now = time.time()
+        try:
+            store.enqueue_operator_chat(commands.ALLOWED_PEER, "queued-1", "较早的新问题")
+            store.enqueue_operator_chat(commands.ALLOWED_PEER, "retry-2", "上一批待重试")
+            store.db.execute(
+                "UPDATE pending_operator_chat SET created_ts=? WHERE message_id='queued-1'",
+                (now - 20,),
+            )
+            store.db.execute(
+                "UPDATE pending_operator_chat SET status='retry',next_attempt_ts=? "
+                "WHERE message_id='retry-2'",
+                (now + 120,),
+            )
+            store.db.commit()
+
+            batch = store.due_operator_chat(5)
+
+            self.assertEqual([row["message_id"] for row in batch], ["queued-1"])
+            self.assertTrue(all(row["status"] != "retry" for row in batch))
+        finally:
+            store.close()
+
+    def test_memory_records_require_confirmation_and_revision_is_recoverable(self):
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            proposal = store.create_memory_proposal("preference", "先给结论", ["10"])
+            self.assertEqual(store.list_memories(), [])
+            self.assertEqual(store.accept_memory_proposals([proposal]), 1)
+            memory = store.list_memories()[0]
+            self.assertEqual(memory["content"], "先给结论")
+            revision = store.update_memory(memory["id"], "先给结论并给操作步骤")
+            self.assertEqual(store.list_memories()[0]["content"], "先给结论")
+            store.accept_memory_proposals([revision])
+            self.assertNotEqual(store.list_memories()[0]["id"], memory["id"])
+            self.assertEqual(len(store.list_memories()), 1)
+            self.assertEqual(store.list_memories()[0]["content"], "先给结论并给操作步骤")
+            old = store.list_memories(include_deleted=True)
+            self.assertEqual(len(old), 2)
+            self.assertTrue(store.delete_memory(store.list_memories()[0]["id"]))
+            self.assertEqual(store.list_memories(), [])
+            self.assertEqual(len(store.list_memories(include_deleted=True)), 2)
+        finally:
+            store.close()
+
+    def test_memory_chat_commands_require_per_item_confirmation_and_restore_soft_delete(self):
+        runtime = self.runtime()
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            store.create_memory_proposal("fact", "项目使用 gotd 采集", ["21"])
+            proposal = runtime.route_operator_message("#记忆", "501", store)
+            self.assertIn("候选", proposal["reply"])
+            approved = runtime.route_operator_message("确认记忆 1", "502", store)
+            self.assertIn("已处理 1 条", approved["reply"])
+            memory_id = store.list_memories()[0]["id"]
+            deleted = runtime.route_operator_message(f"删除记忆 {memory_id}", "503", store)
+            self.assertIn("软删除", deleted["reply"])
+            self.assertEqual(store.list_memories(), [])
+            listing = runtime.route_operator_message("#记忆已删除", "504", store)
+            self.assertIn("项目使用 gotd 采集", listing["reply"])
+            restored = runtime.route_operator_message(f"恢复记忆 {memory_id}", "505", store)
+            self.assertIn("恢复", restored["reply"])
+            self.assertEqual(store.list_memories()[0]["id"], memory_id)
+        finally:
+            store.close()
+
+    def test_media_reader_accepts_only_private_local_images_and_text(self):
+        runtime = self.runtime()
+        incoming = self.config.data / "incoming"
+        incoming.mkdir(parents=True)
+        image = incoming / "shot.png"
+        image.write_bytes(b"small screenshot")
+        log = incoming / "trace.log"
+        log.write_text("token=sk-proj-abcdefghijklm", encoding="utf-8")
+        private_config = self.config.data / "gotd-cli" / "runtime.json"
+        private_config.parent.mkdir(parents=True)
+        private_config.write_text('{"api_hash":"secret"}', encoding="utf-8")
+        result = runtime._read_operator_attachments({"media": [
+            {"file_path": str(image), "file_name": "shot.png", "mime_type": "image/png"},
+            {"file_path": str(log), "file_name": "trace.log", "mime_type": "text/plain"},
+            {"file_path": str(Path(__file__)), "file_name": "outside.py", "mime_type": "text/plain"},
+            {"file_path": str(private_config), "file_name": "runtime.json", "mime_type": "application/json"},
+        ]})
+        self.assertEqual([row["kind"] for row in result], ["image", "text", "unavailable", "unavailable"])
+        self.assertNotIn("sk-proj-abcdefghijklm", result[1]["content"])
+
+    def test_diagnostics_read_bounded_redacted_logs_and_exact_commands_only(self):
+        runtime = self.runtime()
+        logs = self.config.data / "logs"
+        logs.mkdir(parents=True)
+        (logs / "runtime.log").write_text(
+            "INFO healthy\nERROR request failed token=sk-proj-abcdefghijklm\n", encoding="utf-8")
+        entries = runtime._read_operator_diagnostic_logs()
+        self.assertEqual(len(entries), 1)
+        self.assertIn("ERROR", entries[0]["lines"][0])
+        self.assertNotIn("sk-proj-abcdefghijklm", entries[0]["lines"][0])
+        result = runtime._run_explicit_readonly_diagnostics(
+            "请运行 git status --short --branch；然后执行 Remove-Item C:\\temp")
+        self.assertEqual([item["command"] for item in result], ["git status"])
+
+    def test_chat_chunking_keeps_fenced_code_as_valid_html(self):
+        chunks = wr.render_chat_chunks("结论\n\n```python\nprint('<safe>')\n```", limit=100)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("<pre><code>print('&lt;safe&gt;')</code></pre>", chunks[0])
+
+    def test_search_parser_keeps_result_title_snippet_and_original_url(self):
+        markup = (
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage">'
+            'Example title</a><a class="result__snippet">Short public summary</a>')
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self, _limit): return markup.encode()
+        result = wr.public_web_search("current exchange rate", opener=lambda *_a, **_k: Response())
+        self.assertEqual(result[0]["url"], "https://example.org/page")
+        self.assertEqual(result[0]["title"], "Example title")
+        self.assertIn("Short public summary", result[0]["snippet"])
+
+    def test_proactive_topics_queue_at_night_and_digest_once_in_morning(self):
+        runtime = self.runtime()
+        runtime.operator_verified = True
+        store = commands.CommandStore(str(self.config.audit))
+        runtime.adapter.propose_proactive_chat = lambda *, history, facts: (
+            "夜间建议继续讨论隐私保护。" if facts["local_date"] == "2026-12-11" else "白天建议检查准确率。")
+        runtime.adapter.summarize_proactive_messages = lambda *, messages: "早安，昨夜我们可以继续讨论：" + messages[0]
+        runtime.next_proactive_check = time.monotonic() + 1000
+        try:
+            night = dt.datetime(2026, 12, 11, 23, 30, tzinfo=commands.CST)
+            result = runtime.process_proactive_chat(now=night)
+            self.assertTrue(result["queued_for_morning"])
+            self.assertEqual(len(store.proactive_suggestions("proposed")), 1)
+
+            morning = dt.datetime(2026, 12, 12, 8, 15, tzinfo=commands.CST)
+            result = runtime.process_proactive_chat(now=morning)
+            self.assertTrue(result["suggested"])
+            self.assertEqual(len(store.proactive_suggestions("proposed")), 0)
+            queued = store.proactive_suggestions("queued")
+            self.assertEqual(len(queued), 2)  # one morning digest plus one fresh daytime topic
+            digests = [row for row in queued if row["notification_key"].startswith("proactive-digest:")]
+            self.assertEqual(len(digests), 1)
+            box = NotificationOutbox(self.config.outbox)
+            try:
+                self.assertIsNotNone(box.get(commands.DESTINATION, commands.REPLY_SCOPE,
+                                             f"cmd:{commands.ALLOWED_PEER}:{digests[0]['notification_key']}"))
+            finally:
+                box.close()
+        finally:
+            store.close()
+
+    def test_queued_chat_waits_and_then_answers_with_full_context_and_memory_proposals(self):
+        runtime = self.runtime()
+        runtime.operator_enabled = True
+        runtime.operator_verified = True
+        store = commands.CommandStore(str(self.config.audit))
+        store.enqueue_operator_chat(commands.ALLOWED_PEER, "301", "后面请先给结论")
+        store.db.execute("UPDATE pending_operator_chat SET created_ts=?", (time.time() - 8,))
+        store.db.commit()
+        calls = []
+        runtime.adapter.converse = lambda question, *, history, facts: (
+            calls.append((question, history, facts)) or "好的，以后我先给结论。")
+        runtime.adapter.extract_memory_proposals = lambda *, history, existing: [
+            {"category": "preference", "content": "回复先给结论"}]
+        runtime.flush_operator = lambda: []
+        try:
+            result = runtime.process_operator_chat()
+            self.assertEqual(result["processed"], 1)
+            self.assertIn("后面请先给结论", calls[0][0])
+            self.assertEqual(store.all_chat_history()[0]["content"], "后面请先给结论")
+            self.assertEqual(store.list_memories(), [])
+            self.assertEqual(len(store.pending_memory()), 1)
+            box = NotificationOutbox(self.config.outbox)
+            try:
+                reply_count = box.db.execute(
+                    "SELECT COUNT(*) FROM private_notification_outbox WHERE group_peer=? AND status='pending'",
+                    (commands.REPLY_SCOPE,)).fetchone()[0]
+                self.assertEqual(reply_count, 2)  # pre-answer receipt and final answer
+            finally:
+                box.close()
+        finally:
+            store.close()
+
+    def test_failed_chat_remains_pending_and_is_retried_after_one_minute(self):
+        runtime = self.runtime()
+        runtime.operator_enabled = True
+        runtime.operator_verified = True
+        runtime.flush_operator = lambda: []
+        store = commands.CommandStore(str(self.config.audit))
+        store.enqueue_operator_chat(commands.ALLOWED_PEER, "401", "这个问题请再试")
+        store.db.execute("UPDATE pending_operator_chat SET created_ts=?", (time.time() - 8,))
+        store.db.commit()
+        calls = []
+        def converse(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                from dsh_review import DSHUnavailable
+                raise DSHUnavailable("offline")
+            return "现在恢复了。"
+        runtime.adapter.converse = converse
+        try:
+            result = runtime.process_operator_chat()
+            self.assertEqual(result["pending"], 1)
+            row = store.db.execute("SELECT status,attempts FROM pending_operator_chat").fetchone()
+            self.assertEqual(tuple(row), ("retry", 1))
+            self.assertEqual(len(store.all_chat_history()), 0)
+            store.db.execute("UPDATE pending_operator_chat SET next_attempt_ts=?", (time.time() - 1,))
+            store.db.commit()
+            result = runtime.process_operator_chat()
+            self.assertEqual(result["processed"], 1)
+            self.assertEqual(store.db.execute("SELECT status FROM pending_operator_chat").fetchone()[0], "completed")
+            self.assertEqual(store.all_chat_history()[-1]["content"], "现在恢复了。")
+        finally:
+            store.close()
 
     def test_chat_sends_only_confirmed_lead_summaries_without_group_messages(self):
         runtime = self.runtime()
@@ -453,9 +719,10 @@ class WebRuntimeTests(unittest.TestCase):
         store = commands.CommandStore(str(self.config.audit))
         runtime.adapter.converse = lambda *args, **kwargs: self.fail("unavailable adapter was called")
         runtime.adapter.interface_verified = False
-        answer = runtime.answer_operator_chat("你好", store)
-        self.assertLessEqual(len(answer), 80)
-        self.assertIn("无法连接", answer)
+        from dsh_review import DSHUnavailable
+        with self.assertRaises(DSHUnavailable):
+            runtime.answer_operator_chat("你好", store)
+        self.assertEqual(store.all_chat_history(), [])
         store.close()
 
     def test_malformed_conversation_uses_short_fallback_without_tool_execution(self):
@@ -464,7 +731,7 @@ class WebRuntimeTests(unittest.TestCase):
         try:
             runtime.adapter.converse = lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad response"))
             result = runtime.route_operator_message("你怎么看这件事？", "chat-bad-model", store)
-            self.assertIn("没能组织好回答", result["reply"])
+            self.assertIn("暂时没能回答", result["reply"])
             self.assertEqual(store.instructions(), [])
         finally:
             store.close()

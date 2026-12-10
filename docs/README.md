@@ -9,6 +9,7 @@
 - [ADR-0001：Telegram 采集客户端](decisions/0001-telegram-client.md)：gotd/cli 事件监听、断线补读与批次防抖的待验证方案。
 - [ADR-0002：旧 DSH 复核提案](decisions/0002-model-review.md)：已被 ADR-0003 取代，保留为历史记录。
 - [ADR-0003：直接模型 API 复核](decisions/0003-direct-model-review-api.md)：首期实际模型复核方案。
+- [ADR-0004：持续运营私聊助手与记忆审批](decisions/0004-operator-chat-assistant.md)：共享复核模型、持久私聊队列、上下文压缩和用户确认记忆的设计。
 
 ## 技术与部署资料
 

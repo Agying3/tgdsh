@@ -207,6 +207,57 @@ CREATE TABLE IF NOT EXISTS operator_chat_history (
   content TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_operator_chat (
+  peer TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  attachment_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','retry','completed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_ts REAL NOT NULL DEFAULT 0,
+  first_failed_ts REAL,
+  last_error TEXT,
+  alert_sent INTEGER NOT NULL DEFAULT 0,
+  created_ts REAL NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(peer,message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_operator_chat
+  ON pending_operator_chat(status,next_attempt_ts,created_ts);
+CREATE TABLE IF NOT EXISTS operator_memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL CHECK(category IN ('fact','preference','decision','open_question')),
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  review_due_at TEXT,
+  needs_review INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','deleted'))
+);
+CREATE TABLE IF NOT EXISTS pending_memory_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL CHECK(category IN ('fact','preference','decision','open_question')),
+  content TEXT NOT NULL,
+  source_message_ids TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','accepted','rejected','replaced')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_context_summaries (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  summary TEXT NOT NULL,
+  summarized_through_id INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS proactive_chat_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','queued','sent')),
+  notification_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 """
 
 
@@ -232,12 +283,14 @@ class CommandStore:
 
     def record_incoming(self, peer: str, message_id: str, intent: str, allowed: bool, reason: str, text: str) -> bool:
         """Insert one audit row per incoming message; False when it was already handled."""
+        from telegram_store import strip_credentials
         cur = self.db.execute(
             """INSERT OR IGNORE INTO command_audit
                (peer, message_id, direction, intent, allowed, reason, text_hash, text_preview, created_at)
                VALUES (?,?,?,?,?,?,?,?,?)""",
             (peer, message_id, "incoming", intent, 1 if allowed else 0, reason,
-             hashlib.sha256((text or "").encode()).hexdigest()[:32], (text or "")[:120], _now()),
+             hashlib.sha256((text or "").encode()).hexdigest()[:32],
+             strip_credentials(text or "")[:120], _now()),
         )
         self.db.commit()
         return cur.rowcount == 1
@@ -250,10 +303,11 @@ class CommandStore:
         self.db.commit()
 
     def queue_instruction(self, peer: str, message_id: str, intent: str, payload: str = "") -> bool:
+        from telegram_store import strip_credentials
         cur = self.db.execute(
             """INSERT OR IGNORE INTO pending_instructions (peer, message_id, intent, payload, created_at, updated_at)
                VALUES (?,?,?,?,?,?)""",
-            (peer, message_id, intent, payload, _now(), _now()),
+            (peer, message_id, intent, strip_credentials(payload)[:200], _now(), _now()),
         )
         self.db.commit()
         return cur.rowcount == 1
@@ -283,30 +337,337 @@ class CommandStore:
         ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
-    def save_chat_turn(self, question: str, answer: str) -> None:
-        question = str(question or "")[:1200]
-        answer = str(answer or "")[:1200]
+    def all_chat_history(self) -> list[dict]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT id,role,content,created_at FROM operator_chat_history ORDER BY id")]
+
+    def conversation_context(self, max_chars: int = 700000) -> tuple[list[dict], str]:
+        row = self.db.execute("SELECT summary,summarized_through_id FROM chat_context_summaries WHERE id=1").fetchone()
+        summary = row["summary"] if row else ""
+        through = int(row["summarized_through_id"]) if row else 0
+        history = [dict(item) for item in self.db.execute(
+            "SELECT id,role,content,created_at FROM operator_chat_history WHERE id>? ORDER BY id", (through,))]
+        budget = max(10000, int(max_chars))
+        while history and sum(len(str(item["content"])) for item in history) > budget:
+            history.pop(0)
+        return history, summary
+
+    def history_for_compaction(self, *, threshold: int = 600000) -> tuple[str, list[dict], int]:
+        row = self.db.execute("SELECT summary,summarized_through_id FROM chat_context_summaries WHERE id=1").fetchone()
+        summary = row["summary"] if row else ""
+        through = int(row["summarized_through_id"]) if row else 0
+        turns = [dict(item) for item in self.db.execute(
+            "SELECT id,role,content,created_at FROM operator_chat_history WHERE id>? ORDER BY id", (through,))]
+        size = sum(len(str(item["content"])) for item in turns)
+        if size <= max(10000, int(threshold)) or len(turns) < 20:
+            return summary, [], through
+        split = max(1, len(turns) // 2)
+        early, recent = turns[:split], turns[split:]
+        if early:
+            return summary, early, max(int(item["id"]) for item in early)
+        return summary, [], through
+
+    def save_context_summary(self, summary: str, through_id: int) -> None:
+        from telegram_store import strip_credentials
+        summary = strip_credentials(str(summary or ""))[:30000]
+        if not summary.strip():
+            return
         self.db.execute(
-            "INSERT INTO operator_chat_history(role,content,created_at) VALUES('user',?,?)",
-            (question, _now()),
+            """INSERT INTO chat_context_summaries(id,summary,summarized_through_id,updated_at)
+               VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET summary=excluded.summary,
+               summarized_through_id=excluded.summarized_through_id,updated_at=excluded.updated_at""",
+            (summary, int(through_id), _now()),
         )
-        self.db.execute(
-            "INSERT INTO operator_chat_history(role,content,created_at) VALUES('assistant',?,?)",
-            (answer, _now()),
-        )
-        self.db.execute(
-            "DELETE FROM operator_chat_history WHERE id NOT IN "
-            "(SELECT id FROM operator_chat_history ORDER BY id DESC LIMIT 8)"
-        )
-        while self.db.execute(
-                "SELECT COALESCE(SUM(length(CAST(content AS BLOB))),0) "
-                "FROM operator_chat_history"
-                ).fetchone()[0] > 1_000_000:
-            oldest = self.db.execute("SELECT MIN(id) FROM operator_chat_history").fetchone()[0]
-            if oldest is None:
-                break
-            self.db.execute("DELETE FROM operator_chat_history WHERE id=?", (oldest,))
         self.db.commit()
+
+    def add_proactive_suggestion(self, content: str) -> int | None:
+        from telegram_store import strip_credentials
+        content = strip_credentials(str(content or "").strip())[:3000]
+        if not content:
+            return None
+        cur = self.db.execute(
+            "INSERT INTO proactive_chat_queue(content,created_at,updated_at) VALUES(?,?,?)",
+            (content, _now(), _now()),
+        )
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def proactive_suggestions(self, status: str = "proposed") -> list[dict]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM proactive_chat_queue WHERE status=? ORDER BY id", (status,))]
+
+    def mark_proactive_queued(self, item_ids: list[int], notification_key: str) -> None:
+        if not item_ids:
+            return
+        marks = ",".join("?" for _ in item_ids)
+        with self.db:
+            self.db.execute(
+                f"UPDATE proactive_chat_queue SET status='queued',notification_key=?,updated_at=? "
+                f"WHERE status='proposed' AND id IN ({marks})",
+                (notification_key, _now(), *[int(value) for value in item_ids]))
+
+    def mark_proactive_sent(self, notification_key: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE proactive_chat_queue SET status='sent',updated_at=? "
+                "WHERE status='queued' AND notification_key=?",
+                (_now(), str(notification_key)))
+
+    def save_chat_turn(self, question: str, answer: str) -> None:
+        self.save_chat_exchange([question], answer)
+
+    def save_chat_exchange(self, questions: list[str], answer: str) -> None:
+        from telegram_store import strip_credentials
+        safe_questions = [strip_credentials(str(value or ""))[:20000]
+                          for value in questions if str(value or "").strip()]
+        safe_answer = strip_credentials(str(answer or ""))[:30000]
+        if not safe_questions:
+            return
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO operator_chat_history(role,content,created_at) VALUES('user',?,?)",
+                [(question, _now()) for question in safe_questions],
+            )
+            self.db.execute(
+                "INSERT INTO operator_chat_history(role,content,created_at) VALUES('assistant',?,?)",
+                (safe_answer, _now()),
+            )
+
+    def enqueue_operator_chat(self, peer: str, message_id: str, content: str,
+                              attachments: list[dict] | None = None) -> bool:
+        from telegram_store import sanitize_record, strip_credentials
+        content = strip_credentials(str(content or ""))[:20000]
+        attachments = sanitize_record(attachments or [])
+        if not content and not attachments:
+            return False
+        cur = self.db.execute(
+            """INSERT OR IGNORE INTO pending_operator_chat
+               (peer,message_id,content,attachment_json,created_ts,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (str(peer), str(message_id), content,
+             json.dumps(attachments, ensure_ascii=False), time.time(), _now(), _now()),
+        )
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def due_operator_chat(self, quiet_seconds: int = 5) -> list[dict]:
+        now = time.time()
+        rows = [dict(row) for row in self.db.execute(
+            """SELECT * FROM pending_operator_chat WHERE peer=? AND status IN ('queued','retry')
+               ORDER BY created_ts,message_id""",
+            (ALLOWED_PEER,),
+        )]
+        if not rows:
+            return []
+        eligible = []
+        for row in rows:
+            if row["status"] == "retry" and float(row["next_attempt_ts"]) > now:
+                break
+            eligible.append(row)
+        if not eligible:
+            return []
+        latest_input = max(float(row["created_ts"]) for row in eligible)
+        if latest_input + max(0, int(quiet_seconds)) > now:
+            return []
+        return eligible
+
+    def defer_operator_chat(self, message_ids: list[str], error: str,
+                            retry_seconds: int = 60) -> dict:
+        if not message_ids:
+            return {"first_failed_ts": None, "alert_sent": False}
+        marks = ",".join("?" for _ in message_ids)
+        params = (time.time(), time.time() + max(1, int(retry_seconds)),
+                  str(error)[:120], _now(), ALLOWED_PEER, *message_ids)
+        with self.db:
+            self.db.execute(
+                f"""UPDATE pending_operator_chat SET status='retry',attempts=attempts+1,
+                    first_failed_ts=COALESCE(first_failed_ts,?),next_attempt_ts=?,last_error=?,updated_at=?
+                    WHERE peer=? AND message_id IN ({marks})""", params)
+        row = self.db.execute(
+            f"SELECT MIN(first_failed_ts),MAX(alert_sent) FROM pending_operator_chat "
+            f"WHERE peer=? AND message_id IN ({marks})",
+            (ALLOWED_PEER, *message_ids),
+        ).fetchone()
+        return {"first_failed_ts": row[0], "alert_sent": bool(row[1])}
+
+    def mark_operator_chat_alerted(self, message_ids: list[str]) -> None:
+        if not message_ids:
+            return
+        marks = ",".join("?" for _ in message_ids)
+        with self.db:
+            self.db.execute(
+                f"UPDATE pending_operator_chat SET alert_sent=1 WHERE peer=? AND message_id IN ({marks})",
+                (ALLOWED_PEER, *message_ids),
+            )
+
+    def pending_memory(self) -> list[dict]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM pending_memory_proposals WHERE status='pending' ORDER BY id")]
+
+    def list_memories(self, *, include_deleted: bool = False) -> list[dict]:
+        where = "" if include_deleted else "WHERE status='active'"
+        return [dict(row) for row in self.db.execute(
+            f"SELECT * FROM operator_memories {where} ORDER BY category,id")]
+
+    def create_memory_proposal(self, category: str, content: str,
+                               source_message_ids: list[str]) -> int | None:
+        from telegram_store import strip_credentials
+        content = strip_credentials(str(content or "").strip())[:240]
+        if category not in {"fact", "preference", "decision", "open_question"} or not content:
+            return None
+        normalized = re.sub(r"[\W_]+", "", content.casefold())
+        for row in self.db.execute(
+                "SELECT id,content FROM pending_memory_proposals WHERE category=? AND status='pending'",
+                (category,)).fetchall():
+            if re.sub(r"[\W_]+", "", str(row["content"] or "").casefold()) == normalized:
+                return int(row["id"])
+        cur = self.db.execute(
+            """INSERT INTO pending_memory_proposals
+               (category,content,source_message_ids,created_at,updated_at) VALUES(?,?,?,?,?)""",
+            (category, content, json.dumps([str(value) for value in source_message_ids]), _now(), _now()),
+        )
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def accept_memory_proposals(self, proposal_ids: list[int]) -> int:
+        ids = sorted({int(value) for value in proposal_ids})
+        if not ids:
+            return 0
+        marks = ",".join("?" for _ in ids)
+        rows = self.db.execute(
+            f"SELECT * FROM pending_memory_proposals WHERE status='pending' AND id IN ({marks})", ids
+        ).fetchall()
+        now = _now()
+        facts_due = (dt.datetime.now(CST) + dt.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S%z")
+        with self.db:
+            for row in rows:
+                try:
+                    source = json.loads(row["source_message_ids"] or "[]")
+                except ValueError:
+                    source = []
+                for value in source:
+                    if isinstance(value, str) and value.startswith("replace_memory:"):
+                        try:
+                            old_id = int(value.split(":", 1)[1])
+                        except ValueError:
+                            continue
+                        self.db.execute(
+                            "UPDATE operator_memories SET status='deleted',updated_at=? WHERE id=? AND status='active'",
+                            (now, old_id))
+                normalized = re.sub(r"[\W_]+", "", str(row["content"] or "").casefold())
+                duplicate = None
+                for existing in self.db.execute(
+                        "SELECT id,content FROM operator_memories WHERE category=? AND status='active'",
+                        (row["category"],)).fetchall():
+                    if re.sub(r"[\W_]+", "", str(existing["content"] or "").casefold()) == normalized:
+                        duplicate = int(existing["id"])
+                        break
+                if duplicate is None:
+                    self.db.execute(
+                        """INSERT INTO operator_memories(category,content,created_at,updated_at,review_due_at)
+                           VALUES(?,?,?,?,?)""",
+                        (row["category"], row["content"], now, now,
+                         facts_due if row["category"] == "fact" else None),
+                    )
+                else:
+                    # {意图：完全重复的同类结论不再新增记录；候选原文仍保留在 proposal 表中可追溯。}
+                    if row["category"] == "fact":
+                        self.db.execute(
+                            "UPDATE operator_memories SET review_due_at=?,needs_review=0,updated_at=? WHERE id=?",
+                            (facts_due, now, duplicate),
+                        )
+                self.db.execute(
+                    "UPDATE pending_memory_proposals SET status='accepted',updated_at=? WHERE id=?",
+                    (now, row["id"]),
+                )
+        return len(rows)
+
+    def reject_memory_proposals(self, proposal_ids: list[int]) -> int:
+        ids = sorted({int(value) for value in proposal_ids})
+        if not ids:
+            return 0
+        marks = ",".join("?" for _ in ids)
+        with self.db:
+            cur = self.db.execute(
+                f"UPDATE pending_memory_proposals SET status='rejected',updated_at=? "
+                f"WHERE status='pending' AND id IN ({marks})", (_now(), *ids))
+        return cur.rowcount
+
+    def delete_memory(self, memory_id: int) -> bool:
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE operator_memories SET status='deleted',updated_at=? WHERE id=? AND status='active'",
+                (_now(), int(memory_id)))
+        return cur.rowcount == 1
+
+    def restore_memory(self, memory_id: int) -> bool:
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE operator_memories SET status='active',updated_at=? WHERE id=? AND status='deleted'",
+                (_now(), int(memory_id)))
+        return cur.rowcount == 1
+
+    def retain_memory(self, memory_id: int) -> bool:
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE operator_memories SET needs_review=0,review_due_at=?,updated_at=? "
+                "WHERE id=? AND status='active'",
+                ((dt.datetime.now(CST) + dt.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S%z"),
+                 _now(), int(memory_id)))
+        return cur.rowcount == 1
+
+    def update_memory(self, memory_id: int, content: str) -> int | None:
+        row = self.db.execute(
+            "SELECT category FROM operator_memories WHERE id=? AND status='active'", (int(memory_id),)
+        ).fetchone()
+        if not row:
+            return None
+        return self.create_memory_proposal(row["category"], content, [f"replace_memory:{int(memory_id)}"])
+
+    def due_fact_memories(self) -> list[dict]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM operator_memories WHERE category='fact' AND status='active' "
+            "AND review_due_at<=? ORDER BY id",
+            (_now(),))]
+
+    def advance_fact_reminder(self, memory_ids: list[int]) -> None:
+        if not memory_ids:
+            return
+        next_due = (dt.datetime.now(CST) + dt.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S%z")
+        marks = ",".join("?" for _ in memory_ids)
+        with self.db:
+            self.db.execute(
+                f"UPDATE operator_memories SET needs_review=1,review_due_at=?,updated_at=? "
+                f"WHERE status='active' AND id IN ({marks})",
+                (next_due, _now(), *[int(value) for value in memory_ids]))
+
+    def complete_operator_chat(self, message_ids: list[str], questions: list[str],
+                               answer: str) -> None:
+        if not message_ids:
+            return
+        from telegram_store import strip_credentials
+        ids = [str(value) for value in message_ids]
+        marks = ",".join("?" for _ in ids)
+        questions = [strip_credentials(str(value or ""))[:20000] for value in questions if str(value or "").strip()]
+        answer = strip_credentials(str(answer or ""))[:30000]
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO operator_chat_history(role,content,created_at) VALUES('user',?,?)",
+                [(question, _now()) for question in questions],
+            )
+            self.db.execute(
+                "INSERT INTO operator_chat_history(role,content,created_at) VALUES('assistant',?,?)",
+                (answer, _now()),
+            )
+            self.db.execute(
+                f"UPDATE pending_operator_chat SET status='completed',last_error=NULL,updated_at=? "
+                f"WHERE peer=? AND message_id IN ({marks})",
+                (_now(), ALLOWED_PEER, *ids),
+            )
+            self.db.execute(
+                f"UPDATE pending_operator_chat SET attachment_json='[]' WHERE peer=? AND message_id IN ({marks})",
+                (ALLOWED_PEER, *ids),
+            )
 
 
 # --------------------------------------------------------------------------- targets

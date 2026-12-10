@@ -337,7 +337,9 @@ class GotdWatchService:
                 message = event.get("message")
                 if not isinstance(peer, dict) or not isinstance(message, dict):
                     continue
-                if message.get("out") is not False or not str(message.get("text") or "").strip():
+                has_text = bool(str(message.get("text") or "").strip())
+                has_media = bool(message.get("media") or message.get("document") or message.get("photo"))
+                if message.get("out") is not False or not (has_text or has_media):
                     continue
                 if self.operator_id and peer.get("type") == "user" and str(peer.get("id")) == self.operator_id:
                     self.on_operator_activity()

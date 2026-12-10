@@ -42,6 +42,13 @@ class ModelReviewAdapterTests(unittest.TestCase):
         with self.assertRaises(ReviewValidationError):
             adapter.review({"text": "source"})
 
+    def test_explicit_not_lead_may_have_empty_evidence(self):
+        adapter, _ = self.make(self.response({"decision": "not_lead", "target_fit": "no",
+            "reason": "原文明确表示只接受官方直连", "evidence": ""}))
+        result = adapter.review({"text": "Only official direct key, no relay."})
+        self.assertEqual(result["decision"], "not_lead")
+        self.assertEqual(result["evidence"], "")
+
     def test_review_sends_only_the_configured_profile(self):
         adapter, calls = self.make(self.response({"decision": "lead", "target_fit": "yes",
             "reason": "明确采购", "evidence": "买额度"}))
@@ -80,8 +87,7 @@ class ModelReviewAdapterTests(unittest.TestCase):
         _, payload, timeout = calls[0]
         messages = payload["messages"]
         self.assertEqual(payload["model"], "deepseekv4flash")
-        self.assertEqual(timeout, 20.0)
-        self.assertEqual(timeout, 20.0)
+        self.assertEqual(timeout, 60.0)
         self.assertEqual([message["role"] for message in messages],
                          ["system", "user", "assistant", "user", "user"])
         self.assertIn("小明", messages[3]["content"])
@@ -99,6 +105,49 @@ class ModelReviewAdapterTests(unittest.TestCase):
         with self.assertRaises(DSHUnavailable):
             adapter.converse("你好", history=[], facts={})
         self.assertEqual(len(calls), 1)
+
+    def test_conversation_keeps_full_prior_history_in_order(self):
+        adapter, calls = self.make({"choices": [{"message": {"content": "明白。"}}]})
+        history = [{"role": "user", "content": f"早期内容 {i}"} for i in range(20)]
+        adapter.converse("继续", history=history, facts={})
+        messages = calls[0][1]["messages"]
+        sent_history = [item["content"] for item in messages if item["role"] == "user"]
+        self.assertEqual(sent_history[0], "早期内容 0")
+        self.assertEqual(sent_history[19], "早期内容 19")
+        self.assertEqual(sent_history[-1], "继续")
+
+    def test_conversation_accepts_large_operator_message(self):
+        adapter, calls = self.make({"choices": [{"message": {"content": "我看完了。"}}]})
+        question = "请分析这个日志：\n" + ("error line\n" * 300)
+        answer = adapter.converse(question, history=[], facts={})
+        self.assertEqual(answer, "我看完了。")
+        self.assertEqual(calls[0][1]["messages"][-1]["content"], question)
+
+    def test_multimodal_chat_sends_supported_image_in_current_turn(self):
+        import base64
+        adapter, calls = self.make({"choices": [{"message": {"content": "截图里是一个Python报错。"}}]})
+        adapter.converse_with_attachments(
+            "帮我看一下", history=[], facts={"status": "active"},
+            attachments=[{"kind": "image", "mime_type": "image/png",
+                          "data": base64.b64encode(b"fake image bytes").decode()}])
+        content = calls[0][1]["messages"][-1]["content"]
+        self.assertEqual(content[0]["type"], "text")
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_memory_proposal_output_is_structured_and_bounded(self):
+        adapter, calls = self.make({"choices": [{"message": {"content":
+            '{"items":[{"category":"preference","content":"中文回答，先给结论"}]}'}}]})
+        result = adapter.extract_memory_proposals(
+            history=[{"role": "user", "content": "以后请先告诉我结论"}], existing=[])
+        self.assertEqual(result, [{"category": "preference", "content": "中文回答，先给结论"}])
+        self.assertEqual(calls[0][1]["response_format"], {"type": "json_object"})
+
+    def test_proactive_chat_requires_a_relevant_message_or_returns_empty(self):
+        adapter, _ = self.make({"choices": [{"message": {"content": '{"message":""}'}}]})
+        self.assertEqual(adapter.propose_proactive_chat(history=[], facts={}), "")
+        adapter, _ = self.make({"choices": [{"message": {"content": '{"message":"想继续聊下你提到的筛选准确率。"}'}}]})
+        self.assertIn("筛选准确率", adapter.propose_proactive_chat(history=[], facts={}))
 
 
 if __name__ == "__main__":

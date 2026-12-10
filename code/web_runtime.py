@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import html
 import importlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -13,8 +16,11 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
+import urllib.request
+import urllib.error
 
 import command_entry as commands
 import observer
@@ -31,9 +37,133 @@ OPERATOR_RECOVERY_SECONDS = 30
 WATCH_RETRY_SECONDS = 30
 REVIEW_RETRY_SECONDS = 60
 QUIET_SECONDS = 2 * 60
+OPERATOR_CHAT_QUIET_SECONDS = 5
+OPERATOR_CHAT_RETRY_SECONDS = 60
+OPERATOR_CHAT_ALERT_SECONDS = 60 * 60
+CONVERSATION_CONTEXT_CHARS = 1_000_000
+PROACTIVE_CHECK_SECONDS = 15 * 60
 MAX_BATCH = 50
 REVIEW_SLICE = 5
 LIVE_LEAD_SCOPE = "__lead_live__"
+CURRENT_INFO_HINTS = ("最新", "目前", "现在", "今天", "刚刚", "实时", "价格", "汇率",
+                      "政策", "法律", "法规", "版本", "发布", "新闻", "最近", "latest",
+                      "current", "today", "price", "exchange rate", "law", "regulation",
+                      "release", "news", "as of")
+
+
+class _SearchResultParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results = []
+        self._capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        if tag == "a" and "result__a" in classes:
+            self._capture = {"title": "", "url": attrs.get("href", "")}
+        elif tag in ("a", "div") and "result__snippet" in classes and self.results:
+            self._capture = {"snippet": ""}
+
+    def handle_data(self, data):
+        if self._capture is not None:
+            key = "title" if "title" in self._capture else "snippet"
+            self._capture[key] += data
+
+    def handle_endtag(self, tag):
+        if self._capture is None:
+            return
+        if "title" in self._capture and tag == "a":
+            if self._capture["title"].strip():
+                self.results.append({**self._capture, "title": self._capture["title"].strip()})
+            self._capture = None
+        elif "snippet" in self._capture and tag in ("a", "div"):
+            snippet = self._capture["snippet"].strip()
+            if snippet and self.results:
+                self.results[-1]["snippet"] = snippet
+            self._capture = None
+
+
+def _unredirect_search_url(value: str) -> str:
+    parsed = urlsplit(str(value or ""))
+    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        if target.startswith(("https://", "http://")):
+            return target
+    return str(value or "")
+
+
+def public_web_search(query: str, *, opener=None) -> list[dict[str, str]]:
+    """Fetch brief public search snippets for explicitly time-sensitive questions."""
+    from telegram_store import strip_credentials
+    clean_query = strip_credentials(str(query or ""))[:240]
+    if not clean_query.strip():
+        return []
+    request = urllib.request.Request(
+        "https://html.duckduckgo.com/html/?" + urlencode({"q": clean_query}),
+        headers={"User-Agent": "Mozilla/5.0 (compatible; TgdshResearch/1.0)"},
+    )
+    open_url = opener or urllib.request.urlopen
+    with open_url(request, timeout=8) as response:
+        raw = response.read(1_000_000)
+    parser = _SearchResultParser()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    return [{**item, "url": _unredirect_search_url(item.get("url", ""))}
+            for item in parser.results[:5]
+            if _unredirect_search_url(item.get("url", "")).startswith(("https://", "http://"))]
+
+
+def render_chat_chunks(text: str, limit: int = 3500) -> list[str]:
+    """Render plain assistant text as Telegram HTML and split without cutting code blocks."""
+    source = str(text or "")
+    segments = []
+    cursor = 0
+    for match in re.finditer(r"(?m)^\s*```[^\n]*\n([\s\S]*?)^\s*```\s*$", source):
+        if match.start() > cursor:
+            segments.append(("text", source[cursor:match.start()]))
+        segments.append(("code", match.group(1)))
+        cursor = match.end()
+    if cursor < len(source):
+        segments.append(("text", source[cursor:]))
+    if not segments:
+        segments = [("text", source)]
+    rendered = []
+    for kind, content in segments:
+        raw_lines = content.splitlines() or [""]
+        lines = []
+        for raw_line in raw_lines:
+            if len(raw_line) <= 600:
+                lines.append(raw_line)
+            else:
+                lines.extend(raw_line[index:index + 600] for index in range(0, len(raw_line), 600))
+        part = ""
+        for line in lines:
+            escaped = html.escape(line, quote=False)
+            if kind == "text":
+                escaped = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escaped)
+            candidate = part + ("\n" if part else "") + escaped
+            wrapper_extra = 24 if kind == "code" else 0
+            if part and len(candidate) + wrapper_extra > limit:
+                rendered.append(f"<pre><code>{part}</code></pre>" if kind == "code" else part)
+                part = escaped
+            else:
+                part = candidate
+        if part or not lines:
+            rendered.append(f"<pre><code>{part}</code></pre>" if kind == "code" else part)
+    chunks, current = [], ""
+    for block in rendered:
+        candidate = current + ("\n\n" if current else "") + block
+        if current and len(candidate) > limit:
+            chunks.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    if len(chunks) > 1:
+        total = len(chunks)
+        chunks = [f"第 {index}/{total} 部分\n{chunk}" for index, chunk in enumerate(chunks, 1)]
+    return chunks
 
 
 @dataclass
@@ -50,6 +180,7 @@ class Config:
     tg_executable: Path | None = None
     tg_config: Path | None = None
     tg_proxy: str = ""
+    conversation_context_chars: int = CONVERSATION_CONTEXT_CHARS
 
     @property
     def database(self): return self.data / "telegram-observation.sqlite3"
@@ -89,7 +220,12 @@ def load_runtime_settings(data: Path, groups: Path) -> dict:
         except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
-            values.update({k: raw[k] for k in ("interval", "threshold", "context", "target_profile", "scroll", "message_limit", "tg_executable", "tg_config", "tg_proxy", "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint", "model_review_model", "model_review_target_profile", "model_review_api_key_env") if k in raw})
+            values.update({k: raw[k] for k in (
+                "interval", "threshold", "context", "target_profile", "scroll", "message_limit",
+                "tg_executable", "tg_config", "tg_proxy", "conversation_context_chars",
+                "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint",
+                "model_review_model", "model_review_target_profile", "model_review_api_key_env",
+            ) if k in raw})
     return values
 
 
@@ -259,6 +395,7 @@ class WebRuntime:
         self.enabled_group_peers: set[str] = set()
         self._operator_events: list[dict] = []
         self._operator_events_lock = threading.Lock()
+        self.next_proactive_check = time.monotonic() + PROACTIVE_CHECK_SECONDS
 
     def _watch_store(self):
         store = getattr(self._watch_local, "store", None)
@@ -568,23 +705,183 @@ class WebRuntime:
         names = {str(row["group_peer"]): row["group_name"] for row in rows if row.get("group_name")}
         return commands.render_targets(rows, live_names=names, label="确认求购")
 
-    def answer_operator_chat(self, question: str, store: commands.CommandStore) -> str:
+    def _operator_project_context(self, question: str, store: commands.CommandStore) -> dict:
+        context = {}
+        try:
+            runtime = status(self.config)
+            context["runtime_status"] = {
+                key: runtime.get(key) for key in (
+                    "running", "scans_paused", "collection_status", "operator_enabled",
+                    "watch_started", "watch_groups", "review_adapter", "scan_error", "poll_error",
+                    "review", "scan", "last_event_at") if key in runtime
+            }
+        except Exception as exc:
+            context["runtime_status"] = {"read_error": type(exc).__name__}
+        try:
+            result = subprocess.run(["git", "status", "--short", "--branch"], cwd=Path(__file__).resolve().parent.parent,
+                                    capture_output=True, text=True, timeout=3, check=False, shell=False)
+            context["project_git_status"] = result.stdout[:1500]
+        except (OSError, subprocess.TimeoutExpired):
+            context["project_git_status"] = "本地版本状态暂不可读"
+        lowered = str(question).lower()
+        if any(term in lowered for term in ("报错", "故障", "失败", "异常", "日志", "诊断", "为什么没", "无法", "不能用")):
+            context["runtime_log_excerpt"] = self._read_operator_diagnostic_logs()
+        diagnostics = self._run_explicit_readonly_diagnostics(question)
+        if diagnostics:
+            context["readonly_diagnostics"] = diagnostics
+        if any(term in lowered for term in ("机器人", "tgdsh", "项目", "需求", "代码", "程序", "实现", "技术债", "故障")):
+            snippets = []
+            for filename in ("需求基线.md", "实现与验收状态.md", "详细设计.md"):
+                path = Path(__file__).resolve().parent.parent / "docs" / filename
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                snippets.append({"document": filename, "excerpt": text[:3500]})
+            context["project_documents"] = snippets
+        if any(hint in lowered for hint in CURRENT_INFO_HINTS):
+            try:
+                context["web_research"] = {
+                    "verified": True, "checked_at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+                    "results": public_web_search(question),
+                    "instruction": "先综合搜索摘要回答；来源链接只在运营者追问时提供。",
+                }
+                if not context["web_research"]["results"]:
+                    context["web_research"]["verified"] = False
+            except (OSError, TimeoutError, urllib.error.URLError, ValueError) as exc:
+                context["web_research"] = {"verified": False, "error": type(exc).__name__,
+                                           "instruction": "未能联网核实，必须明确说明。"}
+        return context
+
+    def _read_operator_diagnostic_logs(self) -> list[dict]:
+        """Read only bounded error lines from the private runtime log folder."""
+        from telegram_store import strip_credentials
+        log_dir = (self.config.data / "logs").resolve()
+        if not log_dir.is_dir():
+            return []
+        results = []
+        sensitive = re.compile(r"(?i)(error|warning|exception|traceback|failed|timeout|失败|异常|错误|超时|重试)")
+        for path in sorted(log_dir.glob("*.log"), key=lambda item: item.stat().st_mtime, reverse=True)[:3]:
+            try:
+                path.resolve(strict=True).relative_to(log_dir)
+                tail = path.read_bytes()[-64_000:].decode("utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            lines = [strip_credentials(line)[:500] for line in tail.splitlines() if sensitive.search(line)]
+            if lines:
+                results.append({"file": path.name[:100], "lines": lines[-30:]})
+        return results
+
+    def _run_explicit_readonly_diagnostics(self, question: str) -> list[dict]:
+        """Run only exact, user-requested read-only checks; never parse arbitrary shell text."""
+        lowered = str(question or "").casefold()
+        requested = []
+        if "git status --short --branch" in lowered or "运行 git status" in lowered:
+            requested.append(("git status", ["git", "status", "--short", "--branch"]))
+        if "git diff --check" in lowered or "检查 diff" in lowered:
+            requested.append(("git diff --check", ["git", "diff", "--check"]))
+        if "python --version" in lowered or "python 版本" in lowered:
+            requested.append(("python --version", [sys.executable, "--version"]))
+        root = Path(__file__).resolve().parent.parent
+        results = []
+        for label, argv in requested:
+            try:
+                proc = subprocess.run(argv, cwd=root, capture_output=True, text=True,
+                                      timeout=5, check=False, shell=False)
+                output = (proc.stdout + proc.stderr).strip()
+                results.append({"command": label, "exit_code": proc.returncode,
+                                "output": output[:2000]})
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                results.append({"command": label, "error": type(exc).__name__})
+        return results
+
+    def _read_operator_attachments(self, message: dict) -> list[dict]:
+        from telegram_store import strip_credentials
+        media = message.get("media") or message.get("document") or message.get("photo")
+        if not media:
+            return []
+        if isinstance(media, list):
+            candidates = media
+        elif isinstance(media, dict):
+            candidates = media.get("sizes") if isinstance(media.get("sizes"), list) else [media]
+        else:
+            candidates = [{"file_name": "attachment", "mime_type": "", "unavailable": True}]
+        result = []
+        total_size = 0
+        incoming = (self.config.data / "incoming").resolve()
+        incoming.mkdir(parents=True, exist_ok=True)
+        for item in candidates[:5]:
+            if not isinstance(item, dict):
+                continue
+            raw_path = next((item.get(key) for key in ("local_path", "file_path", "path")
+                             if isinstance(item.get(key), str) and item.get(key)), None)
+            name = str(item.get("file_name") or item.get("name") or (Path(raw_path).name if raw_path else "attachment"))
+            suffix = Path(name).suffix.casefold()
+            if suffix in {".zip", ".rar", ".7z", ".tar", ".gz"}:
+                result.append({"kind": "unsupported_archive", "name": strip_credentials(name)[:120]})
+                continue
+            if not raw_path or item.get("unavailable"):
+                result.append({"kind": "unavailable", "name": strip_credentials(name)[:120],
+                               "reason": "Telegram CLI did not provide a downloaded local copy"})
+                continue
+            try:
+                path = Path(raw_path).resolve(strict=True)
+                path.relative_to(incoming)
+                if not path.is_file():
+                    raise ValueError("not a regular file")
+                size = path.stat().st_size
+                if size > 5 * 1024 * 1024 or total_size + size > 8 * 1024 * 1024:
+                    result.append({"kind": "too_large", "name": strip_credentials(name)[:120], "size": size})
+                    continue
+                total_size += size
+                mime = str(item.get("mime_type") or item.get("mime") or "").split(";", 1)[0].lower()
+                if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif"} or mime.startswith("image/"):
+                    expected = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                                ".webp": "image/webp", ".gif": "image/gif"}
+                    mime = expected.get(suffix, mime)
+                    if mime not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+                        result.append({"kind": "unsupported", "name": strip_credentials(name)[:120]})
+                        continue
+                    import base64
+                    result.append({"kind": "image", "name": strip_credentials(name)[:120],
+                                   "mime_type": mime, "data": base64.b64encode(path.read_bytes()).decode("ascii")})
+                elif suffix in {".txt", ".log", ".py", ".json", ".md", ".yaml", ".yml",
+                                ".toml", ".csv", ".ini", ".xml", ".html", ".js", ".ts",
+                                ".java", ".go", ".rs", ".ps1", ".sql"} or mime.startswith("text/"):
+                    raw = path.read_bytes()
+                    text = raw.decode("utf-8-sig", errors="replace")
+                    result.append({"kind": "text", "name": strip_credentials(name)[:120],
+                                   "content": strip_credentials(text)[:30000]})
+                else:
+                    result.append({"kind": "unsupported", "name": strip_credentials(name)[:120]})
+            except (OSError, ValueError):
+                result.append({"kind": "unavailable", "name": strip_credentials(name)[:120],
+                               "reason": "file not readable in the private incoming folder"})
+        return result
+
+    def answer_operator_chat(self, question: str, store: commands.CommandStore, *,
+                             persist: bool = True, history_override: list[dict] | None = None,
+                             conversation_summary: str = "", attachments: list[dict] | None = None) -> str:
+        attachments = attachments or []
         converse = getattr(self.adapter, "converse", None)
         if not callable(converse) or not getattr(self.adapter, "available", False):
-            return "我现在无法连接对话模型；你仍可以直接发“目标”“状态”“#群”等指令。"
+            from dsh_review import DSHUnavailable
+            raise DSHUnavailable("operator conversation model unavailable")
         from telegram_store import STORE_SECRET_PATTERNS
 
-        question = commands.sanitize_command(question)
+        from telegram_store import strip_credentials
+        question = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(question or ""))
         if not question:
             return "我没看到具体内容，再发一次试试？"
         secret_patterns = STORE_SECRET_PATTERNS[:6]
         for pattern in secret_patterns:
             question = pattern.sub("[credential]", question)
-        question = question[:1200]
-        history = store.recent_chat()
+        question = strip_credentials(question)[:20000]
+        history = history_override if history_override is not None else store.all_chat_history()
         for turn in history:
             for pattern in secret_patterns:
                 turn["content"] = pattern.sub("[credential]", turn["content"])
+            turn["content"] = strip_credentials(turn["content"])
         status = commands.status_summary(str(self.config.database))
         leads = []
         for row in commands.candidate_rows(
@@ -602,39 +899,149 @@ class WebRuntime:
                         value = pattern.sub("[credential]", str(value))
                     lead[key] = value
             leads.append(lead)
+        memories = store.list_memories()
         facts = {"target_profile": self.config.target_profile,
-                 "status": status, "recent_confirmed_leads": leads}
-        answer = converse(question, history=history, facts=facts)
+                 "status": status, "recent_confirmed_leads": leads,
+                    "confirmed_memories": [{"category": row["category"], "content": row["content"]}
+                                        for row in memories if row.get("status", "active") == "active"],
+                 "conversation_summary": conversation_summary,
+                 "local_date": time.strftime("%Y-%m-%d")}
+        facts.update(self._operator_project_context(question, store))
+        attachment_text = "\n".join(
+            f"附件 {item.get('name','')}：\n{item.get('content','')}"
+            for item in attachments if item.get("kind") == "text")
+        if attachment_text:
+            question += "\n\n本轮上传的文本/代码文件内容（只用于当前排查）：\n" + attachment_text
+        from telegram_store import sanitize_record
+        facts = sanitize_record(facts)
+        multimodal = getattr(self.adapter, "converse_with_attachments", None)
+        if attachments and callable(multimodal):
+            answer = multimodal(question, history=history, facts=facts, attachments=attachments)
+        else:
+            unavailable = [item for item in attachments if item.get("kind") != "text"]
+            if unavailable:
+                question += "\n\n附件状态：" + json.dumps(
+                    [{"name": item.get("name"), "kind": item.get("kind"), "reason": item.get("reason")}
+                     for item in unavailable], ensure_ascii=False)
+            answer = converse(question, history=history, facts=facts)
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("conversation model returned an empty answer")
         for pattern in secret_patterns:
             answer = pattern.sub("[credential]", answer)
-        answer = answer[:2500]
-        store.save_chat_turn(question, answer)
+        answer = answer[:30000]
+        for pattern in secret_patterns:
+            answer = pattern.sub("[credential]", answer)
+        answer = strip_credentials(answer)
+        if persist:
+            store.save_chat_turn(question, answer)
         return answer
 
-    def route_operator_message(self, text: str, message_id: str, store):
+    def _render_memory_console(self, store: commands.CommandStore) -> str:
+        memories = store.list_memories()
+        proposals = store.pending_memory()
+        lines = ["已确认长期记忆："]
+        if memories:
+            lines.extend(f"{row['id']}. [{row['category']}] {row['content']}" +
+                         ("（待复核）" if row.get("needs_review") else "") for row in memories)
+        else:
+            lines.append("（暂无）")
+        if proposals:
+            lines.append("\n待你逐条确认的候选：")
+            lines.extend(f"{index}. [{row['category']}] {row['content']}"
+                         for index, row in enumerate(proposals, 1))
+        lines.append("\n逐条发“确认记忆 编号”或“否决记忆 编号”；修改请发“修改记忆 编号 新内容”。"
+                     "已保存记忆可用“保留记忆 编号”“删除记忆 编号”管理。发“#记忆已删除”查看可恢复项。")
+        return "\n".join(lines)
+
+    def _handle_memory_message(self, text: str, store: commands.CommandStore) -> str | None:
+        body = str(text or "").strip()
+        if body in {"#记忆", "记忆", "查看记忆", "列出记忆"}:
+            return self._render_memory_console(store)
+        if body in {"#记忆已删除", "查看已删除记忆"}:
+            rows = [row for row in store.list_memories(include_deleted=True) if row["status"] == "deleted"]
+            return ("\n".join(f"{row['id']}. [{row['category']}] {row['content']}"
+                               for row in rows) if rows else "没有已删除的记忆。") + (
+                                   "\n发“恢复记忆 编号”可恢复。")
+        match = re.fullmatch(r"(确认记忆|否决记忆)\s+(\d+)", body)
+        if match:
+            proposals = store.pending_memory()
+            index = int(match.group(2))
+            mapped = [int(proposals[index - 1]["id"])] if 1 <= index <= len(proposals) else []
+            if not mapped:
+                return "没有匹配的候选记忆；发“#记忆”查看当前列表。"
+            count = (store.accept_memory_proposals(mapped) if match.group(1) == "确认记忆"
+                     else store.reject_memory_proposals(mapped))
+            return f"已处理 {count} 条记忆。\n\n" + self._render_memory_console(store)
+        match = re.fullmatch(r"修改记忆\s+(\d+)\s+(.+)", body, re.S)
+        if match:
+            proposals = store.pending_memory()
+            index, content = int(match.group(1)), match.group(2).strip()
+            if 1 <= index <= len(proposals):
+                store.create_memory_proposal(proposals[index - 1]["category"], content, [])
+                store.reject_memory_proposals([int(proposals[index - 1]["id"])])
+                return "已把修改内容列为新候选，旧候选撤下；发“#记忆”后逐条确认。"
+            memories = store.list_memories()
+            row = next((item for item in memories if int(item["id"]) == index), None)
+            if row:
+                proposal_id = store.update_memory(index, content)
+                return ("修改候选已建立，原记录可恢复；请发“#记忆”逐条确认新内容。"
+                        if proposal_id else "没能建立修改候选。")
+            return "找不到该编号；发“#记忆”查看当前列表。"
+        match = re.fullmatch(r"(保留记忆|删除记忆|恢复记忆)\s+(\d+)", body)
+        if match:
+            memory_id = int(match.group(2))
+            action = match.group(1)
+            ok = (store.retain_memory(memory_id) if action == "保留记忆" else
+                  store.restore_memory(memory_id) if action == "恢复记忆" else
+                  store.delete_memory(memory_id))
+            if not ok:
+                return "找不到这条有效记忆；发“#记忆”查看当前列表。"
+            description = {"保留记忆": "保留并推迟14天后复核",
+                           "删除记忆": "软删除（原记录可恢复）",
+                           "恢复记忆": "恢复"}[action]
+            return f"已将记忆 {memory_id} 标记为{description}。"
+        return None
+
+    def route_operator_message(self, text: str, message_id: str, store, *,
+                               defer_chat: bool = False, attachments: list[dict] | None = None):
         from telegram_store import STORE_SECRET_PATTERNS
 
-        text = commands.sanitize_command(text)
+        original_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(text or "")).strip()
+        command_text = commands.sanitize_command(original_text)
+        text = original_text[:20000]
         for pattern in STORE_SECRET_PATTERNS[:6]:
             text = pattern.sub("[credential]", text)
-        folder_reply = self._folder_command(text, message_id, store)
-        result = (commands.handle(text, commands.ALLOWED_PEER, message_id,
+        memory_reply = self._handle_memory_message(command_text, store)
+        if memory_reply is not None:
+            first = store.record_incoming(commands.ALLOWED_PEER, message_id, "memory", True, "memory operation", command_text)
+            return {"allowed": True, "first_time": first, "intent": "memory", "chat_eligible": False,
+                    "reply": memory_reply}
+        folder_reply = self._folder_command(command_text, message_id, store)
+        result = (commands.handle(command_text, commands.ALLOWED_PEER, message_id,
                                   str(self.config.database), False, store, report=self.report)
                   if folder_reply is None else
                   {"allowed": True, "first_time": store.record_incoming(
-                      commands.ALLOWED_PEER, message_id, commands.parse(text).kind,
-                      True, "folder selection", text), "intent": commands.parse(text).kind,
+                      commands.ALLOWED_PEER, message_id, commands.parse(command_text).kind,
+                      True, "folder selection", command_text), "intent": commands.parse(command_text).kind,
                    "reply": folder_reply})
         if (folder_reply is None and result.get("first_time")
                 and result.get("chat_eligible") is True):
-            try:
-                result["reply"] = self.answer_operator_chat(text, store)
-            except Exception as exc:
-                result["chat_error"] = type(exc).__name__
-                result["reply"] = "我刚才没能组织好回答，请再说一次；查目标和查状态指令仍可用。"
-            store.finish(commands.ALLOWED_PEER, message_id, "incoming", "chat_replied")
+            question = original_text
+            for pattern in STORE_SECRET_PATTERNS:
+                question = pattern.sub("[credential]", question)
+            from telegram_store import strip_credentials
+            question = strip_credentials(question)[:20000]
+            if defer_chat:
+                store.enqueue_operator_chat(commands.ALLOWED_PEER, message_id, question, attachments)
+                result["reply"] = "收到，我把你刚才连续发的内容合起来看，稍后回复。"
+                store.finish(commands.ALLOWED_PEER, message_id, "incoming", "chat_queued")
+            else:
+                try:
+                    result["reply"] = self.answer_operator_chat(question, store)
+                except Exception as exc:
+                    result["chat_error"] = type(exc).__name__
+                    result["reply"] = "模型暂时没能回答；请稍后重发。"
+                store.finish(commands.ALLOWED_PEER, message_id, "incoming", "chat_replied")
         return result
 
     def consume_instructions(self):
@@ -740,16 +1147,18 @@ class WebRuntime:
                     continue
                 if store.has_incoming(commands.ALLOWED_PEER, message_id):
                     continue
-                text = commands.sanitize_command(message.get("text") or "")
-                if not text:
+                text = str(message.get("text") or "")
+                attachments = self._read_operator_attachments(message)
+                if not text.strip() and not attachments and not (message.get("media") or message.get("document") or message.get("photo")):
                     continue
-                result = self.route_operator_message(text, message_id, store)
+                result = self.route_operator_message(text, message_id, store, defer_chat=True,
+                                                     attachments=attachments)
                 result["message_id"] = message_id
                 results.append(result)
                 if result.get("first_time"):
                     if commands.should_ack(result):
                         commands.queue_ack(message_id, outbox=str(self.config.outbox))
-                    if result.get("reply"):
+                    if result.get("reply") and result.get("intent") != "unrelated":
                         commands.queue_reply(store, message_id, result["reply"], outbox=str(self.config.outbox))
                 store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('operator_last_message_id',?,CURRENT_TIMESTAMP) "
                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
@@ -762,9 +1171,10 @@ class WebRuntime:
     @staticmethod
     def _operator_chat_matches(row):
         peer = row.get("peer") if isinstance(row.get("peer"), dict) else row
+        # Usernames are mutable and may be absent from cached chat rows. The
+        # configured numeric peer ID is the stable Telegram identity boundary.
         return (peer.get("type") == "user"
-                and str(peer.get("id") or "") == commands.ALLOWED_PEER
-                and str(peer.get("username") or "").lstrip("@").casefold() == commands.ALLOWED_USERNAME.casefold())
+                and str(peer.get("id") or "") == commands.ALLOWED_PEER)
 
     def poll_operator_gotd(self):
         """Read commands after confirming the cached chat identity."""
@@ -811,13 +1221,16 @@ class WebRuntime:
                 sender = message.get("from") if isinstance(message.get("from"), dict) else {}
                 # {意图：私聊历史已绑定到核验过的数字 ID，gotd 对部分私聊消息省略 from。}
                 if message.get("out") is False and (not sender or str(sender.get("id")) == commands.ALLOWED_PEER):
-                    text = commands.sanitize_command(message.get("text") or "")
+                    text = str(message.get("text") or "")
+                    attachments = self._read_operator_attachments(message)
                     message_id = str(message["id"])
-                    if text:
-                        result = self.route_operator_message(text, message_id, store)
+                    if text or attachments or message.get("media") or message.get("document") or message.get("photo"):
+                        result = self.route_operator_message(text, message_id, store, defer_chat=True,
+                                                             attachments=attachments)
                         result["message_id"] = message_id
                         results.append(result)
-                        if result.get("first_time") and result.get("reply") and result.get("intent") != "filter_review":
+                        if (result.get("first_time") and result.get("reply")
+                                and result.get("intent") not in ("filter_review", "unrelated")):
                             commands.queue_reply(store, message_id, result["reply"], outbox=str(self.config.outbox))
                 last_id = int(message["id"])
                 store.db.execute(
@@ -886,6 +1299,265 @@ class WebRuntime:
             box.close()
         return flushed
 
+    def operator_chat_delay(self) -> float | None:
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            rows = store.db.execute(
+                "SELECT status,created_ts,next_attempt_ts FROM pending_operator_chat "
+                "WHERE peer=? AND status IN ('queued','retry') ORDER BY created_ts",
+                (commands.ALLOWED_PEER,),
+            ).fetchall()
+        finally:
+            store.close()
+        if not rows:
+            return None
+        now = time.time()
+        if rows[0]["status"] == "retry" and float(rows[0]["next_attempt_ts"]) > now:
+            return float(rows[0]["next_attempt_ts"]) - now
+        return max(0.0, max(float(row["created_ts"]) for row in rows) +
+                   OPERATOR_CHAT_QUIET_SECONDS - now)
+
+    def process_operator_chat(self) -> dict:
+        # @ADR-0004：先持久化再经5秒静默合批，避免同步模型调用丢失运营私聊问题。
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            batch = store.due_operator_chat(OPERATOR_CHAT_QUIET_SECONDS)
+            if not batch:
+                queued = store.db.execute(
+                    "SELECT message_id FROM pending_operator_chat WHERE peer=? AND status='queued' "
+                    "ORDER BY created_ts,message_id LIMIT 1",
+                    (commands.ALLOWED_PEER,),
+                ).fetchone()
+                if queued:
+                    box = NotificationOutbox(self.config.outbox)
+                    try:
+                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE,
+                                    f"chat-received:{queued['message_id']}",
+                                    "收到，我会先合并你连续5秒内发来的消息，再一起回答。")
+                    finally:
+                        box.close()
+                due = store.due_fact_memories()
+                if due:
+                    entries = "\n".join(f"{item['id']}. {item['content']}" for item in due)
+                    reminder_date = time.strftime("%Y-%m-%d")
+                    box = NotificationOutbox(self.config.outbox)
+                    try:
+                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE,
+                                    f"memory-review:{reminder_date}",
+                                    "这些事实记忆已到复核时间，请逐条回复“保留记忆 编号”“修改记忆 编号 新内容”或“删除记忆 编号”。\n" + entries)
+                    finally:
+                        box.close()
+                    store.advance_fact_reminder([int(item["id"]) for item in due])
+                failures = store.db.execute(
+                    """SELECT MIN(message_id) AS first_id,MIN(first_failed_ts) AS failed_at,
+                              MAX(alert_sent) AS alerted,COUNT(*) AS n
+                       FROM pending_operator_chat WHERE peer=? AND status='retry' AND first_failed_ts IS NOT NULL""",
+                    (commands.ALLOWED_PEER,),
+                ).fetchone()
+                if failures and failures["failed_at"] and not failures["alerted"] and (
+                        time.time() - float(failures["failed_at"]) >= OPERATOR_CHAT_ALERT_SECONDS):
+                    box = NotificationOutbox(self.config.outbox)
+                    try:
+                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE,
+                                    f"chat-delayed:{failures['first_id']}",
+                                    f"私聊问题已重试超过1小时（{failures['n']}条仍待回答）。问题已保留，会继续重试；恢复后我会补答。")
+                    finally:
+                        box.close()
+                    store.db.execute(
+                        "UPDATE pending_operator_chat SET alert_sent=1 WHERE peer=? AND status='retry'",
+                        (commands.ALLOWED_PEER,))
+                    store.db.commit()
+                return {"processed": 0, "pending": int(failures["n"] or 0) if failures else 0}
+
+            message_ids = [str(row["message_id"]) for row in batch]
+            questions = [str(row["content"]) for row in batch if str(row.get("content") or "").strip()]
+            attachments = []
+            for row in batch:
+                try:
+                    attachments.extend(json.loads(row.get("attachment_json") or "[]"))
+                except ValueError:
+                    continue
+            question = "\n".join(questions)
+            try:
+                box = NotificationOutbox(self.config.outbox)
+                try:
+                    box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE,
+                                f"chat-received:{message_ids[0]}",
+                                f"正在处理刚才合并的 {len(questions) or len(message_ids)} 条消息。")
+                finally:
+                    box.close()
+                self.flush_operator()
+                context_chars = max(100000, int(self.config.conversation_context_chars))
+                history, summary = store.conversation_context(context_chars)
+                all_history = store.all_chat_history()
+                if sum(len(str(row.get("content") or "")) for row in all_history) > context_chars:
+                    old_summary, old_turns, through_id = store.history_for_compaction(
+                        threshold=int(context_chars * 0.75))
+                    summarize = getattr(self.adapter, "summarize_conversation", None)
+                    if old_turns and callable(summarize) and getattr(self.adapter, "available", False):
+                        compressed = summarize(old_summary=old_summary, turns=old_turns)
+                        store.save_context_summary(compressed, through_id)
+                        history, summary = store.conversation_context(context_chars)
+                current_history = history
+                if attachments:
+                    current_history.append({"role": "user", "content":
+                        "用户附带了本轮排查材料；具体内容只在本次请求中提供。"})
+                answer = self.answer_operator_chat(
+                    question or "请查看我刚上传的材料并告诉我需要提供什么信息。",
+                    store, persist=False, history_override=current_history,
+                    conversation_summary=summary, attachments=attachments)
+                proposal_method = getattr(self.adapter, "extract_memory_proposals", None)
+                proposals = []
+                if callable(proposal_method) and getattr(self.adapter, "available", False):
+                    proposal_history = current_history + [
+                        {"role": "user", "content": value} for value in questions
+                    ] + [{"role": "assistant", "content": answer}]
+                    try:
+                        proposals = proposal_method(
+                            history=proposal_history,
+                            existing=[{"category": row["category"], "content": row["content"]}
+                                      for row in store.list_memories()])
+                    except Exception:
+                        proposals = []
+                for proposal in proposals:
+                    store.create_memory_proposal(
+                        proposal.get("category", ""), proposal.get("content", ""), message_ids)
+                if proposals:
+                    answer += "\n\n我整理了几条可能值得记住的结论，尚未保存。发“#记忆”逐条查看并选择确认或否决。"
+                response_key = f"chat:{message_ids[0]}:{message_ids[-1]}"
+                commands.queue_reply(store, response_key,
+                                     commands.REPORT_PART_SEPARATOR.join(render_chat_chunks(answer)),
+                                     outbox=str(self.config.outbox))
+                store.complete_operator_chat(message_ids, questions or ["[附件问题]"], answer)
+                for message_id in message_ids:
+                    store.finish(commands.ALLOWED_PEER, message_id, "incoming", "chat_replied")
+                return {"processed": len(message_ids), "pending": 0}
+            except Exception as exc:
+                failure = store.defer_operator_chat(message_ids, type(exc).__name__,
+                                                    OPERATOR_CHAT_RETRY_SECONDS)
+                if all(int(row["attempts"] or 0) == 0 for row in batch):
+                    box = NotificationOutbox(self.config.outbox)
+                    try:
+                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE,
+                                    f"chat-unavailable:{message_ids[0]}",
+                                    "模型暂时无法回答，我已保留问题并每分钟自动重试；连接恢复后会补答。")
+                    finally:
+                        box.close()
+                if failure["first_failed_ts"] and not failure["alert_sent"] and (
+                        time.time() - float(failure["first_failed_ts"]) >= OPERATOR_CHAT_ALERT_SECONDS):
+                    box = NotificationOutbox(self.config.outbox)
+                    try:
+                        box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE,
+                                    f"chat-delayed:{message_ids[0]}",
+                                    "私聊问题已重试超过1小时，问题仍保留并会继续重试；恢复后我会补答。")
+                    finally:
+                        box.close()
+                    store.mark_operator_chat_alerted(message_ids)
+                return {"processed": 0, "pending": len(batch), "error": type(exc).__name__}
+        finally:
+            store.close()
+
+    def process_proactive_chat(self, *, now: dt.datetime | None = None) -> dict:
+        """Ask the shared model whether one relevant operator-only topic is worth raising."""
+        if not self.operator_enabled or not self.operator_verified:
+            return {"checked": False, "reason": "operator_not_verified"}
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            queued = store.proactive_suggestions("queued")
+            box = NotificationOutbox(self.config.outbox)
+            try:
+                for row in queued:
+                    base_key = str(row.get("notification_key") or "")
+                    delivery_rows = list(box.db.execute(
+                        "SELECT status FROM private_notification_outbox WHERE destination=? AND group_peer=? "
+                        "AND (message_id=? OR message_id LIKE ?)",
+                        (commands.DESTINATION, commands.REPLY_SCOPE,
+                         f"cmd:{commands.ALLOWED_PEER}:{base_key}",
+                         f"cmd:{commands.ALLOWED_PEER}:{base_key}:part%")))
+                    if delivery_rows and all(item["status"] == "sent" for item in delivery_rows):
+                        store.mark_proactive_sent(row["notification_key"])
+            finally:
+                box.close()
+
+            local_now = now or dt.datetime.now(commands.CST)
+            today = local_now.strftime("%Y-%m-%d")
+            is_quiet = local_now.hour >= 23 or local_now.hour < 8
+            if not is_quiet:
+                date_row = store.db.execute(
+                    "SELECT value FROM runtime_control WHERE key='proactive_digest_date'").fetchone()
+                if not date_row or date_row[0] != today:
+                    overnight = [row for row in store.proactive_suggestions("proposed")
+                                 if str(row["created_at"])[:10] < today]
+                    if overnight:
+                        summarize = getattr(self.adapter, "summarize_proactive_messages", None)
+                        if callable(summarize) and getattr(self.adapter, "available", False):
+                            summary = summarize(messages=[row["content"] for row in overnight])
+                        else:
+                            summary = "昨晚有几条值得继续聊的话题：" + "；".join(
+                                row["content"] for row in overnight[:5])
+                        if not summary.strip():
+                            summary = "昨晚积攒的话题：\n" + "\n".join(
+                                f"· {row['content']}" for row in overnight[:20])
+                        if summary.strip():
+                            key = f"proactive-digest:{today}"
+                            chunks = render_chat_chunks(summary)
+                            box = NotificationOutbox(self.config.outbox)
+                            try:
+                                commands.queue_reply(store, key, commands.REPORT_PART_SEPARATOR.join(chunks),
+                                                     outbox=str(self.config.outbox))
+                            finally:
+                                box.close()
+                            store.mark_proactive_queued(
+                                [int(row["id"]) for row in overnight], key)
+                    with store.db:
+                        store.db.execute(
+                            "INSERT INTO runtime_control(key,value,updated_at) VALUES('proactive_digest_date',?,CURRENT_TIMESTAMP) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                            (today,))
+                daytime = [row for row in store.proactive_suggestions("proposed")
+                           if str(row["created_at"])[:10] == today]
+                for row in daytime:
+                    key = f"proactive:{row['id']}"
+                    box = NotificationOutbox(self.config.outbox)
+                    try:
+                        commands.queue_reply(store, key,
+                                             commands.REPORT_PART_SEPARATOR.join(
+                                                 render_chat_chunks(row["content"])),
+                                             outbox=str(self.config.outbox))
+                    finally:
+                        box.close()
+                    store.mark_proactive_queued([int(row["id"])], key)
+
+            method = getattr(self.adapter, "propose_proactive_chat", None)
+            if not callable(method) or not getattr(self.adapter, "available", False):
+                return {"checked": True, "suggested": False, "reason": "model_unavailable"}
+            history, summary = store.conversation_context(
+                max(100000, int(self.config.conversation_context_chars)))
+            facts = {"local_date": today, "conversation_summary": summary,
+                     "confirmed_memories": [{"category": row["category"], "content": row["content"]}
+                                            for row in store.list_memories()]}
+            facts.update(self._operator_project_context("主动话题", store))
+            from telegram_store import sanitize_record
+            proposal = method(history=history, facts=sanitize_record(facts)).strip()
+            if not proposal:
+                return {"checked": True, "suggested": False}
+            item_id = store.add_proactive_suggestion(proposal)
+            if item_id is None:
+                return {"checked": True, "suggested": False}
+            if not is_quiet:
+                key = f"proactive:{item_id}"
+                chunks = render_chat_chunks(proposal)
+                box = NotificationOutbox(self.config.outbox)
+                try:
+                    commands.queue_reply(store, key, commands.REPORT_PART_SEPARATOR.join(chunks),
+                                         outbox=str(self.config.outbox))
+                finally:
+                    box.close()
+                store.mark_proactive_queued([item_id], key)
+            return {"checked": True, "suggested": True, "queued_for_morning": is_quiet}
+        finally:
+            store.close()
+
     def service_operator(self, state):
         if not self.operator_enabled or self.config.stop.exists():
             return
@@ -900,6 +1572,14 @@ class WebRuntime:
             state["operator_identity_ok"] = bool(result.get("identity_ok"))
             state["operator_identity_error"] = result.get("reason")
             self.next_operator_recovery = time.monotonic() + OPERATOR_RECOVERY_SECONDS
+        chat_result = self.process_operator_chat()
+        state["operator_chat"] = chat_result
+        if time.monotonic() >= self.next_proactive_check:
+            self.next_proactive_check = time.monotonic() + PROACTIVE_CHECK_SECONDS
+            try:
+                state["proactive_chat"] = self.process_proactive_chat()
+            except Exception as exc:
+                state["proactive_chat"] = {"checked": False, "error": type(exc).__name__}
         sent = len(self.flush_operator()) if state.get("operator_identity_ok") else 0
         controls = self.consume_instructions()
         state["scans_paused"] = controls["paused"]
@@ -932,7 +1612,9 @@ def run(config, adapter=None):
         operator_activity = getattr(runtime, "operator_activity", None)
         while not config.stop.exists():
             now = time.monotonic()
-            if now >= next_poll or (operator_activity is not None and operator_activity.is_set()):
+            chat_delay = runtime.operator_chat_delay() if hasattr(runtime, "operator_chat_delay") else None
+            chat_due = chat_delay is not None and chat_delay <= 0
+            if now >= next_poll or chat_due or (operator_activity is not None and operator_activity.is_set()):
                 next_poll = now + POLL_SECONDS
                 try:
                     if hasattr(runtime, "service_operator"):
@@ -977,6 +1659,8 @@ def run(config, adapter=None):
                         state["watch_started"] = False
                         state["watch_start_error"] = str(exc) if isinstance(exc, gotd_collector.TgCliProtocolError) else type(exc).__name__
             timeout = min(1.0, max(0.01, next_poll - time.monotonic()))
+            if chat_delay is not None:
+                timeout = min(timeout, max(0.01, chat_delay))
             if not state["scans_paused"]:
                 try:
                     delay = runtime.batch_delay()
@@ -1028,12 +1712,16 @@ def main():
     context = args.context if args.context is not None else int(settings.get("context", 20))
     target_profile = args.target_profile or str(settings.get("target_profile", "default"))
     message_limit = int(settings.get("message_limit", 200))
-    if interval < 1 or interval > SCAN_SECONDS or threshold < 0.50 or threshold >= 1 or context < 0 or message_limit < 1:
-        ap.error("interval must be in [1,1020], threshold in [0.50,1), context non-negative")
+    conversation_context_chars = int(settings.get("conversation_context_chars", CONVERSATION_CONTEXT_CHARS))
+    if (interval < 1 or interval > SCAN_SECONDS or threshold < 0.50 or threshold >= 1
+            or context < 0 or message_limit < 1 or not 100000 <= conversation_context_chars <= 3_000_000):
+        ap.error("interval must be in [1,1020], threshold in [0.50,1), context non-negative, conversation context in [100000,3000000]")
     tg_executable = Path(settings.get("tg_executable") or default_tg_executable()).resolve()
     tg_config = Path(settings.get("tg_config") or (product_data / "gotd-cli" / "gotd.cli.yaml")).resolve()
     tg_proxy = str(settings.get("tg_proxy") or "").strip()
-    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold, context, target_profile, message_limit, tg_executable, tg_config, tg_proxy)
+    config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold,
+                    context, target_profile, message_limit, tg_executable, tg_config, tg_proxy,
+                    conversation_context_chars)
     try:
         config.groups.relative_to(product_data)
     except ValueError:
