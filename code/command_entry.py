@@ -201,6 +201,12 @@ CREATE TABLE IF NOT EXISTS runtime_control (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS operator_chat_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 
@@ -269,6 +275,38 @@ class CommandStore:
     def audit_rows(self, limit: int = 20) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM command_audit ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def recent_chat(self, limit: int = 8) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT role,content FROM operator_chat_history ORDER BY id DESC LIMIT ?",
+            (max(0, min(int(limit), 8)),)
+        ).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def save_chat_turn(self, question: str, answer: str) -> None:
+        question = str(question or "")[:1200]
+        answer = str(answer or "")[:1200]
+        self.db.execute(
+            "INSERT INTO operator_chat_history(role,content,created_at) VALUES('user',?,?)",
+            (question, _now()),
+        )
+        self.db.execute(
+            "INSERT INTO operator_chat_history(role,content,created_at) VALUES('assistant',?,?)",
+            (answer, _now()),
+        )
+        self.db.execute(
+            "DELETE FROM operator_chat_history WHERE id NOT IN "
+            "(SELECT id FROM operator_chat_history ORDER BY id DESC LIMIT 8)"
+        )
+        while self.db.execute(
+                "SELECT COALESCE(SUM(length(CAST(content AS BLOB))),0) "
+                "FROM operator_chat_history"
+                ).fetchone()[0] > 1_000_000:
+            oldest = self.db.execute("SELECT MIN(id) FROM operator_chat_history").fetchone()[0]
+            if oldest is None:
+                break
+            self.db.execute("DELETE FROM operator_chat_history WHERE id=?", (oldest,))
+        self.db.commit()
 
 
 # --------------------------------------------------------------------------- targets
@@ -798,6 +836,7 @@ HELP_TEXT = (
     "· 生成目标报告 — 汇总报告\n"
     "· 检查状态 — 采集/复核计数\n"
     "· 发送给我 / 通知我 — 仅发到本会话\n"
+    "可直接和我交流；目标查询、切换群和采集控制继续用上面的指令。\n"
     f"仅接受 {DESTINATION}（peer {ALLOWED_PEER}）；群消息永久关闭。"
 )
 
@@ -855,14 +894,16 @@ def handle(text: str, peer: str, message_id: str, db: str = DB, dry_run: bool = 
 
     intent = parse(text)
     if DANGEROUS.search(intent.text):
-        result = {"allowed": True, "reason": "prompt-injection-like text treated as data", "intent": "unrelated",
+        result = {"allowed": True, "reason": "prompt-injection-like text treated as data",
+                  "intent": "unrelated", "chat_eligible": False,
                   "reply": "这条不像指令，我按普通文本记录了，没有执行任何额外操作。"}
         if store and not dry_run:
             store.record_incoming(peer, message_id, "unrelated", True, result["reason"], text)
             store.finish(peer, message_id, "incoming", "recorded_as_data")
         return result
 
-    result = {"allowed": True, "reason": "ok", "intent": intent.kind}
+    result = {"allowed": True, "reason": "ok", "intent": intent.kind,
+              "chat_eligible": intent.kind == "unrelated"}
     own_states = states is None
     if own_states:
         states = LeadStates()
@@ -914,7 +955,7 @@ def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, resu
     elif intent.kind == "help":
         result["reply"] = HELP_TEXT
     else:
-        result["reply"] = "没识别成指令，已按普通文本记录。\n" + HELP_TEXT
+        result["reply"] = None
 
     if store and not dry_run:
         fresh = store.record_incoming(peer, message_id, intent.kind, True, result["reason"], text)

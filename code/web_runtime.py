@@ -576,6 +576,75 @@ class WebRuntime:
         names = {str(row["group_peer"]): row["group_name"] for row in rows if row.get("group_name")}
         return commands.render_targets(rows, live_names=names, label="确认求购")
 
+    def answer_operator_chat(self, question: str, store: commands.CommandStore) -> str:
+        converse = getattr(self.adapter, "converse", None)
+        if not callable(converse) or not getattr(self.adapter, "available", False):
+            return "我现在无法连接对话模型；你仍可以直接发“目标”“状态”“#群”等指令。"
+        from telegram_store import STORE_SECRET_PATTERNS
+
+        question = commands.sanitize_command(question)
+        if not question:
+            return "我没看到具体内容，再发一次试试？"
+        secret_patterns = STORE_SECRET_PATTERNS[:6]
+        for pattern in secret_patterns:
+            question = pattern.sub("[credential]", question)
+        question = question[:1200]
+        history = store.recent_chat()
+        for turn in history:
+            for pattern in secret_patterns:
+                turn["content"] = pattern.sub("[credential]", turn["content"])
+        status = commands.status_summary(str(self.config.database))
+        leads = []
+        for row in commands.candidate_rows(
+                str(self.config.database), decisions=("lead",), limit=6,
+                confirmed_buyers=True, threshold=self.config.threshold):
+            lead = {
+                "name": row.get("sender") or "未知用户",
+                "account_id": str(row.get("sender_peer") or ""),
+                "group": row.get("group_name") or "",
+                "need": row.get("product") or "",
+            }
+            for key, value in tuple(lead.items()):
+                if key not in ("name", "account_id"):
+                    for pattern in secret_patterns:
+                        value = pattern.sub("[credential]", str(value))
+                    lead[key] = value
+            leads.append(lead)
+        facts = {"target_profile": self.config.target_profile,
+                 "status": status, "recent_confirmed_leads": leads}
+        answer = converse(question, history=history, facts=facts)
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("conversation model returned an empty answer")
+        for pattern in secret_patterns:
+            answer = pattern.sub("[credential]", answer)
+        answer = answer[:2500]
+        store.save_chat_turn(question, answer)
+        return answer
+
+    def route_operator_message(self, text: str, message_id: str, store):
+        from telegram_store import STORE_SECRET_PATTERNS
+
+        text = commands.sanitize_command(text)
+        for pattern in STORE_SECRET_PATTERNS[:6]:
+            text = pattern.sub("[credential]", text)
+        folder_reply = self._folder_command(text, message_id, store)
+        result = (commands.handle(text, commands.ALLOWED_PEER, message_id,
+                                  str(self.config.database), False, store, report=self.report)
+                  if folder_reply is None else
+                  {"allowed": True, "first_time": store.record_incoming(
+                      commands.ALLOWED_PEER, message_id, commands.parse(text).kind,
+                      True, "folder selection", text), "intent": commands.parse(text).kind,
+                   "reply": folder_reply})
+        if (folder_reply is None and result.get("first_time")
+                and result.get("chat_eligible") is True):
+            try:
+                result["reply"] = self.answer_operator_chat(text, store)
+            except Exception as exc:
+                result["chat_error"] = type(exc).__name__
+                result["reply"] = "我刚才没能组织好回答，请再说一次；查目标和查状态指令仍可用。"
+            store.finish(commands.ALLOWED_PEER, message_id, "incoming", "chat_replied")
+        return result
+
     def consume_instructions(self):
         store = commands.CommandStore(str(self.config.audit))
         scanned = False
@@ -682,14 +751,7 @@ class WebRuntime:
                 text = commands.sanitize_command(message.get("text") or "")
                 if not text:
                     continue
-                folder_reply = self._folder_command(text, message_id, store)
-                result = (commands.handle(text, commands.ALLOWED_PEER, message_id,
-                                          str(self.config.database), False, store, report=self.report)
-                          if folder_reply is None else
-                          {"allowed": True, "first_time": store.record_incoming(
-                              commands.ALLOWED_PEER, message_id, commands.parse(text).kind,
-                              True, "folder selection", text), "intent": commands.parse(text).kind,
-                           "reply": folder_reply})
+                result = self.route_operator_message(text, message_id, store)
                 result["message_id"] = message_id
                 results.append(result)
                 if result.get("first_time"):
@@ -760,14 +822,7 @@ class WebRuntime:
                     text = commands.sanitize_command(message.get("text") or "")
                     message_id = str(message["id"])
                     if text:
-                        folder_reply = self._folder_command(text, message_id, store)
-                        result = (commands.handle(text, commands.ALLOWED_PEER, message_id,
-                                                  str(self.config.database), False, store, report=self.report)
-                                  if folder_reply is None else
-                                  {"allowed": True, "first_time": store.record_incoming(
-                                      commands.ALLOWED_PEER, message_id, commands.parse(text).kind,
-                                      True, "folder selection", text), "intent": commands.parse(text).kind,
-                                   "reply": folder_reply})
+                        result = self.route_operator_message(text, message_id, store)
                         result["message_id"] = message_id
                         results.append(result)
                         if result.get("first_time") and result.get("reply") and result.get("intent") != "filter_review":

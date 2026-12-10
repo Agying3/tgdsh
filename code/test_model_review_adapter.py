@@ -33,6 +33,7 @@ class ModelReviewAdapterTests(unittest.TestCase):
         url, payload, timeout = calls[0]
         self.assertEqual(url, "https://api.example/v1/chat/completions")
         self.assertEqual(payload["model"], "deepseekv4flash")
+        self.assertEqual(timeout, 60.0)
         self.assertIn("CCmax API buyers", payload["messages"][1]["content"])
 
     def test_evidence_must_be_literal_and_invalid_output_fails_closed(self):
@@ -58,6 +59,38 @@ class ModelReviewAdapterTests(unittest.TestCase):
     def test_missing_key_or_route_disables_adapter(self):
         self.assertIsNone(create_configured_adapter(endpoint="https://api.example/v1", model="m",
             target_profile="buyers", env={}))
+
+    def test_conversation_uses_short_history_local_facts_and_existing_model(self):
+        adapter, calls = self.make({"choices": [{"message": {"content": "我推荐小明，因为他明确询价。"}}]})
+        answer = adapter.converse(
+            "为什么推荐小明？",
+            history=[{"role": "user", "content": "有什么目标？"},
+                     {"role": "assistant", "content": "小明正在求购。"}],
+            facts={"recent_confirmed_leads": [{"name": "小明"}]},
+        )
+        self.assertEqual(answer, "我推荐小明，因为他明确询价。")
+        _, payload, timeout = calls[0]
+        messages = payload["messages"]
+        self.assertEqual(payload["model"], "deepseekv4flash")
+        self.assertEqual(timeout, 20.0)
+        self.assertEqual(timeout, 20.0)
+        self.assertEqual([message["role"] for message in messages],
+                         ["system", "user", "assistant", "user", "user"])
+        self.assertIn("小明", messages[3]["content"])
+        self.assertEqual(messages[-1]["content"], "为什么推荐小明？")
+        self.assertNotIn("tools", payload)
+
+    def test_conversation_rejects_empty_or_malformed_responses(self):
+        adapter, calls = self.make({"choices": [{"message": {"content": "  "}}]}, retries=3)
+        with self.assertRaises(ReviewValidationError):
+            adapter.converse("你好", history=[], facts={})
+        self.assertEqual(len(calls), 1)
+
+    def test_conversation_timeout_is_single_attempt(self):
+        adapter, calls = self.make([TimeoutError("offline")], retries=4)
+        with self.assertRaises(DSHUnavailable):
+            adapter.converse("你好", history=[], facts={})
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":
