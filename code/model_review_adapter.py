@@ -89,7 +89,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
             "只有明确符合画像且证据直接支持时才判 lead；证据必须是 candidate.text 的原文子串。"
         )
         user_data = {"target_profile": self.config.target_profile,
-                     "candidate": candidate}
+                     "candidate": {key: value for key, value in candidate.items() if key != "target_profile"}}
         payload = {"model": self.config.model, "temperature": 0,
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": instructions},

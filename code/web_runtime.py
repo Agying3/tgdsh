@@ -20,7 +20,7 @@ import command_entry as commands
 import observer
 import review_round
 import gotd_collector
-from dsh_review import DSHSessionAdapter, DSHUnavailable, ReviewQueue, default_adapter
+from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
 from review_notify import NotificationOutbox
 from telegram_store import TelegramStore
 
@@ -237,22 +237,6 @@ class DirectModelAdapter(DSHSessionAdapter):
         return raw
 
 
-class ThresholdAdapter(DSHSessionAdapter):
-    def __init__(self, adapter, threshold):
-        self.adapter, self.threshold = adapter, float(threshold)
-        self.name = getattr(adapter, "name", "model")
-        self.interface_verified = bool(getattr(adapter, "interface_verified", False))
-
-    @property
-    def available(self):
-        return bool(getattr(self.adapter, "available", False))
-
-    def review(self, candidate):
-        if float(candidate.get("purchase_intent_score") or 0) <= self.threshold:
-            raise DSHUnavailable("candidate is below configured review threshold")
-        return self.adapter.review(candidate)
-
-
 class WebRuntime:
     def __init__(self, config, *, collector=None, jev=None, adapter=None, poll=None, flush=None):
         self.config = config
@@ -337,8 +321,10 @@ class WebRuntime:
             return "文件夹列表已过期，请重新发 #群 查看并选择。"
         try:
             choices = json.loads(row[0])
-            index = int(text.strip()) - 1
-            folder = choices[index]
+            number = int(text.strip())
+            if not 1 <= number <= len(choices):
+                return "编号无效，请重新发 #群 查看列表。"
+            folder = choices[number - 1]
         except (ValueError, IndexError, TypeError, json.JSONDecodeError):
             return "编号无效，请重新发 #群 查看列表。"
         self.stop_watch()
@@ -442,9 +428,16 @@ class WebRuntime:
             # delivery. Old completed reviews must never become a surprise backlog.
             prior_completed = {(str(r[0]), str(r[1]), str(r[2])) for r in queue.db.execute(
                 "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")}
-            added = review_round.queue_candidates(conn, queue) if enqueue_candidates else 0
-            if self.config.context != 20 or queue.status()["pending"]:
-                for row in queue.db.execute("SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue WHERE status='pending'").fetchall():
+            added = review_round.queue_candidates(conn, queue, threshold=self.config.threshold) if enqueue_candidates else 0
+            processed = []
+            review_error = None
+            if queue.status(threshold=self.config.threshold)["pending"]:
+                pending_rows = queue.db.execute(
+                    "SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue "
+                    "WHERE status='pending' AND purchase_intent_score > ?",
+                    (self.config.threshold,),
+                ).fetchall()
+                for row in pending_rows:
                     payload = json.loads(row["payload_json"])
                     payload["target_profile"] = self.config.target_profile
                     if self.config.context != 20:
@@ -453,19 +446,16 @@ class WebRuntime:
                         payload["context_after"] = payload.get("context_after", [])[:count]
                     queue.db.execute("UPDATE review_queue SET payload_json=? WHERE group_peer=? AND message_id=? AND sender_peer=?",
                                      (json.dumps(payload, ensure_ascii=False), row["group_peer"], row["message_id"], row["sender_peer"]))
-            processed = []
-            review_error = None
-            if queue.status()["pending"]:
                 try:
                     if callable(getattr(self.adapter, "start", None)) and not self.adapter.available:
                         self.adapter.start()
                 except Exception as exc:
                     review_error = type(exc).__name__
                 active = self.adapter if getattr(self.adapter, "interface_verified", False) and getattr(self.adapter, "available", False) else default_adapter()
-                processed = queue.run(ThresholdAdapter(active, self.config.threshold), limit=limit)
+                processed = queue.run(active, limit=limit, threshold=self.config.threshold)
                 review_error = review_error or next(
                     (item["status"] for item in reversed(processed) if item["status"] != "completed"), None)
-            counts = queue.status()
+            counts = queue.status(threshold=self.config.threshold)
             completed_now = {(str(r[0]), str(r[1]), str(r[2])) for r in queue.db.execute(
                 "SELECT group_peer,message_id,sender_peer FROM review_queue WHERE status='completed'")
                 if (str(r[0]), str(r[1]), str(r[2])) not in prior_completed}

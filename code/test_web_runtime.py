@@ -154,6 +154,30 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(result["enqueued"], 0)
         self.assertEqual(self.adapter.calls, [])
 
+    def test_higher_threshold_skips_new_and_previously_queued_low_scores(self):
+        adapter = FakeAdapter()
+        adapter.interface_verified = False
+        runtime = self.runtime([item(2)], adapter=adapter)
+        self.assertEqual(runtime.scan()["queue"]["pending"], 1)
+
+        self.config.threshold = 0.70
+        runtime = self.runtime([item(3)])
+        result = runtime.scan()
+        self.assertEqual(result["enqueued"], 0)
+        self.assertEqual(result["queue"]["pending"], 0)
+        self.assertIsNone(result["review_error"])
+        self.assertEqual(self.adapter.calls, [])
+        queue = ReviewQueue(self.config.database)
+        try:
+            self.assertEqual([(row["message_id"], row["attempts"]) for row in queue.pending()], [("2", 1)])
+        finally:
+            queue.close()
+
+        self.config.threshold = 0.50
+        result = runtime.review_pending(enqueue_candidates=True)
+        self.assertEqual(result["reviewed"], 2)
+        self.assertCountEqual([row["message_id"] for row in self.adapter.calls], ["2", "3"])
+
     def test_unverified_adapter_leaves_pending(self):
         adapter = FakeAdapter()
         adapter.interface_verified = False
@@ -454,6 +478,19 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertIn("-WindowStyle Hidden", wrapper)
         self.assertIn("DSHTARGETBOT_HOME", wrapper)
         self.assertIn("GetEnvironmentVariable($name, 'User')", wrapper)
+
+    def test_folder_number_zero_does_not_switch_to_last_folder(self):
+        runtime = self.runtime()
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            folders = [{"title": "测试群文件夹", "members": [{"id": "123", "type": "channel"}]}]
+            with patch.object(wr, "read_telegram_folders", return_value=folders):
+                self.assertIn("1. 测试群文件夹", runtime._folder_command("#群", "1", store))
+            with patch.object(runtime, "stop_watch") as stop:
+                self.assertIn("编号无效", runtime._folder_command("0", "2", store))
+                stop.assert_not_called()
+        finally:
+            store.close()
 
     def test_poll_does_not_run_jev_or_review(self):
         runtime = self.runtime(poll=lambda *args: {"identity_ok": False}, flush=lambda *args, **kwargs: None)

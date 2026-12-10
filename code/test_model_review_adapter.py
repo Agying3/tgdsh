@@ -42,6 +42,14 @@ class ModelReviewAdapterTests(unittest.TestCase):
         with self.assertRaises(ReviewValidationError):
             adapter.review({"text": "source"})
 
+    def test_review_sends_only_the_configured_profile(self):
+        adapter, calls = self.make(self.response({"decision": "lead", "target_fit": "yes",
+            "reason": "明确采购", "evidence": "买额度"}))
+        adapter.review({"text": "想买额度", "target_profile": "different first-pass profile"})
+        request = json.loads(calls[0][1]["messages"][1]["content"])
+        self.assertEqual(request["target_profile"], "CCmax API buyers")
+        self.assertNotIn("target_profile", request["candidate"])
+
     def test_retry_transient_transport_then_succeed(self):
         adapter, calls = self.make([TimeoutError(), self.response({"decision": "lead", "target_fit": "yes",
             "reason": "match", "evidence": "buy it"})], retries=1)

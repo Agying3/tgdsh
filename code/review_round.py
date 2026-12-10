@@ -43,10 +43,10 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-def queue_candidates(conn: sqlite3.Connection, queue) -> int:
-    """Persist all strictly-qualified candidates for resumable DSH review."""
+def queue_candidates(conn: sqlite3.Connection, queue, *, threshold: float = 0.50) -> int:
+    """Persist candidates above the configured review threshold."""
     added = 0
-    for candidate in candidates(conn):
+    for candidate in candidates(conn, threshold=threshold):
         key = (str(candidate["group_peer"]), str(candidate["message_id"]), str(candidate["sender_peer"]))
         queue.db.execute("BEGIN IMMEDIATE")
         try:
@@ -80,7 +80,7 @@ def adjacent_messages(conn: sqlite3.Connection, group_peer: str, message_id: str
     return list(reversed(before)), side(">", "ASC")
 
 
-def candidates(conn: sqlite3.Connection) -> list[dict]:
+def candidates(conn: sqlite3.Connection, *, threshold: float = 0.50) -> list[dict]:
     if conn.row_factory is None:
         conn.row_factory = sqlite3.Row
     rows = conn.execute(
@@ -97,7 +97,7 @@ def candidates(conn: sqlite3.Connection) -> list[dict]:
     for row in rows:
         answers = json.loads(row["answers_json"] or "{}")
         score = review_notify.purchase_score(answers)
-        if score is None or score <= 0.5:
+        if score is None or score <= threshold:
             continue
         try:
             context = json.loads(row["context_json"] or "[]")

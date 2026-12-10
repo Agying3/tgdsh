@@ -212,16 +212,16 @@ class ReviewQueue:
         rows = self.db.execute("SELECT * FROM review_queue WHERE status='pending' ORDER BY purchase_intent_score DESC, created_at").fetchall()
         return [dict(row) for row in rows]
 
-    def _claim(self) -> dict[str, Any] | None:
+    def _claim(self, *, threshold: float = SCORE_THRESHOLD) -> dict[str, Any] | None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute(
-                "SELECT * FROM review_queue q WHERE status='pending' "
+                "SELECT * FROM review_queue q WHERE status='pending' AND purchase_intent_score > ? "
                 "AND (last_error NOT GLOB 'invalid_verdict:*' OR "
                 "julianday(updated_at) <= julianday('now', ?)) "
                 "AND NOT EXISTS (SELECT 1 FROM review_queue WHERE status='running') "
                 "ORDER BY purchase_intent_score DESC, created_at LIMIT 1",
-                (f"-{INVALID_VERDICT_RETRY_SECONDS} seconds",),
+                (threshold, f"-{INVALID_VERDICT_RETRY_SECONDS} seconds"),
             ).fetchone()
             if row is None:
                 self.db.execute("COMMIT")
@@ -262,9 +262,9 @@ class ReviewQueue:
             (_now(), row["group_peer"], row["message_id"], row["sender_peer"]),
         )
 
-    def run_once(self, adapter: DSHSessionAdapter) -> dict[str, Any]:
+    def run_once(self, adapter: DSHSessionAdapter, *, threshold: float = SCORE_THRESHOLD) -> dict[str, Any]:
         with self._db_lock:
-            row = self._claim()
+            row = self._claim(threshold=threshold)
             if row is None:
                 return {"status": "idle"}
             if not bool(getattr(adapter, "available", False)):
@@ -286,10 +286,11 @@ class ReviewQueue:
             self._complete(row, verdict, str(getattr(adapter, "name", "dsh")))
             return {"status": "completed", "key": _key(row), "decision": verdict["decision"]}
 
-    def run(self, adapter: DSHSessionAdapter, limit: int | None = None) -> list[dict[str, Any]]:
+    def run(self, adapter: DSHSessionAdapter, limit: int | None = None, *,
+            threshold: float = SCORE_THRESHOLD) -> list[dict[str, Any]]:
         results = []
         while limit is None or len(results) < limit:
-            result = self.run_once(adapter)
+            result = self.run_once(adapter, threshold=threshold)
             if result["status"] == "idle":
                 break
             results.append(result)
@@ -297,8 +298,12 @@ class ReviewQueue:
                 break
         return results
 
-    def status(self) -> dict[str, int]:
-        rows = self.db.execute("SELECT status, COUNT(*) AS n FROM review_queue GROUP BY status").fetchall()
+    def status(self, *, threshold: float = SCORE_THRESHOLD) -> dict[str, int]:
+        rows = self.db.execute(
+            "SELECT status, COUNT(*) AS n FROM review_queue "
+            "WHERE status <> 'pending' OR purchase_intent_score > ? GROUP BY status",
+            (threshold,),
+        ).fetchall()
         result = {"pending": 0, "running": 0, "completed": 0}
         result.update({row["status"]: row["n"] for row in rows})
         return result
