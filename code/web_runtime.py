@@ -871,10 +871,10 @@ class WebRuntime:
                     for row in rows:
                         if self.config.stop.exists():
                             break
-                        delivered = box.send_one(
+                        attempted = box.send_one(
                             commands.DESTINATION, row["group_peer"], row["message_id"],
                             lambda _destination, payload: self._send_operator_message(payload))
-                        if delivered:
+                        if attempted and box.get(commands.DESTINATION, row["group_peer"], row["message_id"])["status"] == "sent":
                             flushed.append({"scope": row["group_peer"], "message_id": row["message_id"]})
                             if row["group_peer"] == LIVE_LEAD_SCOPE:
                                 parts = str(row["message_id"]).split(":")

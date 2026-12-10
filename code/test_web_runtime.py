@@ -122,6 +122,30 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(first["leads_queued"], 1)
         self.assertEqual(second["leads_queued"], 0)
 
+    def test_uncertain_delivery_does_not_mark_a_lead_reported(self):
+        from review_notify import DefinitelyNotSent
+
+        runtime = self.runtime()
+        runtime.flush = None
+        runtime.operator_enabled = runtime.operator_verified = True
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            box.enqueue(commands.DESTINATION, wr.LIVE_LEAD_SCOPE, "lead:-123:81", "line")
+            box.enqueue(commands.DESTINATION, wr.LIVE_LEAD_SCOPE, "lead:-123:82", "line")
+            with patch.object(runtime, "_send_operator_message", side_effect=[TimeoutError(), DefinitelyNotSent()]) as send:
+                self.assertEqual(runtime.flush_operator(), [])
+                self.assertEqual(runtime.flush_operator(), [])
+                self.assertEqual(send.call_count, 2)
+            self.assertEqual(box.get(commands.DESTINATION, wr.LIVE_LEAD_SCOPE, "lead:-123:81")["status"], "unknown")
+            self.assertEqual(box.get(commands.DESTINATION, wr.LIVE_LEAD_SCOPE, "lead:-123:82")["status"], "failed")
+            states = commands.LeadStates()
+            try:
+                self.assertEqual(states.all_states(), {})
+            finally:
+                states.close()
+        finally:
+            box.close()
+
     def test_fake_gotd_jev_model_persistence_and_dedupe_end_to_end(self):
         class Process:
             def __init__(self): self.calls = []

@@ -1095,15 +1095,15 @@ def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: b
                 return str(res["mid"])
 
             claimed = box.send_one(DESTINATION, scope, reply_id, transport)
-            if claimed and scope == LEAD_SCOPE:
+            delivery = box.get(DESTINATION, scope, reply_id)
+            if claimed and scope == LEAD_SCOPE and delivery["status"] == "sent":
                 parts = str(reply_id).split(":")
                 if len(parts) >= 3:
                     try:
                         _mark_lead_reported(f"{parts[1]}:{parts[2]}")
                     except Exception:
                         pass
-            item.update({"dry_run": False, "claimed": claimed,
-                         "row": box.get(DESTINATION, scope, reply_id)})
+            item.update({"dry_run": False, "claimed": claimed, "row": delivery})
             out.append(item)
     finally:
         box.close()
