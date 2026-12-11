@@ -36,6 +36,18 @@ class ModelReviewAdapterTests(unittest.TestCase):
         self.assertEqual(timeout, 60.0)
         self.assertIn("CCmax API buyers", payload["messages"][1]["content"])
 
+    def test_upstream_review_uses_same_model_with_separate_supplier_instructions(self):
+        verdict = {"decision": "supplier", "relation": "direct", "reason": "提供中转",
+                   "evidence": "provide relay", "details": {"rpm": {"value": "2400", "evidence": "2400 RPM"}}}
+        adapter, calls = self.make(self.response(verdict))
+        result = adapter.review_upstream({"text": "provide relay, 2400 RPM", "context_before": ["context"]})
+        self.assertEqual(result["decision"], "supplier")
+        url, payload, _ = calls[0]
+        self.assertEqual(url, "https://api.example/v1/chat/completions")
+        self.assertEqual(payload["model"], "deepseekv4flash")
+        self.assertIn("供货方", payload["messages"][0]["content"])
+        self.assertNotIn("buyer", payload["messages"][0]["content"])
+
     def test_evidence_must_be_literal_and_invalid_output_fails_closed(self):
         adapter, _ = self.make(self.response({"decision": "lead", "target_fit": "yes",
             "reason": "match", "evidence": "not in source"}))

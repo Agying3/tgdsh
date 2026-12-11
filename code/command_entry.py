@@ -47,11 +47,12 @@ ENABLE_MARKER = Path("command-entry.enabled")
 GROUP_NAMES = "group-names.json"
 REPLY_SCOPE = "__cmd__"
 LEAD_SCOPE = "__lead__"
+UPSTREAM_SCOPE = "__upstream__"
 ACK_SCOPE = "__ack__"
 ACK_TEXT = "1"
 # Only these scopes may ever be flushed. Round summaries live in "__round__" and are
 # intentionally excluded so old pending summaries are never re-sent.
-SENDABLE_SCOPES = (ACK_SCOPE, REPLY_SCOPE, LEAD_SCOPE)
+SENDABLE_SCOPES = (ACK_SCOPE, REPLY_SCOPE, LEAD_SCOPE, UPSTREAM_SCOPE)
 MAX_REPLY = 3800
 REPORT_PART_SEPARATOR = "\n\n<!-- REPORT PART -->\n\n"
 MAX_COMMAND_LEN = 200
@@ -123,6 +124,12 @@ def detect_mark_contacted(text: str) -> str | None:
 
 INTENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("folders", ("#群",)),
+    ("enable_upstream", ("开启上游", "启动上游")),
+    ("disable_upstream", ("关闭上游", "停止上游")),
+    ("enable_downstream", ("开启下游", "启动下游")),
+    ("disable_downstream", ("关闭下游", "停止下游")),
+    ("upstream_targets", ("上游线索", "上游目标", "上游报告", "查上游")),
+    ("upstream_note", ("上游补充",)),
     ("notify", ("发送给我", "发给我", "通知我", "推送给我", "发我", "私信我")),
     ("resume_scan", ("启动采集", "继续采集", "启动", "继续")),
     ("pause_scan", ("停止采集", "暂停采集")),
@@ -1192,11 +1199,15 @@ def status_summary(db: str) -> dict:
 HELP_TEXT = (
     "可用指令：\n"
     "· #群 — 列出 Telegram 群文件夹；回复编号切换监听范围\n"
+    "· 查上游 / 上游线索 — 查看上游供货与待判断线索\n"
+    "· 上游补充 <账号 ID> <对方回复或信息> — 将你转发/提供的材料关联到唯一上游账号；注明‘我已测试’才记为已验证\n"
+    "· 开启上游 / 关闭上游 — 单独控制上游分析\n"
+    "· 开启下游 / 关闭下游 — 单独控制下游采购分析\n"
     "· 目标 / 有什么目标 / 下游 / 新目标 / 汇报目标 — 当前候选\n"
     "· 筛选复查 — 处理一批待筛消息，再回一份确认求购线索\n"
     "· 扫描一次 / 重新扫描 — 排队一轮只读采集\n"
     "· 停止采集 / 启动采集 — 暂停或恢复群扫描和分析；运营私聊监听继续\n"
-    "· 复核待处理 — 排队 DSV4.1F 复核\n"
+    "· 复核待处理 — 处理下游复核队列\n"
     "· 生成目标报告 — 汇总报告\n"
     "· 检查状态 — 采集/复核计数\n"
     "· 发送给我 / 通知我 — 仅发到本会话\n"
@@ -1211,6 +1222,10 @@ INSTRUCTION_TEXT = {
     "pause_scan": "已收到停止采集请求，运行时确认后生效；运营私聊监听继续。",
     "resume_scan": "已收到启动/继续请求，运行时确认后恢复群采集和分析。",
     "filter_review": "将处理一批本地待筛消息并复核，再回复确认线索。",
+    "enable_upstream": "开启独立的上游供货筛选队列；与下游筛选并行运行。",
+    "disable_upstream": "只关闭上游分析；共享采集和下游筛选不受影响。",
+    "enable_downstream": "开启下游采购筛选；与上游分析并行运行。",
+    "disable_downstream": "只关闭下游分析；共享采集和上游筛选不受影响。",
 }
 
 
@@ -1279,7 +1294,7 @@ def handle(text: str, peer: str, message_id: str, db: str = DB, dry_run: bool = 
 
 
 def _handle_with_states(text, peer, message_id, db, dry_run, store, intent, result, states, report) -> dict:
-    if report is not None and intent.kind in ("targets", "notify"):
+    if report is not None and intent.kind in ("targets", "notify", "upstream_targets"):
         result["reply"] = report()
         if intent.kind == "notify":
             result["notify_to"] = DESTINATION

@@ -15,6 +15,7 @@ import web_runtime as wr
 from gotd_collector import GotdCollector, TgCliProcess
 from dsh_review import DSHSessionAdapter, ReviewQueue
 from review_notify import NotificationOutbox
+from telegram_store import TelegramStore
 
 
 def item(mid, score_group="-123", sender="55"):
@@ -812,6 +813,44 @@ class WebRuntimeTests(unittest.TestCase):
                  "watch_groups": {"g1": runtime.watch_status["g1"]},
                  "recovery": {"groups": 1, "collector_error": None}, "review_adapter": "available"}
         self.assertEqual(runtime.assess_health(state)["state"], "healthy")
+
+    def test_upstream_and_downstream_analyze_same_batch_independently(self):
+        message = item(501)
+        runtime = self.runtime([message])
+        runtime.adapter.review_upstream = lambda candidate: {
+            "decision": "pending", "relation": "unclear", "reason": "渠道关系待确认",
+            "evidence": candidate["text"], "details": {}}
+        with patch.object(wr.jev_classify, "classify_upstream", return_value=0.9):
+            result = runtime.scan()
+        self.assertIn("upstream", result)
+        self.assertEqual(result["reviewed"], 1)
+        self.assertEqual(result["upstream"]["reviewed"], 1)
+        store = TelegramStore(self.config.database)
+        try:
+            row = store.conn.execute("SELECT processed FROM messages WHERE message_id='501'").fetchone()
+            self.assertEqual(row[0], 1)  # Downstream completion does not remove the upstream work/result.
+        finally:
+            store.close()
+        upstream = wr.upstream_pipeline.UpstreamPipeline(self.config.database, self.config.outbox)
+        try:
+            self.assertEqual(upstream.status()["profiles"], 1)
+            self.assertEqual(upstream.report().count("待判断上游"), 1)
+        finally:
+            upstream.close()
+
+    def test_upstream_candidate_is_durably_queued_when_review_adapter_is_unavailable(self):
+        runtime = self.runtime()
+        runtime.adapter = object()
+        store = TelegramStore(self.config.database)
+        try:
+            store.insert_messages([item(502)])
+        finally:
+            store.close()
+        with patch.object(wr.jev_classify, "classify_upstream", return_value=0.9):
+            result = runtime.process_upstream_batch()
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["status"]["pending"], 1)
+        self.assertEqual(result["status"]["failed"], 1)
 
     def test_health_alerts_only_on_stable_outage_and_recovery(self):
         runtime = self.runtime()

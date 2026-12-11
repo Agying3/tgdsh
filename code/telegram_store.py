@@ -415,11 +415,19 @@ class TelegramStore:
         rows = self.conn.execute("SELECT * FROM messages WHERE group_peer=? AND processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP ORDER BY CAST(message_id AS INTEGER) LIMIT ?", (str(group_peer), int(limit))).fetchall()
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"], "sender_peer": row["sender_peer"], "sender": row["sender"], "time": row["message_time"], "text": row["text"], "mentions": json.loads(row["mentions_json"]), "context": json.loads(row["context_json"]), "source_file": row["source_file"]} for row in rows]
 
-    def pending_batch(self, limit: int) -> list[dict]:
+    def pending_batch(self, limit: int, group_peers: Iterable[str] | None = None) -> list[dict]:
         """Return one globally ordered, bounded batch across all monitored groups."""
-        rows = self.conn.execute("""SELECT * FROM messages
-            WHERE processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP
-            ORDER BY collected_at, group_peer, CAST(message_id AS INTEGER) LIMIT ?""", (int(limit),)).fetchall()
+        peers = [str(peer).lstrip("@").casefold() for peer in (group_peers or []) if str(peer)]
+        where = "processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP"
+        params: list[object] = []
+        if group_peers is not None:
+            if not peers:
+                return []
+            where += " AND lower(ltrim(group_peer,'@')) IN (" + ",".join("?" for _ in peers) + ")"
+            params.extend(peers)
+        params.append(int(limit))
+        rows = self.conn.execute(f"""SELECT * FROM messages WHERE {where}
+            ORDER BY collected_at, group_peer, CAST(message_id AS INTEGER) LIMIT ?""", params).fetchall()
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"],
                  "sender_peer": row["sender_peer"], "sender": row["sender"],
                  "time": row["message_time"], "text": row["text"],

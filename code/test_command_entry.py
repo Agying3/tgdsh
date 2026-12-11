@@ -70,6 +70,11 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(ce.parse("检查状态").kind, "status")
         self.assertEqual(ce.parse("发送给我").kind, "notify")
         self.assertEqual(ce.parse("通知我").kind, "notify")
+        self.assertEqual(ce.parse("开启上游").kind, "enable_upstream")
+        self.assertEqual(ce.parse("关闭上游").kind, "disable_upstream")
+        self.assertEqual(ce.parse("开启下游").kind, "enable_downstream")
+        self.assertEqual(ce.parse("关闭下游").kind, "disable_downstream")
+        self.assertEqual(ce.parse("查上游").kind, "upstream_targets")
 
     def test_report_beats_targets(self):
         self.assertEqual(ce.parse("生成目标报告").kind, "report")

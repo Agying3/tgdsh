@@ -26,6 +26,8 @@ import command_entry as commands
 import observer
 import review_round
 import gotd_collector
+import jev_classify
+import upstream_pipeline
 from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
 from review_notify import NotificationOutbox
 from telegram_store import TelegramStore
@@ -275,10 +277,22 @@ def status(config):
     except (OSError, ValueError):
         details = {}
     paused = False
+    pipelines = {"downstream": True, "upstream": True}
     if config.audit.exists():
         store = commands.CommandStore(str(config.audit))
-        try: paused = store.scans_paused()
+        try:
+            paused = store.scans_paused()
+            for lane, key in (("downstream", "downstream_enabled"), ("upstream", "upstream_enabled")):
+                row = store.db.execute("SELECT value FROM runtime_control WHERE key=?", (key,)).fetchone()
+                if row:
+                    pipelines[lane] = str(row[0]).casefold() in {"1", "true", "yes", "on"}
         finally: store.close()
+    try:
+        upstream = upstream_pipeline.UpstreamPipeline(str(config.database), str(config.outbox))
+        try: upstream_state = upstream.status()
+        finally: upstream.close()
+    except (OSError, sqlite3.Error):
+        upstream_state = {"error": "unavailable"}
     health = details.get("health") or {"state": "starting", "issues": []}
     if not running:
         health = {"state": "stopped", "issues": ["运行进程未运行"]}
@@ -290,7 +304,8 @@ def status(config):
             stale_heartbeat = True
         if stale_heartbeat:
             health = {"state": "stale", "issues": ["运行状态超过 15 分钟未更新，当前筛选情况待查"]}
-    return {**details, "health": health, "running": running, "scans_paused": paused,
+    return {**details, "health": health, "analysis_pipelines": pipelines,
+            "upstream_queue": upstream_state, "running": running, "scans_paused": paused,
             "collection_status": "paused" if paused else "active",
             "operator_enabled": commands.entry_enabled(config.data / "command-entry.enabled"),
             "stop_requested": running and config.stop.exists()}
@@ -560,6 +575,11 @@ class WebRuntime:
             issues.append(f"JEV 有 {backlog['exhausted']} 条超过重试次数，需排查")
         if backlog.get("stalled"):
             issues.append("部分群消息积压超过两个最长处理周期")
+        pipeline_switches = state.get("analysis_pipelines") or {}
+        upstream_state = state.get("upstream") or {}
+        upstream_failed = upstream_state.get("failed", (upstream_state.get("status") or {}).get("failed", 0))
+        if pipeline_switches.get("upstream", True) and (upstream_state.get("error") or upstream_failed):
+            issues.append(f"上游筛选有 {upstream_failed} 条处理失败并保留重试")
         review = state.get("review") or state.get("scan") or {}
         pending = (review.get("queue") or {}).get("pending", 0)
         if state.get("review_adapter") not in (None, "available"):
@@ -726,6 +746,9 @@ class WebRuntime:
         return recovered
 
     def review_pending(self, enqueue_candidates=False, limit=MAX_BATCH):
+        if not self._pipeline_enabled("downstream_enabled", default=True):
+            return {"enqueued": 0, "reviewed": 0, "queue": {"pending": 0},
+                    "leads_queued": 0, "review_error": None, "review_adapter": "disabled"}
         conn = review_round.connect(str(self.config.database))
         queue = ReviewQueue(self.config.database)
         try:
@@ -813,6 +836,8 @@ class WebRuntime:
             if control.scans_paused():
                 return {"paused": True, "stored": 0, "groups": 0, "queue": {"pending": 0},
                         "review_adapter": "not_run_paused"}
+            downstream_enabled = self._pipeline_enabled("downstream_enabled", default=True)
+            upstream_enabled = self._pipeline_enabled("upstream_enabled", default=True)
         finally:
             control.close()
         try:
@@ -829,7 +854,8 @@ class WebRuntime:
         try:
             inserted = store.insert_messages(items)
             stored = max(inserted, sum(int(r.get("messages") or 0) for r in report if r.get("status") == "ok"))
-            pending = store.pending_batch(MAX_BATCH) if process else []
+            group_filter = self._pipeline_groups("downstream") if downstream_enabled else set()
+            pending = store.pending_batch(MAX_BATCH, group_filter) if process and downstream_enabled else []
             if pending and not callable(self.jev):
                 raise RuntimeError("JEV is not configured")
             for item in pending:
@@ -853,9 +879,77 @@ class WebRuntime:
                   "failed_groups": sum(1 for row in report if row.get("status") == "failed"),
                   "batch_size": len(pending),
                   "jev_errors": sum(1 for row in results if row.get("error"))}
-        if process:
+        if process and upstream_enabled:
+            result["upstream"] = self.process_upstream_batch()
+        if process and downstream_enabled:
             result.update(self.review_pending(enqueue_candidates=True, limit=review_limit))
         return result
+
+    def _pipeline_enabled(self, key, *, default):
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            row = store.db.execute("SELECT value FROM runtime_control WHERE key=?", (key,)).fetchone()
+            return str(row[0]).casefold() in {"1", "true", "yes", "on"} if row else bool(default)
+        finally:
+            store.close()
+
+    def _pipeline_groups(self, lane):
+        path = self.config.data / "analysis-pipelines.json"
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        values = settings.get(lane) if isinstance(settings, dict) else None
+        if values is None:
+            return None
+        if not isinstance(values, list) or any(not isinstance(value, (str, int)) for value in values):
+            raise ValueError(f"{lane} group filter must be an array of Telegram peer IDs/handles")
+        return {str(value).lstrip("@").casefold() for value in values}
+
+    def _set_pipeline_enabled(self, key, enabled):
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP",
+                             (key, "1" if enabled else "0"))
+            store.db.commit()
+        finally:
+            store.close()
+
+    def process_upstream_batch(self, limit=MAX_BATCH):
+        pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
+                                                       threshold=self.config.threshold,
+                                                       allowed_groups=self._pipeline_groups("upstream"))
+        try:
+            review = getattr(self.adapter, "review_upstream", None)
+            if not callable(review):
+                def review(_candidate):
+                    raise RuntimeError("configured review model has no upstream review method")
+            operator_notes = pipeline.process_operator_notes(review=review, limit=min(limit, 5))
+            items = pipeline.pull_shared_messages(limit)
+            if not items:
+                return {"screened": 0, "reviewed": 0, "failed": 0, "queued": 0,
+                        "status": pipeline.status(), "operator_notes": operator_notes}
+            def classify(item):
+                return jev_classify.classify_upstream(
+                    observer.redact_public_text(item.get("sender") or "public-group participant"),
+                    observer.redact_public_text(item["text"]),
+                    [observer.redact_public_text(value) for value in
+                     item.get("context_before", []) + item.get("context_after", [])])
+            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit)
+            result["operator_notes"] = operator_notes
+            return result
+        finally:
+            pipeline.close()
+
+    def upstream_status(self):
+        pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
+                                                       threshold=self.config.threshold,
+                                                       allowed_groups=self._pipeline_groups("upstream"))
+        try:
+            return pipeline.status()
+        finally:
+            pipeline.close()
 
     def health_summary(self) -> str:
         health = self.health
@@ -871,7 +965,18 @@ class WebRuntime:
             lines.append(f"待初筛 {health['pending_jev']} 条，待复核 {health['pending_review']} 条。")
         return "\n".join(lines)
 
-    def report(self):
+    def upstream_report(self):
+        pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
+                                                       threshold=self.config.threshold,
+                                                       allowed_groups=self._pipeline_groups("upstream"))
+        try:
+            return commands.REPORT_PART_SEPARATOR.join(upstream_pipeline._split_report(pipeline.report()))
+        finally:
+            pipeline.close()
+
+    def report(self, upstream=False):
+        if upstream:
+            return self.upstream_report()
         candidates = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=200,
                                              confirmed_buyers=True, threshold=self.config.threshold)
         rows = []
@@ -1199,6 +1304,34 @@ class WebRuntime:
         original_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(text or "")).strip()
         command_text = commands.sanitize_command(original_text)
         text = original_text[:20000]
+        if original_text.startswith("上游补充"):
+            first = store.record_incoming(commands.ALLOWED_PEER, message_id, "upstream_note", True,
+                                          "operator supplied upstream note", original_text)
+            if not first:
+                return {"allowed": True, "first_time": False, "intent": "upstream_note",
+                        "chat_eligible": False, "reply": "这条补充已处理过，没有重复入队。"}
+            match = re.fullmatch(r"上游补充\s+(@?[A-Za-z0-9_]{4,32}|\d{5,20})\s+([\s\S]{1,18000})", original_text)
+            if not match:
+                reply = "请按格式发：上游补充 <对方 Telegram 数字 ID> <转发内容或补充信息>。找不到或无法唯一对应账号时，我会先请你确认。"
+            else:
+                target, note = match.groups()
+                user_verified = bool(re.search(r"(?:我|我们).{0,12}(?:测试过|实测过|验证过)", note))
+                pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
+                                                               threshold=self.config.threshold)
+                try:
+                    queued = pipeline.queue_operator_note(message_id, target, note, user_verified=user_verified)
+                finally:
+                    pipeline.close()
+                if queued["queued"]:
+                    reply = ("已收到并排入上游档案更新。未明确写“我测试过/实测过/验证过”的内容按未验证信息保存。"
+                             "我不会把它当成用户实测结论。")
+                elif queued["reason"] == "already_queued":
+                    reply = "这条补充已排队，没有重复保存。"
+                else:
+                    reply = "我没能将 ID 唯一匹配到已有上游线索。请先发“查上游”，再用其中的数字 ID 重发；我不会猜账号。"
+            store.finish(commands.ALLOWED_PEER, message_id, "incoming", "handled")
+            return {"allowed": True, "first_time": True, "intent": "upstream_note",
+                    "chat_eligible": False, "reply": reply}
         for pattern in STORE_SECRET_PATTERNS[:6]:
             text = pattern.sub("[credential]", text)
         memory_reply = self._handle_memory_message(command_text, store)
@@ -1207,15 +1340,22 @@ class WebRuntime:
             return {"allowed": True, "first_time": first, "intent": "memory", "chat_eligible": False,
                     "reply": memory_reply}
         folder_reply = self._folder_command(command_text, message_id, store)
+        intent = commands.parse(command_text)
+        report = self.upstream_report if intent.kind == "upstream_targets" else self.report
         result = (commands.handle(command_text, commands.ALLOWED_PEER, message_id,
-                                  str(self.config.database), False, store, report=self.report)
+                                  str(self.config.database), False, store, report=report)
                   if folder_reply is None else
                   {"allowed": True, "first_time": store.record_incoming(
                       commands.ALLOWED_PEER, message_id, commands.parse(command_text).kind,
                       True, "folder selection", command_text), "intent": commands.parse(command_text).kind,
                    "reply": folder_reply})
         if result.get("first_time") and result.get("intent") == "status":
-            result["reply"] = self.health_summary() + "\n\n" + result["reply"]
+            upstream = self.upstream_status()
+            upstream_enabled = self._pipeline_enabled("upstream_enabled", default=True)
+            downstream_enabled = self._pipeline_enabled("downstream_enabled", default=True)
+            pipeline_status = (f"分析管线：上游{'开启' if upstream_enabled else '关闭'}（待筛 {upstream['pending']} / "
+                              f"账号 {upstream['profiles']}），下游{'开启' if downstream_enabled else '关闭'}。")
+            result["reply"] = self.health_summary() + "\n" + pipeline_status + "\n\n" + result["reply"]
         if (folder_reply is None and result.get("first_time")
                 and result.get("chat_eligible") is True):
             question = original_text
@@ -1251,7 +1391,13 @@ class WebRuntime:
                 store.db.execute("UPDATE pending_instructions SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='queued'", (ident,))
                 store.db.commit()
                 try:
-                    if intent == "pause_scan":
+                    if intent in {"enable_upstream", "disable_upstream", "enable_downstream", "disable_downstream"}:
+                        key = "upstream_enabled" if "upstream" in intent else "downstream_enabled"
+                        enabled = intent.startswith("enable_")
+                        self._set_pipeline_enabled(key, enabled)
+                        lane = "上游供货筛选" if "upstream" in intent else "下游采购筛选"
+                        result = f"已{'开启' if enabled else '关闭'}{lane}。共享群采集继续运行；另一条分析管线不受影响。"
+                    elif intent == "pause_scan":
                         store.set_scans_paused(True)
                         self.stop_watch()
                         paused = True
@@ -1284,7 +1430,7 @@ class WebRuntime:
                             result = (f"本轮初筛 {data['batch_size']} 条，复核完成 {data['reviewed']} 条，"
                                       f"待复核 {data['queue']['pending']} 条。\n\n" + self.report())
                     else:
-                        result = self.report()
+                        result = self.report(upstream=intent == "upstream_targets")
                     commands.queue_reply(store, f"{mid}:result", result, outbox=str(self.config.outbox))
                     store.db.execute("UPDATE pending_instructions SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (ident,))
                 except Exception as exc:
@@ -1470,9 +1616,9 @@ class WebRuntime:
             # {意图：指令回执和本轮新复核的线索即时发送；旧版批量队列不自动回放。}
             rows = list(box.db.execute(
                 "SELECT group_peer,message_id FROM private_notification_outbox "
-                "WHERE destination=? AND group_peer IN (?,?) AND status='pending' "
+                "WHERE destination=? AND group_peer IN (?,?,?) AND status='pending' "
                 "ORDER BY created_at,rowid LIMIT 20",
-                (commands.DESTINATION, commands.REPLY_SCOPE, LIVE_LEAD_SCOPE)))
+                (commands.DESTINATION, commands.REPLY_SCOPE, LIVE_LEAD_SCOPE, commands.UPSTREAM_SCOPE)))
             if rows:
                 with self.telegram_access():
                     for row in rows:
@@ -1847,6 +1993,8 @@ def run(config, adapter=None):
                         state["review"] = result
                         state["review_adapter"] = result["review_adapter"]
                         state.pop("scan_error", None)
+                        if runtime._pipeline_enabled("upstream_enabled", default=True):
+                            state["upstream"] = runtime.process_upstream_batch(limit=REVIEW_SLICE)
                 except Exception as exc:
                     state["scan_error"] = type(exc).__name__
                     if getattr(runtime, "watcher", None) is None:
@@ -1854,6 +2002,14 @@ def run(config, adapter=None):
                         state["watch_start_error"] = str(exc) if isinstance(exc, gotd_collector.TgCliProtocolError) else type(exc).__name__
             if time.monotonic() >= next_health and hasattr(runtime, "monitor_health"):
                 next_health = time.monotonic() + POLL_SECONDS
+                state["analysis_pipelines"] = {
+                    "downstream": runtime._pipeline_enabled("downstream_enabled", default=True),
+                    "upstream": runtime._pipeline_enabled("upstream_enabled", default=True)}
+                if state["analysis_pipelines"]["upstream"]:
+                    try:
+                        state["upstream"] = runtime.upstream_status()
+                    except Exception as exc:
+                        state["upstream"] = {"error": type(exc).__name__}
                 with runtime._watch_status_lock:
                     state["watch_groups"] = dict(runtime.watch_status)
                 watcher = getattr(runtime, "watcher", None)

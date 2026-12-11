@@ -29,6 +29,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.unseen([a, b])), 0)
         self.assertEqual(len(self.store.unseen([self.message(sender="44")])), 1)
 
+    def test_pending_batch_can_be_limited_by_case_insensitive_peer_alias(self):
+        self.store.insert_messages([self.message(group="GroupA", mid="31"),
+                                    self.message(group="groupb", mid="32")])
+        rows = self.store.pending_batch(50, {"@groupa"})
+        self.assertEqual([row["group_peer"] for row in rows], ["GroupA"])
+        self.assertEqual(self.store.pending_batch(50, set()), [])
+
     def test_health_counts_consecutive_failures_and_recovers(self):
         self.store.upsert_group("-1", handle="@public", status="timeout", success=False)
         self.store.upsert_group("-1", handle="@public", status="peer_mismatch", success=False)
