@@ -10,6 +10,7 @@
 - [ADR-0002：旧 DSH 复核提案](decisions/0002-model-review.md)：已被 ADR-0003 取代，保留为历史记录。
 - [ADR-0003：直接模型 API 复核](decisions/0003-direct-model-review-api.md)：首期实际模型复核方案。
 - [ADR-0004：持续运营私聊助手与记忆审批](decisions/0004-operator-chat-assistant.md)：共享复核模型、持久私聊队列、上下文压缩和用户确认记忆的设计。
+- [ADR-0005：筛选健康状态与异常提醒](decisions/0005-runtime-health-alerts.md)：区分正常无命中、部分/严重异常及恢复通知，并说明进程崩溃告警边界。
 
 ## 技术与部署资料
 

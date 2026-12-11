@@ -155,6 +155,19 @@ class GotdCollectorTests(unittest.TestCase):
         self.assertEqual([(m["id"], m["text"], m["from"]["id"]) for m in operator_messages],
                          [(7, "operator query", 11)])
 
+    def test_rejected_event_clears_after_next_valid_group_message(self):
+        from gotd_collector import GotdWatchService
+        class Stream:
+            stdout = io.StringIO(
+                '{"peer":{"type":"channel","id":1},"message":{"out":false,"text":"missing id"}}\n'
+                '{"peer":{"type":"channel","id":1},"message":{"id":2,"out":false,"text":"valid"}}\n')
+        statuses, items = [], []
+        service = GotdWatchService(None, {("channel", "1"): GroupSpec("g", "group")}, items.append,
+                                   on_status=lambda *args: statuses.append(args))
+        self.assertTrue(service._read_events(Stream()))
+        self.assertEqual([event[1] for event in statuses], ["event_rejected", "watching"])
+        self.assertEqual([item["message_id"] for item in items], ["2"])
+
     def test_one_shot_work_terminates_watch_before_getting_access(self):
         from gotd_collector import GotdWatchService
         calls = []

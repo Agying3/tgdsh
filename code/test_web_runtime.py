@@ -756,7 +756,97 @@ class WebRuntimeTests(unittest.TestCase):
             self.assertFalse(second.acquire())
             self.assertTrue(wr.status(self.config)["running"])
         finally: first.release()
-        self.assertFalse(wr.status(self.config)["running"])
+        stopped = wr.status(self.config)
+        self.assertFalse(stopped["running"])
+        self.assertEqual(stopped["health"]["state"], "stopped")
+
+    def test_health_separates_empty_results_from_broken_pipeline(self):
+        healthy_no_hits = {
+            "operator_enabled": True, "operator_identity_ok": True, "watch_started": True,
+            "watch_groups": {"g1": {"status": "watching"}, "g2": {"status": "connecting"}},
+            "recovery": {"collector_error": None}, "review_adapter": "available",
+            "scan": {"batch_size": 20, "leads_queued": 0, "review_error": None,
+                     "queue": {"pending": 0}},
+        }
+        snapshot = self.runtime().assess_health(healthy_no_hits)
+        self.assertEqual(snapshot["state"], "healthy")
+        self.assertEqual(snapshot["result"], "no_target")
+        self.assertEqual(snapshot["issues"], [])
+        self.assertEqual(wr.WebRuntime.assess_health({**healthy_no_hits,
+                         "review": {"review_error": "unavailable", "queue": {"pending": 3}}})["state"],
+                         "degraded")
+        self.assertEqual(wr.WebRuntime.assess_health({**healthy_no_hits,
+                         "scan": {"collector_error": None, "batch_size": 1, "jev_errors": 1}})["state"],
+                         "degraded")
+        self.assertEqual(wr.WebRuntime.assess_health({**healthy_no_hits,
+                         "review_adapter": "unavailable_unconfigured_or_unverified"})["state"], "degraded")
+        rejected = {**healthy_no_hits,
+                    "watch_groups": {"g1": {"status": "event_rejected"}, "g2": {"status": "watching"}}}
+        rejected_health = wr.WebRuntime.assess_health(rejected)
+        self.assertEqual(rejected_health["state"], "degraded")
+        self.assertTrue(any("无法解析" in issue for issue in rejected_health["issues"]))
+
+        broken = {**healthy_no_hits, "operator_identity_ok": False,
+                  "operator_identity_error": "verified operator chat not found"}
+        snapshot = self.runtime().assess_health(broken)
+        self.assertEqual(snapshot["state"], "unhealthy")
+        self.assertNotEqual(snapshot["result"], "no_target")
+        self.assertTrue(snapshot["issues"])
+
+    def test_health_groups_partial_and_total_failure_severity(self):
+        runtime = self.runtime()
+        base = {"operator_enabled": True, "operator_identity_ok": True, "watch_started": True,
+                "watch_groups": {"g1": {"status": "disconnected"},
+                                 "g2": {"status": "watching"}}}
+        self.assertEqual(runtime.assess_health(base)["state"], "degraded")
+        base["watch_groups"]["g2"] = {"status": "unavailable"}
+        self.assertEqual(runtime.assess_health(base)["state"], "unhealthy")
+
+    def test_reopened_quiet_group_listener_clears_previous_disconnect(self):
+        runtime = self.runtime()
+        runtime._watch_status("g1", "disconnected", "exit_1")
+        self.assertTrue(runtime.watch_status["g1"]["failed"])
+        runtime._watch_status("g1", "connecting", None)
+        self.assertFalse(runtime.watch_status["g1"]["failed"])
+        state = {"operator_enabled": True, "operator_identity_ok": True, "watch_started": True,
+                 "watch_groups": {"g1": runtime.watch_status["g1"]},
+                 "recovery": {"groups": 1, "collector_error": None}, "review_adapter": "available"}
+        self.assertEqual(runtime.assess_health(state)["state"], "healthy")
+
+    def test_health_alerts_only_on_stable_outage_and_recovery(self):
+        runtime = self.runtime()
+        state = {"operator_enabled": True, "operator_identity_ok": False,
+                 "operator_identity_error": "Telegram login required", "watch_started": True,
+                 "watch_groups": {"g1": {"status": "watching"}},
+                 "recovery": {"groups": 1, "collector_error": None}}
+        runtime.monitor_health(state, now=1000)
+        runtime.monitor_health(state, now=1059)
+        box = NotificationOutbox(str(self.config.outbox))
+        try:
+            self.assertEqual(box.db.execute("SELECT COUNT(*) FROM private_notification_outbox").fetchone()[0], 0)
+        finally:
+            box.close()
+        runtime.monitor_health(state, now=1061)
+        runtime.monitor_health(state, now=1100)
+        box = NotificationOutbox(str(self.config.outbox))
+        try:
+            rows = box.db.execute("SELECT destination,group_peer,message_id FROM private_notification_outbox").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["destination"], commands.DESTINATION)
+            self.assertEqual(rows[0]["group_peer"], commands.REPLY_SCOPE)
+            self.assertTrue(rows[0]["message_id"].startswith("health:issue:"))
+        finally:
+            box.close()
+        state["operator_identity_ok"] = True
+        state["operator_identity_error"] = None
+        runtime.monitor_health(state, now=1101)
+        box = NotificationOutbox(str(self.config.outbox))
+        try:
+            rows = box.db.execute("SELECT message_id,payload FROM private_notification_outbox ORDER BY rowid").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("已恢复", rows[1]["payload"])
+        finally:
+            box.close()
 
     def test_paused_state_survives_prepare_restart(self):
         runtime = self.runtime()

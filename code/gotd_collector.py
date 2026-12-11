@@ -331,6 +331,7 @@ class GotdWatchService:
 
     def _read_events(self, proc):
         seen = False
+        rejected_peers = set()
         for line in proc.stdout:
             for event in parse_jsonl(line):
                 peer = event.get("peer")
@@ -340,6 +341,10 @@ class GotdWatchService:
                 has_text = bool(str(message.get("text") or "").strip())
                 has_media = bool(message.get("media") or message.get("document") or message.get("photo"))
                 if message.get("out") is not False or not (has_text or has_media):
+                    continue
+                # The first version analyzes text only; media-only messages are
+                # intentionally outside the pipeline, not malformed events.
+                if not has_text:
                     continue
                 if self.operator_id and peer.get("type") == "user" and str(peer.get("id")) == self.operator_id:
                     self.on_operator_activity()
@@ -352,10 +357,15 @@ class GotdWatchService:
                     item = normalize_message(message, group)
                 except TgCliProtocolError as exc:
                     self.on_status(group.peer, "event_rejected", str(exc))
+                    rejected_peers.add(peer_key(peer))
                     continue
                 if not seen:
-                    self._status("watching")
+                    self.on_status(group.peer, "watching", None)
                     seen = True
+                    rejected_peers.discard(peer_key(peer))
+                elif peer_key(peer) in rejected_peers:
+                    self.on_status(group.peer, "watching", None)
+                    rejected_peers.discard(peer_key(peer))
                 self.on_message(item)
         return seen
 

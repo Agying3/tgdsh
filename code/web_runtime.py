@@ -42,6 +42,8 @@ OPERATOR_CHAT_RETRY_SECONDS = 60
 OPERATOR_CHAT_ALERT_SECONDS = 60 * 60
 CONVERSATION_CONTEXT_CHARS = 1_000_000
 PROACTIVE_CHECK_SECONDS = 15 * 60
+HEALTH_ALERT_DELAY_SECONDS = 60
+HEALTH_STALE_SECONDS = 15 * 60
 MAX_BATCH = 50
 REVIEW_SLICE = 5
 LIVE_LEAD_SCOPE = "__lead_live__"
@@ -277,7 +279,18 @@ def status(config):
         store = commands.CommandStore(str(config.audit))
         try: paused = store.scans_paused()
         finally: store.close()
-    return {**details, "running": running, "scans_paused": paused,
+    health = details.get("health") or {"state": "starting", "issues": []}
+    if not running:
+        health = {"state": "stopped", "issues": ["运行进程未运行"]}
+    else:
+        try:
+            stale_heartbeat = (details.get("heartbeat_at") is not None and
+                               time.time() - float(details["heartbeat_at"]) > HEALTH_STALE_SECONDS)
+        except (TypeError, ValueError):
+            stale_heartbeat = True
+        if stale_heartbeat:
+            health = {"state": "stale", "issues": ["运行状态超过 15 分钟未更新，当前筛选情况待查"]}
+    return {**details, "health": health, "running": running, "scans_paused": paused,
             "collection_status": "paused" if paused else "active",
             "operator_enabled": commands.entry_enabled(config.data / "command-entry.enabled"),
             "stop_requested": running and config.stop.exists()}
@@ -285,7 +298,7 @@ def status(config):
 
 def write_status(config, **values):
     tmp = config.status_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps({**values, "heartbeat_at": time.time()}, ensure_ascii=False), encoding="utf-8")
     tmp.replace(config.status_file)
 
 
@@ -396,6 +409,7 @@ class WebRuntime:
         self._operator_events: list[dict] = []
         self._operator_events_lock = threading.Lock()
         self.next_proactive_check = time.monotonic() + PROACTIVE_CHECK_SECONDS
+        self.health = {"state": "starting", "issues": [], "result": "starting"}
 
     def _watch_store(self):
         store = getattr(self._watch_local, "store", None)
@@ -484,12 +498,166 @@ class WebRuntime:
 
     def _watch_status(self, peer, status, error):
         with self._watch_status_lock:
-            self.watch_status[str(peer)] = {"status": status, "error": error}
+            failed = status in {"disconnected", "unavailable"}
+            if status == "event_rejected":
+                failed = True
+            elif status in {"watching", "connecting"}:
+                # A freshly opened watch process can be quiet indefinitely when
+                # the group has no messages; opening it clears the prior failure.
+                failed = False
+            self.watch_status[str(peer)] = {"status": status, "error": error, "failed": failed,
+                                            "changed_at": time.monotonic()}
+
+    @staticmethod
+    def assess_health(state: dict) -> dict:
+        """Summarize pipeline health; zero leads is healthy when work completed."""
+        issues = []
+        if state.get("scans_paused"):
+            return {"state": "paused", "issues": [], "pending_review": 0,
+                    "latest_batch": 0, "latest_leads": 0}
+        critical = False
+        if state.get("operator_enabled") and state.get("operator_identity_ok") is False:
+            critical = True
+            issues.append("运营 Telegram 账号核验失败，私聊收发和告警投递可能不可用")
+        if state.get("poll_error"):
+            issues.append("运营私聊处理异常")
+        if state.get("watch_started") is False:
+            issues.append("群实时监听未启动")
+            critical = True
+        if state.get("watch_worker_alive") is False and state.get("watch_started") is True:
+            issues.append("群监听工作线程已退出")
+            critical = True
+        watch_groups = state.get("watch_groups") or {}
+        if isinstance(watch_groups, dict) and watch_groups:
+            def group_is_bad(item):
+                status = item.get("status")
+                if item.get("failed") or status in {"disconnected", "unavailable", "event_rejected"}:
+                    return True
+                return False
+            bad = [peer for peer, item in watch_groups.items() if group_is_bad(item)]
+            if bad:
+                issues.append(f"群实时监听异常：{len(bad)}/{len(watch_groups)} 个群")
+                critical = critical or len(bad) == len(watch_groups)
+            rejected = sum(1 for item in watch_groups.values() if item.get("status") == "event_rejected")
+            if rejected:
+                issues.append(f"{rejected} 个群出现无法解析的新消息，相关消息可能未进入筛选")
+        recovery = state.get("recovery") or {}
+        if recovery.get("collector_error"):
+            issues.append("Telegram 历史补读失败")
+            critical = critical or recovery["collector_error"] == "all_groups_failed"
+        elif recovery.get("failed_groups"):
+            issues.append(f"{recovery['failed_groups']} 个群补读失败")
+        if state.get("scan_error"):
+            issues.append("群消息筛选流程异常")
+        latest_scan = state.get("scan") or {}
+        if isinstance(latest_scan, dict) and latest_scan.get("jev_errors"):
+            issues.append(f"JEV 初筛失败，{int(latest_scan['jev_errors'])} 条消息已保留待重试")
+        backlog = state.get("jev_backlog") or {}
+        pending_jev = backlog.get("pending", 0)
+        if backlog.get("retrying"):
+            issues.append(f"JEV 初筛失败，{backlog['retrying']} 条待重试")
+        if backlog.get("exhausted"):
+            issues.append(f"JEV 有 {backlog['exhausted']} 条超过重试次数，需排查")
+        if backlog.get("stalled"):
+            issues.append("部分群消息积压超过两个最长处理周期")
+        review = state.get("review") or state.get("scan") or {}
+        pending = (review.get("queue") or {}).get("pending", 0)
+        if state.get("review_adapter") not in (None, "available"):
+            issues.append("模型复核未就绪，JEV 命中的消息无法完成复核")
+        elif review.get("review_error"):
+            issues.append("模型复核暂不可用或返回异常")
+        latest = state.get("scan") or {}
+        latest_batch = int(latest.get("batch_size") or 0)
+        starting = not state.get("watch_started") or not (recovery or watch_groups)
+        severity = "unhealthy" if critical else ("degraded" if issues else ("starting" if starting else "healthy"))
+        latest_leads = int(latest.get("leads_queued") or 0)
+        if issues:
+            result = "incomplete"
+        elif starting:
+            result = "starting"
+        elif pending_jev or pending:
+            result = "processing"
+        elif latest_batch:
+            result = "target_found" if latest_leads else "no_target"
+        else:
+            result = "waiting_for_messages"
+        return {"state": severity, "issues": issues, "pending_review": pending,
+                "pending_jev": pending_jev, "latest_batch": latest_batch, "result": result}
+
+    def monitor_health(self, state: dict, *, now: float | None = None) -> dict:
+        """Persist health transitions and queue one operator alert per outage/recovery."""
+        now = time.time() if now is None else float(now)
+        backlog = self._jev_backlog()
+        state["jev_backlog"] = backlog
+        snapshot = self.assess_health(state)
+        self.health = state["health"] = snapshot
+        if snapshot["state"] in {"paused", "starting"}:
+            return snapshot
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            def get(key, default=""):
+                row = store.db.execute("SELECT value FROM runtime_control WHERE key=?", (key,)).fetchone()
+                return str(row[0]) if row else default
+
+            previous = get("health_last_state", "starting")
+            issue_since = get("health_issue_since", "")
+            episode = get("health_episode", "")
+            alerted = get("health_alerted", "0") == "1"
+            current = snapshot["state"]
+            if current in {"degraded", "unhealthy"}:
+                if previous not in {"degraded", "unhealthy"}:
+                    issue_since = str(now)
+                    episode = str(int(now * 1000))
+                    alerted = False
+                if not alerted and issue_since and now - float(issue_since) >= HEALTH_ALERT_DELAY_SECONDS:
+                    details = "；".join(snapshot["issues"])
+                    message = (f"⚠️ 筛选运行{('严重异常' if current == 'unhealthy' else '部分异常')}：{details}。"
+                               f"这段时间的筛选结果可能不完整。待初筛 {snapshot['pending_jev']} 条，"
+                               f"待复核 {snapshot['pending_review']} 条。")
+                    self._queue_health_notice(f"health:issue:{episode}", message)
+                    alerted = True
+            elif current == "healthy" and previous in {"degraded", "unhealthy"}:
+                if alerted:
+                    self._queue_health_notice(
+                        f"health:recovered:{episode}",
+                        f"✅ 筛选链路已恢复。当前群监听和处理状态正常；待复核 {snapshot['pending_review']} 条。")
+                issue_since, episode, alerted = "", "", False
+            for key, value in (("health_last_state", current), ("health_issue_since", issue_since),
+                               ("health_episode", episode), ("health_alerted", "1" if alerted else "0")):
+                store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
+                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP",
+                                 (key, value))
+            store.db.commit()
+        finally:
+            store.close()
+        return snapshot
+
+    def _queue_health_notice(self, key: str, message: str) -> None:
+        box = NotificationOutbox(self.config.outbox)
+        try:
+            box.enqueue(commands.DESTINATION, commands.REPLY_SCOPE, key, message)
+        finally:
+            box.close()
+
+    def _jev_backlog(self) -> dict:
+        from contextlib import closing
+        with closing(sqlite3.connect(str(self.config.database), timeout=5)) as conn:
+            row = conn.execute("""SELECT COUNT(*) AS pending,
+                SUM(CASE WHEN retry_count>0 AND dead_letter=0 THEN 1 ELSE 0 END) AS retrying,
+                SUM(CASE WHEN dead_letter=1 THEN 1 ELSE 0 END) AS exhausted,
+                MAX(CASE WHEN dead_letter=0 THEN
+                    (julianday('now')-julianday(collected_at))*86400.0 END) AS oldest_age
+                FROM messages WHERE processed=0""").fetchone()
+        pending, retrying, exhausted, oldest = row
+        return {"pending": pending - (exhausted or 0), "retrying": retrying or 0,
+                "exhausted": exhausted or 0, "stalled": (oldest or 0) > 2 * self.config.interval}
 
     def start_watch(self):
         groups = gotd_collector.load_groups(self.config.groups)
         if not groups:
             raise RuntimeError("no enabled groups configured")
+        with self._watch_status_lock:
+            self.watch_status.clear()
         self.enabled_group_peers = {group.peer for group in groups}
         watcher = self.gotd.watch_service(groups, self.persist_watch_event,
                                           on_status=self._watch_status, on_thread_exit=self.close_watch_store,
@@ -682,10 +850,26 @@ class WebRuntime:
         finally:
             store.close()
         result = {"stored": stored, "groups": len(report), "collector_error": collector_error,
-                  "batch_size": len(pending)}
+                  "failed_groups": sum(1 for row in report if row.get("status") == "failed"),
+                  "batch_size": len(pending),
+                  "jev_errors": sum(1 for row in results if row.get("error"))}
         if process:
             result.update(self.review_pending(enqueue_candidates=True, limit=review_limit))
         return result
+
+    def health_summary(self) -> str:
+        health = self.health
+        label = {"healthy": "采集与筛选正常", "degraded": "部分环节异常，结果可能不完整",
+                 "unhealthy": "筛选链路严重异常，结果可能不完整", "paused": "群采集已暂停",
+                 "starting": "正在核验采集和筛选状态"}[health["state"]]
+        lines = [label + "。"]
+        if health["issues"]:
+            lines.append("；".join(health["issues"]) + "。")
+        if health.get("result") == "no_target":
+            lines.append("最近一轮筛完，暂无新目标。")
+        elif health.get("result") == "processing":
+            lines.append(f"待初筛 {health['pending_jev']} 条，待复核 {health['pending_review']} 条。")
+        return "\n".join(lines)
 
     def report(self):
         candidates = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=200,
@@ -701,9 +885,15 @@ class WebRuntime:
             if len(rows) == commands.MAX_ITEMS:
                 break
         if not rows:
-            return "当前没有确认符合条件的求购线索。"
+            message = "当前没有确认符合条件的求购线索。"
+            if self.health["state"] in {"degraded", "unhealthy", "paused"} or self.health.get("result") == "processing":
+                message += "\n" + self.health_summary()
+            return message
         names = {str(row["group_peer"]): row["group_name"] for row in rows if row.get("group_name")}
-        return commands.render_targets(rows, live_names=names, label="确认求购")
+        message = commands.render_targets(rows, live_names=names, label="确认求购")
+        if self.health["state"] in {"degraded", "unhealthy", "paused"}:
+            message += "\n" + self.health_summary()
+        return message
 
     def _operator_project_context(self, question: str, store: commands.CommandStore) -> dict:
         context = {}
@@ -1024,6 +1214,8 @@ class WebRuntime:
                       commands.ALLOWED_PEER, message_id, commands.parse(command_text).kind,
                       True, "folder selection", command_text), "intent": commands.parse(command_text).kind,
                    "reply": folder_reply})
+        if result.get("first_time") and result.get("intent") == "status":
+            result["reply"] = self.health_summary() + "\n\n" + result["reply"]
         if (folder_reply is None and result.get("first_time")
                 and result.get("chat_eligible") is True):
             question = original_text
@@ -1599,6 +1791,7 @@ def run(config, adapter=None):
         next_watch = next_poll
         runtime.next_operator_recovery = next_poll
         next_review = time.monotonic()
+        next_health = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered,
                  "review_adapter": "available" if getattr(getattr(runtime, "adapter", None), "available", False)
                  else "unavailable_unconfigured_or_unverified"}
@@ -1644,6 +1837,7 @@ def run(config, adapter=None):
                     delay = runtime.batch_delay()
                     if delay is not None and delay <= 0:
                         state["scan"] = runtime.scan(collect_history=False, review_limit=REVIEW_SLICE)
+                        state["review"] = state["scan"]
                         state["review_adapter"] = state["scan"].get("review_adapter", state["review_adapter"])
                         next_review = time.monotonic() + REVIEW_RETRY_SECONDS
                         state.pop("scan_error", None)
@@ -1652,12 +1846,26 @@ def run(config, adapter=None):
                         result = runtime.review_pending(enqueue_candidates=True, limit=REVIEW_SLICE)
                         state["review"] = result
                         state["review_adapter"] = result["review_adapter"]
-                    state["watch_groups"] = dict(runtime.watch_status)
+                        state.pop("scan_error", None)
                 except Exception as exc:
                     state["scan_error"] = type(exc).__name__
                     if getattr(runtime, "watcher", None) is None:
                         state["watch_started"] = False
                         state["watch_start_error"] = str(exc) if isinstance(exc, gotd_collector.TgCliProtocolError) else type(exc).__name__
+            if time.monotonic() >= next_health and hasattr(runtime, "monitor_health"):
+                next_health = time.monotonic() + POLL_SECONDS
+                with runtime._watch_status_lock:
+                    state["watch_groups"] = dict(runtime.watch_status)
+                watcher = getattr(runtime, "watcher", None)
+                if state.get("watch_started") is True and watcher is not None:
+                    thread = getattr(watcher, "thread", None)
+                    state["watch_worker_alive"] = bool(thread and thread.is_alive())
+                try:
+                    runtime.monitor_health(state)
+                    state.pop("health_monitor_error", None)
+                except Exception as exc:
+                    state["health_monitor_error"] = type(exc).__name__
+                write_status(config, **state)
             timeout = min(1.0, max(0.01, next_poll - time.monotonic()))
             if chat_delay is not None:
                 timeout = min(timeout, max(0.01, chat_delay))
