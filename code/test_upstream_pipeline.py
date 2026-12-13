@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 import sqlite3
 import tempfile
@@ -14,25 +15,24 @@ from upstream_pipeline import UpstreamPipeline, _format_card, _split_report, _va
 class UpstreamPipelineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.db_path = self.root / "messages.sqlite3"
         self.outbox_path = self.root / "outbox.sqlite3"
         store = TelegramStore(self.db_path)
+        now = dt.datetime.now(dt.timezone.utc)
         store.upsert_group("g1", handle="@resgroup", group_name="资源群")
         store.insert_messages([
             {"group_peer": "g1", "group_name": "资源群", "message_id": str(mid),
-             "sender_peer": "88", "sender": "@vendor", "time": "2026-12-11T10:00:00+08:00",
+             "sender_peer": "88", "sender": "@vendor", "time": (now - dt.timedelta(minutes=1)).isoformat(),
              "text": "CCmax 中转现签，不复用签名，单模型 2400 RPM", "source_file": "test"}
             for mid in range(1, 45)
         ])
         store.insert_messages([{"group_peer": "g1", "group_name": "资源群", "message_id": "45",
                                 "sender_peer": "88", "sender": "@vendor",
-                                "time": "2026-12-11T10:01:00+08:00", "text": "提供 CCmax 中转，单模型 2400 RPM",
+                                "time": now.isoformat(), "text": "提供 CCmax 中转，单模型 2400 RPM",
                                 "source_file": "test"}])
         store.close()
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def test_shared_messages_have_independent_durable_queue_and_group_context(self):
         pipeline = UpstreamPipeline(self.db_path, self.outbox_path)
@@ -102,7 +102,7 @@ class UpstreamPipelineTests(unittest.TestCase):
 
     def test_uses_message_time_for_seven_day_window_and_group_handle_for_links(self):
         conn = sqlite3.connect(self.db_path)
-        conn.execute("UPDATE messages SET message_time='2026-01-01T10:00:00+08:00' WHERE message_id='45'")
+        conn.execute("UPDATE messages SET message_time=datetime('now','-8 days') WHERE message_id='45'")
         conn.commit()
         conn.close()
         pipeline = UpstreamPipeline(self.db_path, self.outbox_path, allowed_groups={"resgroup"})
@@ -115,6 +115,32 @@ class UpstreamPipelineTests(unittest.TestCase):
             self.assertIn("https://t.me/resgroup/", card)
         finally:
             pipeline.close()
+
+    def test_unix_seconds_use_message_age_and_prioritize_recent_posts(self):
+        pipeline = UpstreamPipeline(self.db_path, self.outbox_path)
+        self.addCleanup(pipeline.close)
+        pipeline.db.execute("UPDATE messages SET message_time=strftime('%s','now','-8 days') WHERE message_id='45'")
+        pipeline.db.execute("UPDATE messages SET message_time=strftime('%s','now') WHERE message_id='2'")
+        pipeline.db.commit()
+        self.assertEqual(pipeline.pull_shared_messages(1)[0]["message_id"], "2")
+        self.assertEqual(len(pipeline.pull_shared_messages()), 44)
+
+    def test_old_review_failures_leave_room_for_new_messages_and_do_not_refresh_score_time(self):
+        pipeline = UpstreamPipeline(self.db_path, self.outbox_path)
+        self.addCleanup(pipeline.close)
+        old = pipeline.pull_shared_messages(5)
+        def unavailable(_item):
+            raise TimeoutError('provider unavailable')
+        pipeline.process_batch(old, classify=lambda _: 0.9, review=unavailable)
+        pipeline.db.execute("UPDATE upstream_review_queue SET updated_at=datetime('now','-2 minutes'), "
+                            "screened_at=datetime('now','-2 days')")
+        pipeline.db.commit()
+        new = pipeline.pull_shared_messages(5)
+        result = pipeline.process_batch(new, classify=lambda _: 0.1, review=unavailable, limit=5)
+        self.assertEqual(result['failed'], 1)
+        self.assertEqual(result['status']['screened'], 4)
+        self.assertEqual(result['status']['screened_24h'], 4)
+        self.assertEqual(result['status']['pending'], 6)
 
     def test_supplier_upgrade_after_negative_review_is_reported(self):
         pipeline = UpstreamPipeline(self.db_path, self.outbox_path)

@@ -20,7 +20,7 @@ from telegram_store import TelegramStore
 
 def item(mid, score_group="-123", sender="55"):
     return {"group_peer": score_group, "message_id": str(mid), "sender_peer": sender,
-            "sender": "buyer", "time": "2026-12-07T10:00:00+08:00",
+            "sender": "buyer", "time": dt.datetime.now(dt.timezone.utc).isoformat(),
             "text": f"采购 CCMax {mid}", "context": [], "mentions": [], "source_file": "fake"}
 
 
@@ -43,6 +43,9 @@ def fake_jev(items, workers, store):
 
 class WebRuntimeTests(unittest.TestCase):
     def setUp(self):
+        screening = patch.object(wr.jev_classify, "classify_upstream", return_value=0.1)
+        screening.start()
+        self.addCleanup(screening.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.config = wr.Config(self.root, self.root / "groups.json")
@@ -54,6 +57,8 @@ class WebRuntimeTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def runtime(self, items=(), adapter=None, poll=None, flush=None, collector=None):
+        # 指令套件单独运行；每个临时运行器不重复嵌套执行整套指令测试。
+        (self.root / "command-entry.enabled").touch()
         runtime = wr.WebRuntime(self.config, collector=collector or (lambda cfg: (list(items), [])),
                                 jev=fake_jev, adapter=adapter or self.adapter, poll=poll, flush=flush or (lambda *a, **k: []))
         runtime.prepare()
@@ -604,7 +609,8 @@ class WebRuntimeTests(unittest.TestCase):
         runtime.next_proactive_check = time.monotonic() + 1000
         try:
             night = dt.datetime(2026, 12, 11, 23, 30, tzinfo=commands.CST)
-            result = runtime.process_proactive_chat(now=night)
+            with patch.object(commands, "_now", return_value=night.strftime("%Y-%m-%d %H:%M:%S%z")):
+                result = runtime.process_proactive_chat(now=night)
             self.assertTrue(result["queued_for_morning"])
             self.assertEqual(len(store.proactive_suggestions("proposed")), 1)
 
@@ -851,6 +857,55 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(result["failed"], 1)
         self.assertEqual(result["status"]["pending"], 1)
         self.assertEqual(result["status"]["failed"], 1)
+
+    def test_upstream_retry_without_new_messages_and_operator_progress(self):
+        runtime = self.runtime([item(513)])
+        runtime.scan(process=False)
+        with patch.object(wr.jev_classify, "classify_upstream", return_value=0.9):
+            self.assertEqual(runtime.process_upstream_batch()["failed"], 1)
+        db = sqlite3.connect(self.config.database)
+        db.execute("UPDATE upstream_review_queue SET updated_at=datetime('now','-2 minutes')")
+        db.commit()
+        db.close()
+        runtime.adapter.review_upstream = lambda x: {"decision": "pending", "relation": "unclear",
+            "reason": "待确认", "evidence": x["text"]}
+        self.assertEqual(runtime.process_upstream_batch()["reviewed"], 1)
+        store = commands.CommandStore(str(self.config.audit))
+        try:
+            reply = runtime.route_operator_message("你也能找上游吗？", "9001", store)["reply"]
+            for value in ("查上游", "初筛 1 条", "复核 1 条", "待判断 1 人"):
+                self.assertIn(value, reply)
+            self.assertEqual(commands.parse("如何关闭上游？").kind, "unrelated")
+            self.assertEqual(commands.parse("开启上游").kind, "enable_upstream")
+            with patch.object(wr, "public_web_search", side_effect=AssertionError("local only")):
+                context = runtime._operator_project_context("你现在找到上游了吗", store)
+            self.assertEqual(context["runtime_status"]["upstream_queue"]["observing"], 1)
+            self.assertFalse(context["runtime_status"]["upstream_loaded"])
+        finally:
+            store.close()
+
+    def test_upstream_worker_uses_selected_groups_while_downstream_disabled(self):
+        runtime = self.runtime([item(521), item(522, "-456")])
+        self.config.groups.write_text('[{"peer":"-123"}]', encoding="utf-8")
+        runtime._set_pipeline_enabled("downstream_enabled", False)
+        runtime.scan(process=False)
+        self.assertEqual(runtime.process_upstream_batch(scheduled=True)["screened"], 0)
+        db = sqlite3.connect(self.config.database)
+        db.execute("UPDATE messages SET collected_at=datetime('now','-3 minutes')")
+        db.commit()
+        db.close()
+        self.assertIsNone(runtime.batch_delay())
+        runtime.start_upstream_worker()
+        try:
+            for _ in range(100):
+                if runtime.upstream_status()["screened_24h"]:
+                    break
+                time.sleep(0.03)
+            self.assertEqual(runtime.upstream_status()["screened_24h"], 1)
+        finally:
+            runtime._upstream_stop.set()
+            runtime._upstream_thread.join(3)
+        self.assertFalse(runtime._upstream_thread.is_alive())
 
     def test_health_alerts_only_on_stable_outage_and_recovery(self):
         runtime = self.runtime()

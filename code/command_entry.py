@@ -167,6 +167,11 @@ def parse(text: str) -> Intent:
     if RESEND_TARGETS.match(body):
         return Intent("targets", body)
     low = body.lower().replace(" ", "")
+    if re.fullmatch(r"(?:你|机器人)?(?:现在|目前)?(?:也|还)?(?:能不能|会不会|可不可以|可以|能|会|有在|在|正在)(?:帮我)?(?:找|筛选|查找|搜寻)(?:ccmax)?上游(?:吗|么|嘛|呢|啊)?[？?。!！]*", low):
+        return Intent("status", body)
+    if re.search(r"(?:开启|启动|关闭|停止)[上下]游", low) and not re.fullmatch(
+            r"(?:请|帮我|请帮我)?(?:开启|启动|关闭|停止)[上下]游(?:筛选|分析)?[。!！]*", low):
+        return Intent("unrelated", body)
     for kind, phrases in INTENT_RULES:
         for phrase in phrases:
             if phrase.lower().replace(" ", "") in low:

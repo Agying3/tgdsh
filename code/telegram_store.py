@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (group_peer, message_id, sender_peer)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_time ON messages(message_time);
+CREATE INDEX IF NOT EXISTS idx_messages_context ON messages(group_peer, CAST(message_id AS INTEGER));
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_peer);
 CREATE TABLE IF NOT EXISTS scan_runs (
     run_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,7 +213,10 @@ class TelegramStore:
         post_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(sender_posts)")}
         if "sender" not in post_columns:
             self.conn.execute("ALTER TABLE sender_posts ADD COLUMN sender TEXT NOT NULL DEFAULT ''")
-        self._scrub_legacy_text()
+        # 旧数据只在迁移时脱敏；每批重写整库会长时间阻塞实时采集和上游入队。
+        self.conn.execute("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY)")
+        if self.conn.execute("INSERT OR IGNORE INTO store_migrations VALUES('scrub_legacy_text_v1')").rowcount:
+            self._scrub_legacy_text()
         self.conn.commit()
 
     def _scrub_legacy_text(self) -> None:

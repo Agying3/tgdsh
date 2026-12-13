@@ -305,6 +305,7 @@ def status(config):
         if stale_heartbeat:
             health = {"state": "stale", "issues": ["运行状态超过 15 分钟未更新，当前筛选情况待查"]}
     return {**details, "health": health, "analysis_pipelines": pipelines,
+            "upstream_loaded": bool(running and details.get("upstream_loaded") and health["state"] != "stale"),
             "upstream_queue": upstream_state, "running": running, "scans_paused": paused,
             "collection_status": "paused" if paused else "active",
             "operator_enabled": commands.entry_enabled(config.data / "command-entry.enabled"),
@@ -415,6 +416,9 @@ class WebRuntime:
         self.operator_enabled = False
         self.operator_verified = False
         self.activity = threading.Event()
+        self._upstream_thread = None
+        self._upstream_stop = threading.Event()
+        self._upstream_error = None
         self.operator_activity = threading.Event()
         self.watch_status: dict[str, dict[str, str | None]] = {}
         self._watch_status_lock = threading.Lock()
@@ -578,11 +582,13 @@ class WebRuntime:
         pipeline_switches = state.get("analysis_pipelines") or {}
         upstream_state = state.get("upstream") or {}
         upstream_failed = upstream_state.get("failed", (upstream_state.get("status") or {}).get("failed", 0))
-        if pipeline_switches.get("upstream", True) and (upstream_state.get("error") or upstream_failed):
+        if pipeline_switches.get("upstream", True) and (upstream_state.get("error") or state.get("upstream_loaded") is False):
+            issues.append("上游筛选进程异常，当前结果可能不完整")
+        elif pipeline_switches.get("upstream", True) and upstream_failed:
             issues.append(f"上游筛选有 {upstream_failed} 条处理失败并保留重试")
         review = state.get("review") or state.get("scan") or {}
         pending = (review.get("queue") or {}).get("pending", 0)
-        if state.get("review_adapter") not in (None, "available"):
+        if state.get("review_adapter") not in (None, "available", "disabled"):
             issues.append("模型复核未就绪，JEV 命中的消息无法完成复核")
         elif review.get("review_error"):
             issues.append("模型复核暂不可用或返回异常")
@@ -607,7 +613,7 @@ class WebRuntime:
     def monitor_health(self, state: dict, *, now: float | None = None) -> dict:
         """Persist health transitions and queue one operator alert per outage/recovery."""
         now = time.time() if now is None else float(now)
-        backlog = self._jev_backlog()
+        backlog = self._jev_backlog() if state.get("analysis_pipelines", {}).get("downstream", True) else {}
         state["jev_backlog"] = backlog
         snapshot = self.assess_health(state)
         self.health = state["health"] = snapshot
@@ -700,6 +706,8 @@ class WebRuntime:
 
     def batch_delay(self):
         """Return seconds until a quiet/max-wait trigger, using the durable queue."""
+        if not self._pipeline_enabled("downstream_enabled", default=True):
+            return None
         conn = sqlite3.connect(str(self.config.database), timeout=5)
         try:
             row = conn.execute("""SELECT
@@ -879,9 +887,9 @@ class WebRuntime:
                   "failed_groups": sum(1 for row in report if row.get("status") == "failed"),
                   "batch_size": len(pending),
                   "jev_errors": sum(1 for row in results if row.get("error"))}
-        if process and upstream_enabled:
+        if process and upstream_enabled and self._upstream_thread is None:
             result["upstream"] = self.process_upstream_batch()
-        if process and downstream_enabled:
+        if process:
             result.update(self.review_pending(enqueue_candidates=True, limit=review_limit))
         return result
 
@@ -897,10 +905,14 @@ class WebRuntime:
         path = self.config.data / "analysis-pipelines.json"
         try:
             settings = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        values = settings.get(lane) if isinstance(settings, dict) else None
+        except FileNotFoundError:
+            settings = {}
+        if not isinstance(settings, dict):
+            raise ValueError("invalid analysis-pipelines configuration")
+        values = settings.get(lane)
         if values is None:
+            if lane == "upstream" and (self.config.groups.is_file() or self.collector is _default_collect):
+                return {g.peer for g in gotd_collector.load_groups(self.config.groups)}
             return None
         if not isinstance(values, list) or any(not isinstance(value, (str, int)) for value in values):
             raise ValueError(f"{lane} group filter must be an array of Telegram peer IDs/handles")
@@ -916,7 +928,36 @@ class WebRuntime:
         finally:
             store.close()
 
-    def process_upstream_batch(self, limit=MAX_BATCH):
+    def start_upstream_worker(self):
+        # @ADR-0006：下游复核可能长时间等待模型，上游独占自己的调度线程，不能靠下游空闲才前进。
+        self._upstream_thread = threading.Thread(target=self._upstream_loop, name="upstream", daemon=True)
+        self._upstream_thread.start()
+
+    def _upstream_loop(self):
+        while not self._upstream_stop.is_set() and not self.config.stop.exists():
+            delay = 5
+            try:
+                control = commands.CommandStore(str(self.config.audit))
+                try:
+                    paused = control.scans_paused()
+                finally:
+                    control.close()
+                if not paused and self._pipeline_enabled("upstream_enabled", default=True):
+                    result = self.process_upstream_batch(limit=MAX_BATCH, scheduled=True)
+                    if result["queued"] or result["operator_notes"]["completed"]:
+                        self.operator_activity.set()
+                        self.activity.set()
+                    if result["screened"] > result["failed"]:
+                        delay = 0.5
+                    elif result["failed"]:
+                        delay = REVIEW_RETRY_SECONDS
+                self._upstream_error = None
+            except Exception as exc:
+                self._upstream_error = type(exc).__name__
+                delay = 15
+            self._upstream_stop.wait(delay)
+
+    def process_upstream_batch(self, limit=MAX_BATCH, *, scheduled=False):
         pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
                                                        threshold=self.config.threshold,
                                                        allowed_groups=self._pipeline_groups("upstream"))
@@ -926,17 +967,13 @@ class WebRuntime:
                 def review(_candidate):
                     raise RuntimeError("configured review model has no upstream review method")
             operator_notes = pipeline.process_operator_notes(review=review, limit=min(limit, 5))
-            items = pipeline.pull_shared_messages(limit)
-            if not items:
-                return {"screened": 0, "reviewed": 0, "failed": 0, "queued": 0,
-                        "status": pipeline.status(), "operator_notes": operator_notes}
+            items = pipeline.pull_shared_messages(limit, quiet=QUIET_SECONDS if scheduled else 0,
+                                                  max_wait=self.config.interval)
             def classify(item):
                 return jev_classify.classify_upstream(
                     observer.redact_public_text(item.get("sender") or "public-group participant"),
-                    observer.redact_public_text(item["text"]),
-                    [observer.redact_public_text(value) for value in
-                     item.get("context_before", []) + item.get("context_after", [])])
-            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit)
+                    observer.redact_public_text(item["text"]))
+            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit, workers=4)
             result["operator_notes"] = operator_notes
             return result
         finally:
@@ -965,11 +1002,27 @@ class WebRuntime:
             lines.append(f"待初筛 {health['pending_jev']} 条，待复核 {health['pending_review']} 条。")
         return "\n".join(lines)
 
+    def upstream_summary(self, counts):
+        enabled = self._pipeline_enabled("upstream_enabled", default=True)
+        control = commands.CommandStore(str(self.config.audit))
+        try:
+            paused = control.scans_paused()
+        finally:
+            control.close()
+        state = ("已关闭" if not enabled else "已暂停" if paused else "运行异常" if self._upstream_error
+                 else "运行中" if self._upstream_thread and self._upstream_thread.is_alive() else "已开启，尚未确认运行")
+        return (f"上游{state}。近 24 小时初筛 {counts['screened_24h']} 条，复核 {counts['reviewed_24h']} 条。"
+                f"累计明确供货 {counts['suppliers']} 人，待判断 {counts['observing']} 人。"
+                f"队列待处理 {counts['pending']} 条，其中失败待重试 {counts['failed']} 条。")
+
     def upstream_report(self):
         pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
                                                        threshold=self.config.threshold,
                                                        allowed_groups=self._pipeline_groups("upstream"))
         try:
+            counts = pipeline.status()
+            if not counts["profiles"]:
+                return "当前没有上游线索记录。\n" + self.upstream_summary(counts)
             return commands.REPORT_PART_SEPARATOR.join(upstream_pipeline._split_report(pipeline.report()))
         finally:
             pipeline.close()
@@ -1006,7 +1059,8 @@ class WebRuntime:
             runtime = status(self.config)
             context["runtime_status"] = {
                 key: runtime.get(key) for key in (
-                    "running", "scans_paused", "collection_status", "operator_enabled",
+                    "running", "scans_paused", "analysis_pipelines", "upstream_loaded", "upstream_queue",
+                    "health", "collection_status", "operator_enabled",
                     "watch_started", "watch_groups", "review_adapter", "scan_error", "poll_error",
                     "review", "scan", "last_event_at") if key in runtime
             }
@@ -1034,7 +1088,9 @@ class WebRuntime:
                     continue
                 snippets.append({"document": filename, "excerpt": text[:3500]})
             context["project_documents"] = snippets
-        if any(hint in lowered for hint in CURRENT_INFO_HINTS):
+        local_analysis = any(term in lowered for term in ("上游", "下游")) and any(
+            term in lowered for term in ("你", "机器人", "筛选", "找到", "运行", "在找", "进度", "线索"))
+        if not local_analysis and any(hint in lowered for hint in CURRENT_INFO_HINTS):
             try:
                 context["web_research"] = {
                     "verified": True, "checked_at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
@@ -1201,7 +1257,8 @@ class WebRuntime:
                                         for row in memories if row.get("status", "active") == "active"],
                  "conversation_summary": conversation_summary,
                  "local_date": time.strftime("%Y-%m-%d")}
-        facts.update(self._operator_project_context(question, store))
+        context = self._operator_project_context(question, store)
+        facts = {"runtime_status": context.pop("runtime_status", {}), **facts, **context}
         attachment_text = "\n".join(
             f"附件 {item.get('name','')}：\n{item.get('content','')}"
             for item in attachments if item.get("kind") == "text")
@@ -1351,11 +1408,10 @@ class WebRuntime:
                    "reply": folder_reply})
         if result.get("first_time") and result.get("intent") == "status":
             upstream = self.upstream_status()
-            upstream_enabled = self._pipeline_enabled("upstream_enabled", default=True)
             downstream_enabled = self._pipeline_enabled("downstream_enabled", default=True)
-            pipeline_status = (f"分析管线：上游{'开启' if upstream_enabled else '关闭'}（待筛 {upstream['pending']} / "
-                              f"账号 {upstream['profiles']}），下游{'开启' if downstream_enabled else '关闭'}。")
-            result["reply"] = self.health_summary() + "\n" + pipeline_status + "\n\n" + result["reply"]
+            pipeline_status = ("我能找 CCmax 上游，发“查上游”看供货、代理和引荐线索。\n"
+                               + self.upstream_summary(upstream) + f"\n下游{'开启' if downstream_enabled else '关闭'}。")
+            result["reply"] = pipeline_status + "\n" + self.health_summary() + "\n\n" + result["reply"]
         if (folder_reply is None and result.get("first_time")
                 and result.get("chat_eligible") is True):
             question = original_text
@@ -1947,6 +2003,9 @@ def run(config, adapter=None):
             state["scans_paused"] = control.scans_paused()
         finally:
             control.close()
+        if hasattr(runtime, "start_upstream_worker"):
+            runtime.start_upstream_worker()
+            state["upstream_loaded"] = runtime._upstream_thread.is_alive()
         write_status(config, **state)
         operator_activity = getattr(runtime, "operator_activity", None)
         while not config.stop.exists():
@@ -1993,8 +2052,6 @@ def run(config, adapter=None):
                         state["review"] = result
                         state["review_adapter"] = result["review_adapter"]
                         state.pop("scan_error", None)
-                        if runtime._pipeline_enabled("upstream_enabled", default=True):
-                            state["upstream"] = runtime.process_upstream_batch(limit=REVIEW_SLICE)
                 except Exception as exc:
                     state["scan_error"] = type(exc).__name__
                     if getattr(runtime, "watcher", None) is None:
@@ -2005,9 +2062,12 @@ def run(config, adapter=None):
                 state["analysis_pipelines"] = {
                     "downstream": runtime._pipeline_enabled("downstream_enabled", default=True),
                     "upstream": runtime._pipeline_enabled("upstream_enabled", default=True)}
+                state["upstream_loaded"] = bool(runtime._upstream_thread and runtime._upstream_thread.is_alive())
                 if state["analysis_pipelines"]["upstream"]:
                     try:
                         state["upstream"] = runtime.upstream_status()
+                        if runtime._upstream_error:
+                            state["upstream"]["error"] = runtime._upstream_error
                     except Exception as exc:
                         state["upstream"] = {"error": type(exc).__name__}
                 with runtime._watch_status_lock:
@@ -2035,6 +2095,9 @@ def run(config, adapter=None):
             runtime.activity.clear()
             runtime.activity.wait(timeout)
     finally:
+        if getattr(runtime, "_upstream_thread", None) is not None:
+            runtime._upstream_stop.set()
+            runtime._upstream_thread.join()
         try:
             runtime.stop_watch()
         except Exception:

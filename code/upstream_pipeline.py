@@ -1,6 +1,8 @@
 """Independent, read-only CCmax supplier discovery over the shared message store."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import hashlib
 import html
@@ -26,7 +28,7 @@ FIELD_LABELS = {"zero_injection": "0 注入", "signature_reuse": "签名复用",
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS upstream_review_queue (
  group_peer TEXT NOT NULL, message_id TEXT NOT NULL, sender_peer TEXT NOT NULL,
- score REAL, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+ score REAL, screened_at TEXT, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
  CHECK(status IN ('pending','screened','reviewed')),
  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -95,6 +97,8 @@ def _validate(verdict, item):
         raise ValueError("upstream verdict needs a reason and evidence")
     sources = [str(item.get("text") or ""), *(str(x) for x in item.get("context_before", [])),
                *(str(x) for x in item.get("context_after", []))]
+    if decision == "supplier":
+        sources = sources[:1]
     if not any(evidence in source for source in sources):
         raise ValueError("upstream evidence is not a literal group excerpt")
     details = verdict.get("details") or {}
@@ -191,7 +195,7 @@ def _format_card(profile, items, changed_fields=None):
         body.extend("已提到：" + line for line in detail_lines)
     rpm = profile.get("details", {}).get("rpm", {})
     rpm_value = str(rpm.get("value") or "") if isinstance(rpm, dict) else ""
-    rpm_numbers = [int(value) for value in re.findall(r"\d[\d,]*", rpm_value)]
+    rpm_numbers = [int(value.replace(",", "")) for value in re.findall(r"\d[\d,]*", rpm_value)]
     if rpm_numbers and max(rpm_numbers) >= 2000:
         body.append("⭐ 重点：对方自述单渠道/单模型 RPM 达到 2000 以上。")
     if any(row.get("source_kind") == "user_verified" for row in items):
@@ -234,6 +238,12 @@ class UpstreamPipeline:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=10000")
         self.db.executescript(SCHEMA)
+        if not any(row[1] == 'screened_at' for row in self.db.execute('PRAGMA table_info(upstream_review_queue)')):
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                if not any(row[1] == 'screened_at' for row in self.db.execute('PRAGMA table_info(upstream_review_queue)')):
+                    self.db.execute('ALTER TABLE upstream_review_queue ADD COLUMN screened_at TEXT')
+                    self.db.execute('UPDATE upstream_review_queue SET screened_at=updated_at WHERE score IS NOT NULL')
 
     def close(self):
         self.db.close()
@@ -244,6 +254,12 @@ class UpstreamPipeline:
         counts.update({row["status"]: row["n"] for row in rows})
         counts["profiles"] = self.db.execute("SELECT COUNT(*) FROM upstream_profiles").fetchone()[0]
         counts["failed"] = self.db.execute("SELECT COUNT(*) FROM upstream_review_queue WHERE status='pending' AND last_error<>''").fetchone()[0]
+        counts["suppliers"] = self.db.execute("SELECT COUNT(*) FROM upstream_profiles WHERE decision='supplier'").fetchone()[0]
+        counts["observing"] = counts["profiles"] - counts["suppliers"]
+        counts["screened_24h"], counts["reviewed_24h"] = self.db.execute("""
+            SELECT COUNT(CASE WHEN screened_at>=datetime('now','-1 day') THEN 1 END),
+                   COUNT(CASE WHEN status='reviewed' AND updated_at>=datetime('now','-1 day') THEN 1 END)
+            FROM upstream_review_queue""").fetchone()
         return counts
 
     def report(self, decision=None, limit=30):
@@ -266,7 +282,7 @@ class UpstreamPipeline:
             peer = profile["sender_peer"]
             reports = self.db.execute("""SELECT r.reason,r.evidence,q.payload_json FROM upstream_reviews r
                 JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
-                WHERE r.sender_peer=? ORDER BY r.reviewed_at DESC LIMIT 10""", (peer,)).fetchall()
+                WHERE r.sender_peer=? AND r.decision!='not_supplier' ORDER BY r.reviewed_at DESC LIMIT 10""", (peer,)).fetchall()
             items = []
             for hit in reports:
                 payload = json.loads(hit["payload_json"])
@@ -285,46 +301,66 @@ class UpstreamPipeline:
                 output.append(_format_card(profile, items))
         return "\n\n".join(output)
 
-    def process_batch(self, items, *, classify, review, limit=50):
+    def process_batch(self, items, *, classify, review, limit=50, workers=1):
         """Persist first, retry failures later, and enqueue only evidence-backed cards."""
         for raw in items:
             if not str(raw.get("text") or "").strip():
                 continue
             item = dict(raw)
             item["sender_peer"] = _key(item)[2]
-            before, after = adjacent_messages(self.db, item["group_peer"], item["message_id"])
-            item.setdefault("context_before", before)
-            item.setdefault("context_after", after)
             key = _key(item)
             self.db.execute("INSERT OR IGNORE INTO upstream_review_queue(group_peer,message_id,sender_peer,payload_json) VALUES(?,?,?,?)",
                             (*key, json.dumps(sanitize_record(item), ensure_ascii=False)))
         self.db.commit()
-        rows = self.db.execute("SELECT * FROM upstream_review_queue WHERE status='pending' "
-                               "AND (last_error='' OR updated_at<=datetime('now','-60 seconds')) "
-                               "ORDER BY created_at LIMIT ?",
-                               (int(limit),)).fetchall()
+        scope, params = self._scope("q.group_peer", "g.handle")
+        # @ADR-0006：反复失败的旧消息不能占满整批，同时给到期重试留出位置。
+        limit = max(0, int(limit))
+        pending = ("SELECT q.* FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) "
+                   "WHERE q.status='pending' " + scope)
+        fresh = self.db.execute(pending + " AND q.last_error='' ORDER BY q.created_at,q.rowid LIMIT ?",
+                                (*params, limit)).fetchall()
+        retry_limit = max(limit - len(fresh), limit // 5)
+        retries = self.db.execute(pending + " AND q.last_error<>'' AND q.updated_at<=datetime('now','-60 seconds') "
+                                  "ORDER BY q.updated_at,q.rowid LIMIT ?", (*params, retry_limit)).fetchall()
+        rows = retries + fresh[:limit - len(retries)]
         completed = []
         failed = 0
-        for row in rows:
+
+        # @ADR-0006：联网时不占共享库写锁；并行请求只返回结果，按消息顺序串行保存档案。
+        def evaluate(row):
             item = json.loads(row["payload_json"])
-            key = (row["group_peer"], row["message_id"], row["sender_peer"])
+            score = row["score"]
             try:
-                self.db.execute("UPDATE upstream_review_queue SET attempts=attempts+1,updated_at=CURRENT_TIMESTAMP WHERE group_peer=? AND message_id=? AND sender_peer=?", key)
-                score = row["score"]
                 if score is None:
                     score = _score(classify(item))
-                    self.db.execute("UPDATE upstream_review_queue SET score=?,updated_at=CURRENT_TIMESTAMP WHERE group_peer=? AND message_id=? AND sender_peer=?", (score, *key))
-                if score <= self.threshold:
-                    self.db.execute("UPDATE upstream_review_queue SET status='screened',last_error='' WHERE group_peer=? AND message_id=? AND sender_peer=?", key)
-                    continue
-                verdict = _validate(review(item), item)
-                changed, material_update = self._save_review(key, item, verdict)
-                completed.append((key[2], item, verdict, changed, material_update))
+                verdict = None
+                if score > self.threshold:
+                    if not item.get("context_before") and not item.get("context_after"):
+                        # 仅复核时读取邻近消息，不为每条闲聊重复保存 40 条上下文。
+                        with closing(sqlite3.connect(self.db_path, timeout=10)) as reader:
+                            before, after = adjacent_messages(reader, item["group_peer"], item["message_id"])
+                        item.update(context_before=sanitize_record(before), context_after=sanitize_record(after))
+                    verdict = _validate(review(item), item)
+                return item, score, verdict, ""
             except Exception as exc:
-                failed += 1
-                self.db.execute("UPDATE upstream_review_queue SET last_error=?,updated_at=CURRENT_TIMESTAMP WHERE group_peer=? AND message_id=? AND sender_peer=?",
-                                (strip_credentials(f"{type(exc).__name__}: {exc}")[:500], *key))
-        self.db.commit()
+                return item, score, None, strip_credentials(f"{type(exc).__name__}: {exc}")[:500]
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(evaluate, rows))
+        with self.db:
+            for row, (item, score, verdict, error) in zip(rows, outcomes):
+                key = (row["group_peer"], row["message_id"], row["sender_peer"])
+                self.db.execute("UPDATE upstream_review_queue SET attempts=attempts+1,score=?,last_error=?,"
+                                "screened_at=CASE WHEN ? IS NOT NULL THEN COALESCE(screened_at,CURRENT_TIMESTAMP) END,"
+                                "updated_at=CURRENT_TIMESTAMP WHERE group_peer=? AND message_id=? AND sender_peer=?",
+                                (score, error, score, *key))
+                if error:
+                    failed += 1
+                elif verdict is None:
+                    self.db.execute("UPDATE upstream_review_queue SET status='screened' WHERE group_peer=? AND message_id=? AND sender_peer=?", key)
+                else:
+                    changed, material_update = self._save_review(key, item, verdict)
+                    completed.append((key[2], item, verdict, changed, material_update))
         try:
             queued = self._queue_reports(completed)
         except Exception as exc:
@@ -341,30 +377,37 @@ class UpstreamPipeline:
         return {"screened": len(rows), "reviewed": len(completed), "failed": failed,
                 "queued": queued, "status": self.status()}
 
-    def pull_shared_messages(self, limit=50):
-        sql = """SELECT m.group_peer,m.message_id,m.sender_peer,m.sender,m.message_time,
+    def _scope(self, peer, handle):
+        if self.allowed_groups is None:
+            return "", []
+        if not self.allowed_groups:
+            return " AND 0", []
+        slots = ",".join("?" for _ in self.allowed_groups)
+        return (f" AND (lower(ltrim({peer},'@')) IN ({slots}) OR lower(ltrim({handle},'@')) IN ({slots}))",
+                sorted(self.allowed_groups) * 2)
+
+    def pull_shared_messages(self, limit=50, *, quiet=0, max_wait=0):
+        scope, params = self._scope("m.group_peer", "g.handle")
+        # gotd 提供 Unix 秒，旧记录用 ISO；补读时间不能把过期消息变成新消息。
+        sql = """SELECT m.group_peer,m.message_id,m.sender_peer,m.sender,
+            COALESCE(datetime(m.message_time,'unixepoch'),datetime(m.message_time),datetime(m.collected_at)) AS sent_at,
+            (julianday('now')-julianday(m.collected_at))*86400 AS age,
             m.text,m.source_file,g.group_name,g.handle FROM messages m LEFT JOIN groups g USING(group_peer)
             LEFT JOIN upstream_review_queue q ON q.group_peer=m.group_peer AND q.message_id=m.message_id
-              AND q.sender_peer=COALESCE(NULLIF(m.sender_peer,''),'unknown:'||m.group_peer||':'||m.message_id)
-            WHERE q.message_id IS NULL AND m.text<>''
-              AND COALESCE(datetime(m.message_time),datetime(m.collected_at))>=datetime('now','-7 days')
-            """
-        params = []
-        if self.allowed_groups is not None:
-            if not self.allowed_groups:
+              AND q.sender_peer=CASE WHEN COALESCE(trim(m.sender_peer),'') IN ('','None','unknown')
+                THEN 'unknown:'||m.group_peer||':'||m.message_id ELSE trim(m.sender_peer) END
+            WHERE q.message_id IS NULL AND m.text<>'' AND sent_at>=datetime('now','-7 days')
+            """ + scope + " ORDER BY sent_at DESC, m.rowid DESC LIMIT ?"
+        rows = self.db.execute(sql, (*params, int(limit))).fetchall()
+        if quiet and rows and len(rows) < limit:
+            ages = [row["age"] or 0 for row in rows]
+            if min(ages) < quiet and max(ages) < max_wait:
                 return []
-            sql += " AND (lower(ltrim(m.group_peer,'@')) IN (" + ",".join("?" for _ in self.allowed_groups) + ")"
-            sql += " OR lower(ltrim(COALESCE(g.handle,''),'@')) IN (" + ",".join("?" for _ in self.allowed_groups) + "))"
-            params.extend(sorted(self.allowed_groups))
-            params.extend(sorted(self.allowed_groups))
-        sql += " ORDER BY datetime(m.message_time),m.group_peer,CAST(m.message_id AS INTEGER) LIMIT ?"
-        params.append(int(limit))
-        rows = self.db.execute(sql, params).fetchall()
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"],
                  "sender_peer": row["sender_peer"], "sender": row["sender"],
-                 "message_time": row["message_time"], "time": row["message_time"],
+                 "message_time": commands.beijing(row["sent_at"] + "+00:00"), "time": row["sent_at"] + "+00:00",
                  "group_name": row["group_name"] or row["group_peer"], "group_handle": row["handle"] or "", "text": row["text"],
-                 "source_file": row["source_file"]} for row in rows]
+                 "source_file": row["source_file"]} for row in reversed(rows)]
 
     def queue_operator_note(self, incoming_message_id, account, content, *, user_verified=False):
         account = str(account or "").strip().lstrip("@")
@@ -441,27 +484,30 @@ class UpstreamPipeline:
                 source_kind = item.get("source_kind") or "group_self_report"
                 sourced = {**entry, "group_peer": key[0], "group_name": item.get("group_name") or key[0],
                            "message_id": key[1], "time": now, "source_kind": source_kind}
-                changed[field] = sourced
-                current[field] = sourced
+                if now >= current.get(field, {}).get("time", ""):
+                    changed[field] = sourced
+                    current[field] = sourced
                 self.db.execute("INSERT INTO upstream_field_history(sender_peer,field,value,evidence,group_peer,group_name,message_id,message_time,source_kind) VALUES(?,?,?,?,?,?,?,?,?)",
                                 (key[2], field, entry["value"], entry["evidence"], key[0], item.get("group_name") or key[0], key[1], now,
                                  source_kind))
         decision = verdict["decision"] if verdict["decision"] != "not_supplier" else (old["decision"] if old else "not_supplier")
-        first = old["first_seen_at"] if old else now
+        older = bool(old and now < old["last_seen_at"])
+        first = min(old["first_seen_at"], now) if old else now
         self.db.execute("""INSERT INTO upstream_profiles(sender_peer,display_name,decision,relation,current_details_json,
             first_seen_at,last_seen_at,observe_until) VALUES(?,?,?,?,?,?,?,datetime('now','+7 days'))
             ON CONFLICT(sender_peer) DO UPDATE SET display_name=excluded.display_name,
             decision=CASE WHEN upstream_profiles.decision='supplier' AND excluded.decision='pending'
                           THEN upstream_profiles.decision ELSE excluded.decision END,
-            relation=CASE WHEN excluded.relation='unclear' THEN upstream_profiles.relation ELSE excluded.relation END,
-            current_details_json=excluded.current_details_json,last_seen_at=excluded.last_seen_at,
+            first_seen_at=excluded.first_seen_at,
+            relation=CASE WHEN excluded.last_seen_at < upstream_profiles.last_seen_at OR excluded.relation='unclear' THEN upstream_profiles.relation ELSE excluded.relation END,
+            current_details_json=excluded.current_details_json,last_seen_at=max(upstream_profiles.last_seen_at,excluded.last_seen_at),
             observe_until=datetime('now','+7 days'),updated_at=CURRENT_TIMESTAMP""",
             (key[2], strip_credentials(item.get("sender") or ""), decision, verdict["relation"],
              json.dumps(current, ensure_ascii=False), first, now))
         material_update = (old_review is None
                            or (old_review["decision"] != "supplier" and verdict["decision"] == "supplier")
                            or (verdict["relation"] != "unclear" and old_review["relation"] != verdict["relation"]))
-        return changed, material_update
+        return changed, material_update and (not older or (old["decision"] != "supplier" and decision == "supplier"))
 
     def _queue_reports(self, completed):
         by_sender = {}
