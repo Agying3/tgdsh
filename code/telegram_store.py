@@ -52,7 +52,18 @@ def sanitize_json_blob(raw: str, fallback):
         return json.dumps(strip_credentials(raw), ensure_ascii=False)
     return json.dumps(sanitize_record(value), ensure_ascii=False)
 
-SCHEMA = """
+# @ADR-0006：公开用户名只来自 Telegram 发送者元数据，和会送入模型的正文分开保存。
+SENDER_SCHEMA = """CREATE TABLE IF NOT EXISTS telegram_sender_names (
+    sender_peer TEXT PRIMARY KEY, username TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);"""
+
+
+def public_username(value):
+    name = str(value or "").strip().removeprefix("@")
+    return name if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", name) else ""
+
+
+SCHEMA = SENDER_SCHEMA + """
 PRAGMA journal_mode=DELETE;
 CREATE TABLE IF NOT EXISTS groups (
     group_peer TEXT PRIMARY KEY,
@@ -404,8 +415,11 @@ class TelegramStore:
         return count
 
     def is_contacted(self, sender_peer: str, display_name: str = "") -> bool:
-        keys = [str(sender_peer or "").strip(), str(display_name or "").strip()]
-        return any(key and self.conn.execute("SELECT 1 FROM contacts WHERE identity_key=?", (key,)).fetchone() for key in keys)
+        for key in (str(sender_peer or '').strip(), str(display_name or '').strip()):
+            row = key and self.conn.execute('SELECT status FROM contacts WHERE identity_key=?', (key,)).fetchone()
+            if row:
+                return row[0] == 'contacted'
+        return False
 
     def dead_letter_count(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM messages WHERE dead_letter=1 AND processed=0").fetchone()[0])
@@ -469,6 +483,12 @@ class TelegramStore:
     def insert_messages(self, messages: Iterable[dict]) -> int:
         count = 0
         for m in messages:
+            username = public_username(m.get("sender_username"))
+            peer = str(m.get("sender_peer") or "")
+            if peer.isdecimal() and username:
+                self.conn.execute("""INSERT INTO telegram_sender_names(sender_peer,username) VALUES (?,?)
+                    ON CONFLICT(sender_peer) DO UPDATE SET username=excluded.username,observed_at=CURRENT_TIMESTAMP
+                    WHERE username<>excluded.username""", (peer, username))
             safe_text = strip_credentials(m.get("text", ""))
             safe_context = [strip_credentials(value) for value in m.get("context", [])]
             cur = self.conn.execute("""INSERT OR IGNORE INTO messages(group_peer,message_id,sender_peer,sender,message_time,text,mentions_json,context_json,source_file,processed)

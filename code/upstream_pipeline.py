@@ -13,7 +13,7 @@ from pathlib import Path
 import command_entry as commands
 from review_notify import NotificationOutbox
 from review_round import adjacent_messages
-from telegram_store import sanitize_record, strip_credentials
+from telegram_store import SENDER_SCHEMA, public_username, sanitize_record, strip_credentials
 
 SCOPE = "__upstream__"
 DEFAULT_THRESHOLD = 0.50
@@ -157,63 +157,147 @@ def _contact_priority(profile):
     )
 
 
+def _safe(value, limit=100):
+    return html.escape(strip_credentials(value)[:limit])
+
+
+def _source_link(item):
+    handle = public_username(item.get("group_handle")) or public_username(item.get("group_peer"))
+    mid = str(item.get("message_id") or "")
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", handle) and mid.isdecimal():
+        return f"https://t.me/{handle}/{mid}"
+    return ""
+
+
+def _source_line(item):
+    stamp = item.get("message_time") or item.get("time") or ""
+    if not item.get("message_time") and stamp:
+        stamp = commands.beijing(stamp)
+    stamp = _safe(stamp or "时间未知", 64)
+    url = _source_link(item)
+    if url:
+        return f'🔗 <a href="{url}">打开原消息</a>　｜　{stamp}'
+    group = _safe(item.get("group_name") or "来源群未知", 100)
+    return f"来源 <code>{group}</code>　｜　{stamp}"
+
+
+def _priority_rpm(profile):
+    entry = profile.get("details", {}).get("rpm", {})
+    # @ADR-0006：重点标签需要单渠道、单模型的明确自述；并发数、总量和无范围 RPM 都不能代替。
+    text = str(entry.get("evidence") or entry.get("value") or "")
+    if not all(re.search(pattern, text, re.I) for pattern in (
+            r"单(?:个)?(?:渠道|通道)|每(?:个)?(?:渠道|通道)", r"单(?:个)?模型|每(?:个)?模型")):
+        return False
+    text = text.replace(",", "")
+    matches = re.findall(r"(?i)(\d+(?:\.\d+)?)\s*(k|万)?\s*RPM|RPM\s*[:：=≥]?\s*(\d+(?:\.\d+)?)\s*(k|万)?", text)
+    return any(float(a or c) * ({"k": 1000, "万": 10000}.get((b or d).lower(), 1)) >= 2000
+               for a, b, c, d in matches) and not re.search(r"低于|不足|不到|小于|少于|未到|<|≤|上限|最多|最高|最大|不高于|不大于|不超过|无法|不能|非单|不是|不支持|达不到|不满|合计|总计", text)
+
+
+def _quote(item):
+    evidence = str(item.get("evidence") or "")
+    text = str(item.get("text") or "")
+    # Context may belong to another speaker. Never present it as this person's own quote.
+    source = evidence if evidence and (not text or evidence in text) else text
+    needles = ("0注入", "0 注入", "零注入", "现签", "不复用", "不限客户端", "先用后付", "RPM", "自营", "价格", "CCmax")
+    windows = [source[max(0, pos - 6):max(0, pos - 6) + 40]
+               for word in needles if (pos := source.casefold().find(word.casefold())) >= 0]
+    quote = max(windows, key=lambda s: sum(word.casefold() in s.casefold() for word in needles), default=source[:40])
+    # Redaction is retained, but must never masquerade as literal original evidence.
+    if strip_credentials(quote) != quote or re.search(r"\[(?:credential|email|phone|telegram-[a-z]+)\]", quote):
+        return ""
+    return quote
+
+
+def _identity(profile, items):
+    display = _safe(profile.get("display_name") or "未知用户", 80)
+    username = public_username(profile.get("username"))
+    name = f'<a href="https://t.me/{username}">{display}</a>' if username else display
+    account = f"<code>@{username}</code>" if username else "无公开用户名"
+    groups = list(dict.fromkeys(_safe(row.get("group_name") or "来源群未知", 80) for row in items))
+    group_line = "、".join(f"<code>{group}</code>" for group in groups[:3])
+    if len(groups) > 3:
+        group_line += f" 等 {len(groups)} 个群"
+    return [f"👤 用户　{name}", f"🆔 账号　{account}", f"👥 群聊　{group_line}"]
+
+
+def _attribution(items):
+    kinds = {item.get("source_kind", "group_self_report") for item in items}
+    if kinds == {"user_verified"}:
+        return "用户明确表示已测试，仅所补充的项目按用户已验证记录。"
+    if "user_verified" in kinds:
+        return "含用户已验证的补充；其余为对方自述，尚未验证。"
+    if "operator_provided_unverified" in kinds:
+        return "用户提供的对方自述，尚未验证。"
+    return "群内自述，尚未验证。"
+
+
 def _format_card(profile, items, changed_fields=None):
-    peer = str(profile["sender_peer"])
-    display = html.escape(strip_credentials(profile.get("display_name") or "")[:80])
-    account = "@" + display.lstrip("@") if display.startswith("@") else ("ID " + html.escape(peer))
-    label = "确认供货线索" if profile["decision"] == "supplier" else "待判断上游"
-    why_text = "；".join(dict.fromkeys(strip_credentials(row["reason"])[:500] for row in items if row.get("reason"))) or "相关供货信息待核实"
-    why = html.escape(why_text[:350])
-    excerpts = [row for row in items if row.get("evidence")]
-    # Prefer one substantive excerpt; repeating every hit makes a card hard to scan.
-    excerpt = max(excerpts, key=lambda row: min(len(str(row.get("evidence") or "")), 240), default=None)
-    groups = []
-    for row in items:
-        group = html.escape(strip_credentials(row.get("group_name") or row.get("group_peer") or "未知群")[:120])
-        stamp = html.escape(strip_credentials(row.get("message_time") or "时间未知")[:64])
-        handle = str(row.get("group_handle") or "").lstrip("@").strip()
-        message_id = str(row.get("message_id") or "")
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", handle) and message_id.isdigit():
-            groups.append(f'<a href="https://t.me/{handle}/{message_id}"><code>{group}</code></a> · {stamp}')
-        else:
-            groups.append(f"<code>{group}</code> · {stamp}")
-    body = [f"{label}｜<code>{account}</code>", *["群：" + value for value in dict.fromkeys(groups)],
-            "原因：" + why]
-    if excerpt:
-        body.append("原话： “" + html.escape(strip_credentials(str(excerpt["evidence"]))[:240]) + "”")
-    detail_lines = []
-    source_details = profile.get("details", {}) if changed_fields is None else changed_fields
-    for field, entry in source_details.items():
-        if isinstance(entry, dict) and entry.get("value"):
-            detail = f"{FIELD_LABELS.get(field, field)}：{html.escape(strip_credentials(entry['value']))}"
-            if entry.get("group_name") or entry.get("time"):
-                origin = html.escape(strip_credentials(entry.get("group_name") or entry.get("group_peer") or "")[:120])
-                stamp = html.escape(strip_credentials(entry.get("time") or "")[:64])
-                detail += f"（{origin} {stamp}）"
-            detail_lines.append(detail)
-    if detail_lines:
-        body.extend("已提到：" + line for line in detail_lines)
-    rpm = profile.get("details", {}).get("rpm", {})
-    rpm_value = str(rpm.get("value") or "") if isinstance(rpm, dict) else ""
-    rpm_numbers = [int(value.replace(",", "")) for value in re.findall(r"\d[\d,]*", rpm_value)]
-    if rpm_numbers and max(rpm_numbers) >= 2000:
-        body.append("⭐ 重点：对方自述单渠道/单模型 RPM 达到 2000 以上。")
-    if any(row.get("source_kind") == "user_verified" for row in items):
-        body.append("运营者明确表示已测试；仅该项按用户验证记录。")
-    elif any(row.get("source_kind") == "operator_provided_unverified" for row in items):
-        body.append("补充信息由运营者提供，未注明已测试；按未验证自述记录。")
-    else:
-        body.append("来源为群内自述，尚未验证。")
+    items = items or [{}]
+    if changed_fields is not None:
+        if changed_fields:
+            sources = {(entry.get('group_peer'), entry.get('message_id')) for entry in changed_fields.values()}
+            items = [item for item in items if (item.get('group_peer'), str(item.get('message_id'))) in sources] or items
+        body = ["<b>🔵 上游更新</b>", "", *_identity(profile, items), "", "───────────────", ""]
+        for field, entry in changed_fields.items():
+            value = _safe(entry.get("value"), 100)
+            previous = entry.get("previous_value")
+            label = FIELD_LABELS.get(field, field)
+            if previous:
+                label += "变更"
+                if field == "price":
+                    # Compare only a single numeric value with matching units. Ambiguous prices stay a generic change.
+                    old_number = re.fullmatch(r"\s*(\d+(?:\.\d+)?)([^\d]*)", str(previous))
+                    new_number = re.fullmatch(r"\s*(\d+(?:\.\d+)?)([^\d]*)", str(entry["value"]))
+                    if old_number and new_number and old_number[2] == new_number[2] and float(new_number[1]) < float(old_number[1]):
+                        label = "价格下调"
+                body.append(f"<b>{label}</b>　{_safe(previous, 100)} → {value}")
+            else:
+                body.append(f"<b>新增条件</b>　{FIELD_LABELS.get(field, field)} · {value}")
+        if not changed_fields:
+            body.append("供货身份或关系有新证据，待核实。")
+            body.append(_safe(items[-1].get("reason") or "", 100))
+        body.extend(["", _attribution(items)])
+        sources = list(dict.fromkeys(_source_line(item) for item in items))
+        body.extend(sources[-3:])
+        return "\n".join(body)
+    supplier = profile["decision"] == "supplier"
+    title = "🟢 上游供货" if supplier else "🟡 潜在上游 · 待判断"
+    if supplier and _priority_rpm(profile):
+        title += " · 重点关注"
+    body = [f"<b>{title}</b>", "", *_identity(profile, items), "", "───────────────", ""]
+    details = profile.get("details", {})
+    highlights = [(field, entry) for field, entry in details.items() if field in (
+        "zero_injection", "signature_reuse", "client_limits", "rpm", "volume", "concurrency") and entry.get("value")]
+    highlights.sort(key=lambda pair: FIELDS.index(pair[0]))
+    if highlights:
+        body.append("<b>" + " · ".join(f"{FIELD_LABELS[field]} {_safe(entry['value'], 65)}" for field, entry in highlights[:4]) + "</b>")
+    other = [(field, entry) for field, entry in details.items() if field not in {f for f, _ in highlights[:4]} and entry.get("value")]
+    if other:
+        body.append(" · ".join(f"{FIELD_LABELS[field]} {_safe(entry['value'], 65)}" for field, entry in other[:3]))
+    reason = next((row.get("reason") for row in reversed(items) if row.get("reason")), "供货信息待核实")
+    body.extend([_safe(" ".join(str(reason).split()), 95), _attribution(items)])
+    selected = max(items, key=lambda row: (sum(word in str(row.get("evidence") or "") for word in ("现签", "注入", "RPM", "不复用", "先用后付")), str(row.get("time") or "")))
+    quote = _quote(selected)
+    if quote:
+        body.extend(["", "💬「" + html.escape(quote) + "」"])
+    body.extend(["", _source_line(selected)])
     return "\n".join(body)
 
 
 def _split_report(text, limit=3500):
+    from telegram_html import chunks
+    # Reserve the part number. Keep complete cards together, reopening HTML only on long cards.
+    limit -= 24
+    blocks = []
+    for section in re.split(r"\n\n(?=<b>[🟢🟡🔵])", str(text)):
+        blocks.extend([section] if len(section) <= limit else chunks(section, limit))
     parts, current = [], ""
-    for line in str(text).splitlines():
-        candidate = current + ("\n" if current else "") + line
+    for block in blocks:
+        candidate = current + ("\n\n" if current else "") + block
         if current and len(candidate) > limit:
             parts.append(current)
-            current = line
+            current = block
         else:
             current = candidate
     if current:
@@ -237,7 +321,7 @@ class UpstreamPipeline:
         self.db = sqlite3.connect(self.db_path, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=10000")
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + SENDER_SCHEMA)
         if not any(row[1] == 'screened_at' for row in self.db.execute('PRAGMA table_info(upstream_review_queue)')):
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
@@ -262,12 +346,19 @@ class UpstreamPipeline:
             FROM upstream_review_queue""").fetchone()
         return counts
 
-    def report(self, decision=None, limit=30):
+    def _username(self, peer):
+        row = self.db.execute("SELECT username FROM telegram_sender_names WHERE sender_peer=?", (peer,)).fetchone()
+        return public_username(row[0]) if row else ""
+
+    def report(self, decision=None, limit=30, sender_peer=None):
         sql = "SELECT * FROM upstream_profiles"
         params = []
         if decision:
             sql += " WHERE decision=?"
             params.append(decision)
+        if sender_peer is not None:
+            sql += " AND sender_peer=?" if decision else " WHERE sender_peer=?"
+            params.append(str(sender_peer))
         rows = self.db.execute(sql + " ORDER BY last_seen_at DESC", params).fetchall()
         if not rows:
             return "当前没有上游线索记录。"
@@ -276,6 +367,7 @@ class UpstreamPipeline:
         for row in rows:
             profile = dict(row)
             profile["details"] = json.loads(profile.pop("current_details_json") or "{}")
+            profile["username"] = self._username(profile["sender_peer"])
             profiles.append(profile)
         profiles.sort(key=_contact_priority, reverse=True)
         for profile in profiles[:int(limit)]:
@@ -308,6 +400,7 @@ class UpstreamPipeline:
                 continue
             item = dict(raw)
             item["sender_peer"] = _key(item)[2]
+            item["group_handle"] = public_username(item.get("group_handle"))
             key = _key(item)
             self.db.execute("INSERT OR IGNORE INTO upstream_review_queue(group_peer,message_id,sender_peer,payload_json) VALUES(?,?,?,?)",
                             (*key, json.dumps(sanitize_record(item), ensure_ascii=False)))
@@ -410,11 +503,23 @@ class UpstreamPipeline:
                  "source_file": row["source_file"]} for row in reversed(rows)]
 
     def queue_operator_note(self, incoming_message_id, account, content, *, user_verified=False):
-        account = str(account or "").strip().lstrip("@")
+        account = str(account or "").strip()
         if not account or not str(content or "").strip():
             return {"queued": False, "reason": "missing_account_or_content"}
-        matches = self.db.execute("SELECT sender_peer,display_name FROM upstream_profiles WHERE sender_peer=? OR lower(ltrim(display_name,'@'))=lower(?)",
-                                  (account, account)).fetchall()
+        if account.startswith('@'):
+            matches = self.db.execute('''SELECT sender_peer FROM upstream_profiles JOIN telegram_sender_names
+                USING(sender_peer) WHERE username=? COLLATE NOCASE''', (account[1:],)).fetchall()
+        elif account.isdecimal():
+            numbered = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='operator_people'").fetchone()
+            if numbered and len(account) <= 18 and (account.startswith('0') or len(account) < 5):
+                matches = self.db.execute('''SELECT sender_peer FROM upstream_profiles JOIN operator_people
+                    USING(sender_peer) WHERE number=?''', (int(account),)).fetchall()
+            else:
+                matches = self.db.execute('SELECT sender_peer FROM upstream_profiles WHERE sender_peer=?',
+                                          (account,)).fetchall()
+        else:
+            matches = self.db.execute('SELECT sender_peer FROM upstream_profiles WHERE display_name=? COLLATE NOCASE',
+                                      (account,)).fetchall()
         if len(matches) != 1:
             return {"queued": False, "reason": "account_not_found_or_ambiguous"}
         source_kind = "user_verified" if user_verified else "operator_provided_unverified"
@@ -485,7 +590,7 @@ class UpstreamPipeline:
                 sourced = {**entry, "group_peer": key[0], "group_name": item.get("group_name") or key[0],
                            "message_id": key[1], "time": now, "source_kind": source_kind}
                 if now >= current.get(field, {}).get("time", ""):
-                    changed[field] = sourced
+                    changed[field] = {**sourced, "previous_value": current.get(field, {}).get("value")}
                     current[field] = sourced
                 self.db.execute("INSERT INTO upstream_field_history(sender_peer,field,value,evidence,group_peer,group_name,message_id,message_time,source_kind) VALUES(?,?,?,?,?,?,?,?,?)",
                                 (key[2], field, entry["value"], entry["evidence"], key[0], item.get("group_name") or key[0], key[1], now,
@@ -516,11 +621,16 @@ class UpstreamPipeline:
                 continue
             profile_row = self.db.execute("SELECT * FROM upstream_profiles WHERE sender_peer=?", (peer,)).fetchone()
             profile = dict(profile_row)
+            profile["username"] = self._username(peer)
             profile["details"] = json.loads(profile.pop("current_details_json") or "{}")
             bucket = by_sender.setdefault(peer, {"profile": profile, "items": [], "changed": {}})
             bucket["profile"] = profile
             bucket["items"].append({**item, **verdict})
-            bucket["changed"].update(changed)
+            for field, entry in changed.items():
+                first_value = bucket["changed"].get(field, entry).get("previous_value")
+                bucket["changed"][field] = {**entry, "previous_value": first_value}
+                if first_value == entry.get("value"):
+                    del bucket["changed"][field]
             bucket["material_update"] = bucket.get("material_update", False) or material_update
         box = NotificationOutbox(self.outbox)
         queued = 0
@@ -533,7 +643,7 @@ class UpstreamPipeline:
                 old_card = self.db.execute("SELECT 1 FROM upstream_report_history WHERE sender_peer=? LIMIT 1", (peer,)).fetchone()
                 profile = data["profile"]
                 fields = data["changed"] if old_card else profile["details"]
-                payload = _format_card(profile, data["items"], changed_fields=fields)
+                payload = _format_card(profile, data["items"], changed_fields=fields if old_card else None)
                 if not old_card or fields or data.get("material_update"):
                     for index, part in enumerate(_split_report(payload), 1):
                         queued += int(box.enqueue(commands.DESTINATION, SCOPE, f"{key}:part:{index}", part))

@@ -151,6 +151,8 @@ def normalize_message(row: dict[str, Any], group: GroupSpec) -> dict[str, Any]:
         "group_peer": group.peer, "group_name": group.name,
         "message_id": str(message_id), "sender_peer": str(sender_peer),
         "sender": str(sender), "time": str(when),
+        "sender_username": str(row.get("sender_username") or sender_obj.get("username") or "")
+        if sender_obj.get("type", "user") == "user" and str(sender_obj.get("id", sender_peer)) == str(sender_peer) else "",
         "text": text.strip()[:1200], "mentions": [], "context": [],
         "identity_weak": not bool(str(sender_peer).strip()),
         "source_file": "gotd-cli",

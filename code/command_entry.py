@@ -24,6 +24,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -697,6 +698,7 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"review_queue", "llm_reviews"} <= tables:
             return []
+        usernames = dict(conn.execute('SELECT sender_peer,username FROM telegram_sender_names')) if 'telegram_sender_names' in tables else {}
         review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(llm_reviews)")}
         fit_expr = "r.ccmax_fit" if "ccmax_fit" in review_columns else "NULL AS ccmax_fit"
         if confirmed_buyers and "ccmax_fit" not in review_columns:
@@ -747,7 +749,8 @@ def candidate_rows(db: str, decisions: Iterable[str] = ("lead", "uncertain"), li
         d["product"] = product
         d["fit_limit"] = FIT_LIMITS.get(product, DEFAULT_LIMIT)
         d["status_text"] = STATUS_TEXT.get(d["decision"], d["decision"])
-        d["username"] = _username(d)
+        username = usernames.get(d['sender_peer'])
+        d['username'] = '@' + username if username else '无'
         out.append(d)
     return out
 
@@ -842,20 +845,6 @@ class LeadStates:
             return [str(k) for k in json.loads(row["keys_json"] or "[]")]
         except ValueError:
             return []
-
-
-def _username(row: dict) -> str:
-    """Best-effort @username from stored mentions; the project stores '无' when unknown."""
-    try:
-        mentions = json.loads(row.get("mentions_json") or "[]")
-    except ValueError:
-        return "无"
-    for item in mentions:
-        if isinstance(item, str) and item.startswith("@"):
-            return item
-        if isinstance(item, dict) and str(item.get("username") or "").startswith("@"):
-            return str(item["username"])
-    return "无"
 
 
 def load_group_names(path: str | None = None) -> dict[str, str]:
@@ -1110,6 +1099,9 @@ def build_report(db: str, states: "LeadStates", live_names: dict[str, str] | Non
     """Candidates minus contacted/ignored ones, with a 24h / 3-times repeat-report budget."""
     rows = candidate_rows(db)
     known = states.all_states()
+    with closing(sqlite3.connect(db, timeout=10)) as conn:
+        flags = dict(conn.execute("SELECT sender_peer,status FROM contacts WHERE sender_peer<>''")) if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='contacts'").fetchone() else {}
     queued_leads = pending_lead_keys(outbox or OUTBOX, states)
     now = now if now is not None else time.time()
     visible, contacted, ignored, suppressed = [], 0, 0, 0
@@ -1117,7 +1109,8 @@ def build_report(db: str, states: "LeadStates", live_names: dict[str, str] | Non
         key = candidate_key(row)
         st = known.get(key) or {}
         status = st.get("status") or ""
-        if status == "contacted":
+        # 名单按账号标记、恢复；老库的单条消息状态仅在没有账号记录时使用。
+        if flags.get(str(row.get('sender_peer') or ''), status) == "contacted":
             contacted += 1
             continue
         if status == "ignored":
@@ -1146,15 +1139,17 @@ def build_report(db: str, states: "LeadStates", live_names: dict[str, str] | Non
 
 def mark_contacted(db: str, states: "LeadStates", who: str = "") -> dict:
     """Mark candidates as contacted: one named lead, or the batch from the latest report."""
-    rows = candidate_rows(db)
+    rows = candidate_rows(db, limit=-1 if who else MAX_ITEMS)
     if who:
-        tokens = [part.strip().lstrip("@") for part in re.split(r"[,，、\s]+|和|与", who) if part.strip()]
+        tokens = [part.strip() for part in re.split(r"[,，、\s]+|和|与", who) if part.strip()]
         matched_peers = set()
         for row in rows:
             sender = str(row.get("sender") or "").casefold()
             peer = str(row.get("sender_peer") or "")
             username = str(row.get("username") or "").lstrip("@").casefold()
-            if any(token.casefold() in sender or token == peer or token.casefold() == username for token in tokens):
+            if peer and any((token[1:].casefold() == username and username) if token.startswith("@")
+                            else (token == peer if token.isdecimal() else token.casefold() in sender)
+                            for token in tokens):
                 matched_peers.add(peer)
         keys = [candidate_key(r) for r in rows if str(r.get("sender_peer") or "") in matched_peers]
     else:
@@ -1166,12 +1161,21 @@ def mark_contacted(db: str, states: "LeadStates", who: str = "") -> dict:
                 if candidate_key(r) in keys or str(r.get("sender_peer") or "") in selected_peers]
     marked = []
     by_key = {candidate_key(r): r for r in rows}
+    restored = set()
+    peers = {str(by_key[key]['sender_peer']): by_key[key]['sender'] for key in keys
+             if key in by_key and str(by_key[key].get('sender_peer') or '').isdecimal()}
+    if peers:
+        from operator_list import set_contacts
+        with closing(sqlite3.connect(db, timeout=10)) as conn, conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='contacts'").fetchone():
+                restored = {r[0] for r in conn.execute("SELECT sender_peer FROM contacts WHERE status='restored'")}
+                set_contacts(conn, peers, 'contacted')
     for key in keys:
         row = by_key.get(key)
         if not row:
             continue
         current = states.status_of(key).get("status")
-        if current == "contacted":
+        if current == "contacted" and str(row.get("sender_peer")) not in restored:
             continue
         states.set_status(key, str(row.get("group_peer") or ""), str(row.get("message_id") or ""),
                           str(row.get("sender") or ""), "contacted", note="operator said contacted")
@@ -1205,7 +1209,9 @@ HELP_TEXT = (
     "可用指令：\n"
     "· #群 — 列出 Telegram 群文件夹；回复编号切换监听范围\n"
     "· 查上游 / 上游线索 — 查看上游供货与待判断线索\n"
-    "· 上游补充 <账号 ID> <对方回复或信息> — 将你转发/提供的材料关联到唯一上游账号；注明‘我已测试’才记为已验证\n"
+    "· #list — 未联系名单，可加 上游、下游、已联系、全部。回复 下一页 或 详情 03\n"
+    "· 01 03 已联系 / 恢复 03 — 按名单编号标记或恢复\n"
+    "· 上游补充 <名单编号或 @用户名> <对方回复或信息> — 将你转发/提供的材料关联到唯一上游账号；注明‘我已测试’才记为已验证\n"
     "· 开启上游 / 关闭上游 — 单独控制上游分析\n"
     "· 开启下游 / 关闭下游 — 单独控制下游采购分析\n"
     "· 目标 / 有什么目标 / 下游 / 新目标 / 汇报目标 — 当前候选\n"

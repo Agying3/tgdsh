@@ -840,7 +840,7 @@ class WebRuntimeTests(unittest.TestCase):
         upstream = wr.upstream_pipeline.UpstreamPipeline(self.config.database, self.config.outbox)
         try:
             self.assertEqual(upstream.status()["profiles"], 1)
-            self.assertEqual(upstream.report().count("待判断上游"), 1)
+            self.assertEqual(upstream.report().count("潜在上游 · 待判断"), 1)
         finally:
             upstream.close()
 

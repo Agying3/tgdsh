@@ -48,7 +48,8 @@ class UpstreamPipelineTests(unittest.TestCase):
             self.assertEqual(result["status"]["profiles"], 1)
             self.assertEqual(result["status"]["reviewed"], 45)
             report = pipeline.report()
-            self.assertIn("ID 88", report)
+            self.assertIn("无公开用户名", report)
+            self.assertNotIn("ID 88", report)
             self.assertIn("资源群", report)
             self.assertIn("不复用签名", report)
             self.assertIn("群内自述", report)
@@ -168,7 +169,7 @@ class UpstreamPipelineTests(unittest.TestCase):
                    "details": {"price": {"value": "价格" + "x" * 300, "group_name": "群", "time": "现在"}}}
         items = [{"group_peer": "g1", "group_handle": "resgroup", "group_name": "资源群", "message_id": str(i),
                   "message_time": "now", "reason": "供货" + str(i), "evidence": "原话" + str(i)} for i in range(30)]
-        parts = _split_report(_format_card(profile, items), limit=1000)
+        parts = _split_report("\n\n".join([_format_card(profile, items)] * 10), limit=1000)
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(len(part) <= 4096 for part in parts))
 
@@ -184,6 +185,27 @@ class UpstreamPipelineTests(unittest.TestCase):
             self.assertIn("report enqueue", row["last_error"])
         finally:
             pipeline.close()
+
+    def test_rpm_priority_requires_clear_scope_and_no_limit_language(self):
+        from upstream_pipeline import _priority_rpm
+        profile = {"details": {"rpm": {"value": "最高 3000 RPM", "evidence": "每个渠道单模型最多 3000 RPM"}}}
+        self.assertFalse(_priority_rpm(profile))
+        profile["details"]["rpm"] = {"value": "未知", "evidence": "每个渠道单模型 2400 RPM"}
+        self.assertTrue(_priority_rpm(profile))
+        profile["details"]["rpm"]["evidence"] = "每个渠道单模型不超过 2400 RPM"
+        self.assertFalse(_priority_rpm(profile))
+        profile["details"]["rpm"]["evidence"] = "不是每个渠道单模型 2400 RPM"
+        self.assertFalse(_priority_rpm(profile))
+
+    def test_oversized_single_line_and_html_entities_are_split_safely(self):
+        from telegram_html import chunks
+        parts = _split_report('<b>' + '🟢' * 5000 + '</b>')
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part) <= 3500 for part in parts))
+        html_parts = chunks('<b>abc &amp; ' + 'x' * 100 + '</b>', 30)
+        self.assertTrue(all(len(part) <= 30 for part in html_parts))
+        self.assertTrue(all(part.count('<b>') == part.count('</b>') for part in html_parts))
+        self.assertIn('&amp;', ''.join(html_parts))
 
     def test_literal_evidence_can_come_from_adjacent_context(self):
         candidate = {"text": "这里提供渠道", "context_before": ["我这边能供 CCmax 中转"],
@@ -206,7 +228,7 @@ class UpstreamPipelineTests(unittest.TestCase):
                 "evidence": "zero injection", "details": {
                     "zero_injection": {"value": "0 注入", "evidence": "zero injection"}}})
             self.assertEqual(result["completed"], 1)
-            self.assertIn("明确表示已测试", pipeline.report())
+            self.assertIn("含用户已验证的补充", pipeline.report())
             history = pipeline.db.execute("SELECT source_kind,group_name FROM upstream_field_history WHERE field='zero_injection'").fetchone()
             self.assertEqual(tuple(history), ("user_verified", "运营提供材料"))
             self.assertEqual(pipeline.queue_operator_note("operator-78", "missing-id", "another note")["reason"],

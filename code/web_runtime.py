@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -28,6 +28,7 @@ import review_round
 import gotd_collector
 import jev_classify
 import upstream_pipeline
+import operator_list
 from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
 from review_notify import NotificationOutbox
 from telegram_store import TelegramStore
@@ -455,6 +456,10 @@ class WebRuntime:
 
     def persist_operator_event(self, message: dict) -> None:
         """Queue a private operator message received directly from the live watch stream."""
+        sender = message.get("from")
+        if sender and (not isinstance(sender, dict) or str(sender.get("id")) != commands.ALLOWED_PEER
+                       or sender.get("type", "user") != "user"):
+            return
         with self._operator_events_lock:
             self._operator_events.append(dict(message))
         self.operator_activity.set()
@@ -666,7 +671,6 @@ class WebRuntime:
             box.close()
 
     def _jev_backlog(self) -> dict:
-        from contextlib import closing
         with closing(sqlite3.connect(str(self.config.database), timeout=5)) as conn:
             row = conn.execute("""SELECT COUNT(*) AS pending,
                 SUM(CASE WHEN retry_count>0 AND dead_letter=0 THEN 1 ELSE 0 END) AS retrying,
@@ -809,10 +813,9 @@ class WebRuntime:
         states = commands.LeadStates()
         already_reported = set()
         try:
-            for existing in commands.candidate_rows(str(self.config.database), decisions=("lead", "uncertain"),
-                                                     limit=MAX_BATCH * 4, threshold=self.config.threshold):
-                if states.status_of(commands.candidate_key(existing)).get("status") in ("reported", "contacted", "ignored"):
-                    already_reported.add(str(existing.get("sender_peer") or ""))
+            already_reported.update(operator_list.legacy_peers(queue.db, states, {'reported', 'ignored'}))
+            already_reported.update(operator_list.contacted(queue.db, states,
+                                    {str(r['sender_peer']): r['sender'] for r in rows}))
             for row in rows:
                 triple = (str(row.get("group_peer") or ""), str(row.get("message_id") or ""),
                           str(row.get("sender_peer") or ""))
@@ -1030,10 +1033,11 @@ class WebRuntime:
     def report(self, upstream=False):
         if upstream:
             return self.upstream_report()
-        candidates = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=200,
+        candidates = commands.candidate_rows(str(self.config.database), decisions=("lead",), limit=-1,
                                              confirmed_buyers=True, threshold=self.config.threshold)
         rows = []
-        seen = set()
+        with closing(sqlite3.connect(self.config.database, timeout=10)) as db, closing(commands.LeadStates()) as states:
+            seen = operator_list.contacted(db, states, {str(r['sender_peer']): r['sender'] for r in candidates})
         for row in candidates:
             sender = str(row.get("sender_peer") or "")
             if not sender.isdecimal() or sender in seen:
@@ -1361,15 +1365,31 @@ class WebRuntime:
         original_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(text or "")).strip()
         command_text = commands.sanitize_command(original_text)
         text = original_text[:20000]
+        request = operator_list.parse(original_text)
+        if request:
+            first = not store.has_incoming(commands.ALLOWED_PEER, message_id)
+            reply = ""
+            if first:
+                error = None
+                try:
+                    reply = operator_list.handle(self.config, request, commands.ALLOWED_PEER, message_id)
+                except sqlite3.Error as exc:
+                    error = type(exc).__name__
+                    reply = "名单暂时无法读取，请稍后重发指令。"
+                first = store.record_incoming(commands.ALLOWED_PEER, message_id, "operator_list", True,
+                                              "operator contact list", original_text)
+                store.finish(commands.ALLOWED_PEER, message_id, "incoming", "failed" if error else "handled", error)
+            return {"allowed": True, "first_time": first, "intent": "operator_list",
+                    "chat_eligible": False, "reply": reply}
         if original_text.startswith("上游补充"):
             first = store.record_incoming(commands.ALLOWED_PEER, message_id, "upstream_note", True,
                                           "operator supplied upstream note", original_text)
             if not first:
                 return {"allowed": True, "first_time": False, "intent": "upstream_note",
                         "chat_eligible": False, "reply": "这条补充已处理过，没有重复入队。"}
-            match = re.fullmatch(r"上游补充\s+(@?[A-Za-z0-9_]{4,32}|\d{5,20})\s+([\s\S]{1,18000})", original_text)
+            match = re.fullmatch(r"上游补充\s+(@[A-Za-z0-9_]{4,32}|[0-9]{1,18}|[^\s@]{1,80})\s+([\s\S]{1,18000})", original_text)
             if not match:
-                reply = "请按格式发：上游补充 <对方 Telegram 数字 ID> <转发内容或补充信息>。找不到或无法唯一对应账号时，我会先请你确认。"
+                reply = "请按格式发：上游补充 <名单编号或 @用户名> <转发内容或补充信息>。找不到或无法唯一对应账号时，我会先请你确认。"
             else:
                 target, note = match.groups()
                 user_verified = bool(re.search(r"(?:我|我们).{0,12}(?:测试过|实测过|验证过)", note))
@@ -1385,7 +1405,7 @@ class WebRuntime:
                 elif queued["reason"] == "already_queued":
                     reply = "这条补充已排队，没有重复保存。"
                 else:
-                    reply = "我没能将 ID 唯一匹配到已有上游线索。请先发“查上游”，再用其中的数字 ID 重发；我不会猜账号。"
+                    reply = "无法唯一匹配上游。请发 #list 全部 核对，再发“上游补充 03 补充内容”。"
             store.finish(commands.ALLOWED_PEER, message_id, "incoming", "handled")
             return {"allowed": True, "first_time": True, "intent": "upstream_note",
                     "chat_eligible": False, "reply": reply}
@@ -1666,6 +1686,7 @@ class WebRuntime:
             return []
         if self.flush is not None:
             return self.flush(self.config.cdp, str(self.config.outbox), send=True, dry_run=False)
+        operator_list.recover_replies(self.config)
         box = NotificationOutbox(str(self.config.outbox))
         flushed = []
         try:
@@ -1680,6 +1701,13 @@ class WebRuntime:
                     for row in rows:
                         if self.config.stop.exists():
                             break
+                        if (row['group_peer'] == LIVE_LEAD_SCOPE and
+                                operator_list.suppress_pending(self.config, row['message_id'])):
+                            box.db.execute("UPDATE private_notification_outbox SET status='failed',"
+                                           "last_error='operator_contacted' WHERE destination=? AND group_peer=? "
+                                           "AND message_id=? AND status='pending'",
+                                           (commands.DESTINATION, LIVE_LEAD_SCOPE, row['message_id']))
+                            continue
                         attempted = box.send_one(
                             commands.DESTINATION, row["group_peer"], row["message_id"],
                             lambda _destination, payload: self._send_operator_message(payload))
