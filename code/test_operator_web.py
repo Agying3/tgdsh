@@ -1,0 +1,118 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+import operator_web as web
+import test_operator_list as fixtures
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.data = fixtures.OperatorListTests()
+        self.addCleanup(self.data.doCleanups)
+        self.data.setUp()
+        self.data.vendors([55, 56])
+        self.data.buyers()
+        self.directory = web.Directory(self.data.config)
+        self.app = web.Panel(self.directory, 'test-code')
+        self.cookie = self.csrf = ''
+
+    def request(self, path, status=200, body=None, **extra):
+        response = {}
+        def start(line, headers):
+            response.update(headers)
+            response['status'] = int(line.split()[0])
+        env = dict(PATH_INFO='/api/' + path, HTTP_HOST='panel.example.org', HTTP_COOKIE=self.cookie,
+                   HTTP_X_CSRF=self.csrf, HTTP_X_PANEL='1', REQUEST_METHOD='GET' if body is None else 'POST',
+                   CONTENT_LENGTH=str(len(body or b'')), **{'wsgi.input': io.BytesIO(body or b'')})
+        env.update(extra)
+        result = b''.join(self.app(env, start))
+        self.assertEqual(response['status'], status, path)
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        if 'Set-Cookie' in response:
+            cookie = response['Set-Cookie']
+            for flag in ('HttpOnly', 'SameSite=Strict', 'Secure'):
+                self.assertIn(flag, cookie)
+            self.cookie = cookie.split(';')[0]
+        return json.loads(result)
+
+    def login(self):
+        self.request('login', body=b'test-code')
+        result = self.request('people')
+        self.csrf = result['csrf']
+        self.assertFalse(result['running'])
+        return result['people']
+
+    def test_login_logout_and_expiry(self):
+        for path in ('people', 'people/1'):
+            self.request(path, 401)
+        self.request('people/1/contact', 401, b'')
+        self.request('login', 403, b'test-code', HTTP_X_PANEL='')
+        self.request('login', 400, b'x', CONTENT_LENGTH='-1')
+        self.request('login', 400, b'x', CONTENT_LENGTH='oops')
+        self.login()
+        self.request('people/1/contact', 403, b'', HTTP_X_CSRF='bad')
+        self.request('people/1/contact', 404)
+        self.request('people/999/contact', 404, b'')
+        self.request('people/1/remove', 404, b'')
+        self.assertFalse(any(p['contacted'] for p in self.request('people')['people']))
+        old = self.cookie
+        self.request('logout', body=b'')
+        self.request('people', 401, HTTP_COOKIE=old)
+        self.login()
+        with patch.object(web.time, 'monotonic', return_value=web.time.monotonic()+43201):
+            self.request('people', 401)
+
+    def test_attempt_limit_and_recovery(self):
+        for _ in range(15):
+            self.request('login', 401, b'wrong')
+        self.request('login', 429, b'test-code')
+        with patch.object(web.time, 'monotonic', return_value=web.time.monotonic()+61):
+            self.request('login', body=b'test-code')
+
+    def test_shared_contacts_and_merged_evidence(self):
+        with patch.object(web.runtime, 'WebRuntime', side_effect=AssertionError('bot created')):
+            people = self.login()
+            self.assertEqual(len(people), 3)
+            both, = [p for p in people if p['up'] and p['down']]
+            self.assertEqual(both['username'], 'real_buyer')
+            path = 'people/' + str(both['number'])
+            detail = self.request(path)
+            self.assertEqual({s['lane'] for s in detail['sources']}, {'上游', '下游'})
+            self.assertIn('https://t.me/resgroup/1', [s['link'] for s in detail['sources']])
+            self.assertTrue(self.request(path+'/contact', body=b'')['contacted'])
+            self.assertIn('共 2 人', self.data.send('#list'))
+            self.assertIn('real_buyer', self.data.send('#list 已联系'))
+            self.data.send(f"恢复 {both['number']}")
+            self.assertFalse(any(p['contacted'] for p in self.request('people')['people']))
+            self.data.send(f"{both['number']} 已联系")
+            self.assertTrue(any(p['contacted'] for p in self.request('people')['people']))
+            self.assertFalse(self.request(path+'/restore', body=b'')['contacted'])
+            self.assertEqual(web.Directory(self.data.config).listing()['people'], people)
+
+    def test_damaged_profile_and_redacted_source(self):
+        with self.data.pipeline.db as db:
+            db.execute("UPDATE upstream_profiles SET current_details_json='[' WHERE sender_peer='56'")
+            db.execute('UPDATE upstream_profiles SET current_details_json=? WHERE sender_peer=?', ('{"rpm":false}', '55'))
+            db.execute('UPDATE upstream_reviews SET evidence=?', ('sk-abcdefghijk 13800138000 sample@example.org',))
+            db.execute("UPDATE upstream_review_queue SET payload_json='null'")
+        for p in self.login():
+            data = self.request('people/'+str(p['number']))
+            for row in data['sources']:
+                if row['lane'] == '上游':
+                    self.assertEqual(row['link'], '')
+                    self.assertNotRegex(row['quote'], 'abcdefghijk|13800138000|example.org')
+
+    def test_historical_only_and_bounded_sources(self):
+        with self.data.pipeline.db as db:
+            web.roster.set_contacts(db, {'730':'老客户'}, 'contacted')
+        for i in range(35):
+            self.data.vendors([56], mid=i+100)
+        people = self.login()
+        old, = [p for p in people if p['name']=='老客户']
+        self.assertTrue(old['contacted'])
+        self.request(f"people/{old['number']}/restore", body=b'')
+        self.assertIn(dict(old, contacted=False), self.request('people')['people'])
+        vendor, = [p for p in people if p['up'] and not p['down']]
+        self.assertEqual(len(self.request(f"people/{vendor['number']}")['sources']), 30)

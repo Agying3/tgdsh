@@ -133,6 +133,7 @@ class OperatorListTests(unittest.TestCase):
         self.runtime.prepare()
         second = self.send('下一页')
         self.assertEqual(len(re.findall(r'^\d+ ', second, re.M)), 3)
+        self.assertIn('共 12 人 · 第 2/2 页', second)
         self.assertNotIn('商家999', second)
         self.assertIn('最后一页', self.send('下一页'))
         self.assertIn('商家100', self.send('详情 01'))

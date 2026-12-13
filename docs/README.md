@@ -12,6 +12,7 @@
 - [ADR-0004：持续运营私聊助手与记忆审批](decisions/0004-operator-chat-assistant.md)：共享复核模型、持久私聊队列、上下文压缩和用户确认记忆的设计。
 - [ADR-0005：筛选健康状态与异常提醒](decisions/0005-runtime-health-alerts.md)：区分正常无命中、部分/严重异常及恢复通知，并说明进程崩溃告警边界。
 - [ADR-0006：独立的 CCmax 上游发现管线](decisions/0006-independent-upstream-pipeline.md)：共享采集数据，上下游队列、状态和通知分别隔离。
+- [ADR-0007：独立网页联系名单](decisions/0007-operator-web-panel.md) 说明与 Telegram 共用名单的方式和 HTTPS 部署条件。
 
 ## 技术与部署资料
 

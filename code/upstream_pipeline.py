@@ -183,6 +183,8 @@ def _source_line(item):
 
 def _priority_rpm(profile):
     entry = profile.get("details", {}).get("rpm", {})
+    if not isinstance(entry, dict):
+        return False
     # @ADR-0006：重点标签需要单渠道、单模型的明确自述；并发数、总量和无范围 RPM 都不能代替。
     text = str(entry.get("evidence") or entry.get("value") or "")
     if not all(re.search(pattern, text, re.I) for pattern in (

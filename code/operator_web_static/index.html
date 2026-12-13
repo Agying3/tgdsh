@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>联系名单 · tgdsh</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><nav><div class="brand"><span data-icon="sail"></span>tgdsh</div><span class="divider"></span><span class="caption">运营工作台</span>
+<div id="tools" hidden><span id="bot"></span><button id="refresh" title="刷新名单" aria-label="刷新名单" data-icon="refresh"></button><button id="logout" title="退出登录" aria-label="退出登录" data-icon="logout"></button></div></nav></header>
+<main>
+<section id="login" hidden>
+<div class="scene"></div>
+<form id="sign"><h1>登录工作台</h1><p>输入本机生成的访问码，查看联系名单。</p>
+<label for="key">访问码</label><input id="key" name="password" type="password" autocomplete="current-password" placeholder="粘贴访问码" required maxlength="256">
+<button class="primary">进入名单 <span data-icon="right"></span></button><small id="error" role="alert"></small></form>
+</section>
+<div id="loading" role="status">正在打开工作台…</div>
+<div id="desk" hidden>
+<section class="hero"><h1>联系名单</h1>
+<div class="stats"><div><span><i data-icon="people"></i>全部联系人</span><b id="total"></b></div><div><span><i data-icon="clock"></i>未联系</span><b id="todo"></b></div><div><span><i data-icon="check"></i>已联系</span><b id="done"></b></div></div>
+</section>
+<section class="book" aria-label="联系人">
+<div class="bar"><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all" aria-pressed="true">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div>
+<label class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索昵称或用户名" aria-label="搜索昵称或用户名"></label>
+<label class="select"><i data-icon="filter"></i><select id="state" aria-label="联系状态"><option value="all">全部状态</option><option value="todo">未联系</option><option value="done">已联系</option></select><i data-icon="down"></i></label>
+<label class="select"><i data-icon="lines"></i><select id="depth" aria-label="展开程度"><option value="0">仅昵称</option><option value="1">看摘要</option><option value="2">全展开</option></select><i data-icon="down"></i></label></div>
+<div class="labels"><span id="count" aria-live="polite"></span><span>已联系</span></div>
+<div id="rows"></div>
+<footer><span id="range"></span><div><button id="prev" aria-label="上一页" data-icon="left"></button><span id="page"></span><button id="next" aria-label="下一页" data-icon="right"></button></div></footer>
+</section></div>
+</main><div id="toast" role="status" hidden></div>
+</body></html>

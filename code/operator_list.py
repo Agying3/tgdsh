@@ -103,6 +103,15 @@ def _line(person, mode):
     return f"{person['number']:02d} {identity} · {'/'.join(labels)}{status} · {summary}"
 
 
+def parse_object(raw):
+    # 单条旧档案损坏时仍要保留账号和联系状态，避免整份名单不可用。
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _load(pipeline, states):
     db = pipeline.db
     db.executescript(SCHEMA)
@@ -111,7 +120,7 @@ def _load(pipeline, states):
             AND r.decision=p.decision ORDER BY r.rowid DESC LIMIT 1) AS summary
             FROM upstream_profiles p WHERE decision IN ('supplier','pending') ORDER BY p.rowid"""):
         up = dict(row)
-        up['details'] = json.loads(up.pop('current_details_json'))
+        up['details'] = parse_object(up.pop('current_details_json'))
         people[row['sender_peer']] = {'up': up, 'name': row['display_name']}
     for row in commands.candidate_rows(pipeline.db_path, ('lead',), -1, confirmed_buyers=True,
                                       threshold=pipeline.threshold):
@@ -172,8 +181,10 @@ def _page(db, people, action, mode):
     db.execute('INSERT OR REPLACE INTO operator_list_cursor VALUES(?,?,?,?)',
                (commands.ALLOWED_PEER, mode, json.dumps(numbers), start + PAGE))
     title = {'上游': '未联系上游', '下游': '未联系下游', '': '未联系'}.get(mode, mode)
+    # 网页和私聊可以在翻页间修改已读联系人。分页仍按原位置，人数只计仍匹配的记录。
     total = len(numbers)
-    rows = [f'<b>{title} · 共 {total} 人 · 第 {start // PAGE + 1}/{max(1, (total+PAGE-1)//PAGE)} 页</b>']
+    count = total - sum(n not in people or not _matches(people[n], mode) for n in numbers[:start])
+    rows = [f'<b>{title} · 共 {count} 人 · 第 {start // PAGE + 1}/{max(1, (total+PAGE-1)//PAGE)} 页</b>']
     rows.extend(_line(people[n], mode) for n in numbers[start:start+PAGE])
     if start + PAGE < total:
         rows.append('回复「下一页」继续')
