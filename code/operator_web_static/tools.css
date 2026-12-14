@@ -1,0 +1,23 @@
+.picker,.proof {display:grid;gap:12px}
+.picker input[type=search] {width:100%;min-width:0;padding:10px;border:1px solid var(--edge);background:var(--wash);color:inherit;box-shadow:var(--recessed)}
+.pickList {overflow:auto;max-height:40dvh}
+.pick {display:flex;gap:12px;align-items:center;cursor:pointer;padding:9px 4px;border-bottom:1px solid var(--line)}
+.pick:hover,.pick:has(:checked) {background:var(--lilac)}
+.pick input {accent-color:var(--pink);width:18px;height:18px}
+.pick span {flex:1;font-weight:600}
+.pick small,.matrix small {display:block;font-weight:400}
+#dialog:has(.comparison) {width:min(94vw,860px)}
+.comparison>small {margin-left:12px}
+.matrix {max-height:42dvh;overflow:auto;margin-top:12px;border:1px solid var(--line);background:var(--paper)}
+.matrix table {border-spacing:0;width:100%;text-align:center}
+.matrix :is(th,td) {padding:9px;min-width:120px;border:solid var(--line);border-width:0 1px 1px 0}
+.matrix th {background:var(--wash);position:sticky;left:0;min-width:82px;z-index:1}
+.matrix thead th {top:0;left:auto;background:var(--lilac);z-index:2}
+.matrix thead th:first-child {left:0;z-index:3}
+.matrix .diff td {background:var(--blush)}
+.matrix button {max-width:100%;min-height:30px;white-space:normal;overflow-wrap:anywhere}
+.matrix [aria-pressed=true] {text-decoration:underline}
+.proof:not(:empty) {padding:12px;margin-top:12px;gap:4px;background:var(--blush);border-left:3px solid var(--cta)}
+@media(max-width:740px){nav button{padding-inline:7px}.brand{margin-right:6px}}
+@media(max-width:540px){#tools:not([hidden])~#clock{display:none}#content:has(.comparison){padding:10px}.matrix td,.matrix thead th:not(:first-child){min-width:100px}.matrix :is(td,th){padding:5px;font-size:13px}}
+@media(max-width:420px){nav:has(#tools:not([hidden])) .brand{font-size:0;gap:0}nav button{padding-inline:5px}}

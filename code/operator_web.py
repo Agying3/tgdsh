@@ -22,7 +22,8 @@ import web_runtime as runtime
 from telegram_store import strip_credentials
 
 STATIC = Path(__file__).with_name('operator_web_static')
-ASSETS = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
+ASSETS = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css',
+          '/tools.js': 'tools.js', '/tools.css': 'tools.css'}
 TYPES = {'.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml'}
 
 
@@ -97,7 +98,7 @@ def surrounding(db, group, mid):
 
 
 def detail(db, person, context=None):
-    fields, notes, sources = [], [], []
+    fields, notes, sources, proof = [], [], [], {}
     origins = {}
 
     def append(row, lane):
@@ -113,6 +114,8 @@ def detail(db, person, context=None):
             entry = up['details'].get(key)
             if isinstance(entry, dict) and entry.get('value'):
                 fields.append([label, clean(entry['value']), attribution(entry.get('source_kind')), clean(entry.get('time'), 45)])
+                proof[label] = dict(quote=clean(entry.get('evidence'), 700),
+                                    group='' if entry.get('group_peer') == '__operator__' else clean(entry.get('group_name'), 100))
         rows = db.execute('''SELECT r.group_peer,r.message_id,r.reason,r.evidence,q.payload_json FROM upstream_reviews r
             JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
             WHERE r.sender_peer=? AND r.decision!='not_supplier' ORDER BY (r.decision='supplier') DESC, r.reviewed_at DESC, r.rowid DESC LIMIT 30''', (person['peer'],))
@@ -138,7 +141,7 @@ def detail(db, person, context=None):
     if context is not None:
         # @ADR-0007 只允许查看当前联系人的已展示来源，不能由浏览器指定任意群和消息号。
         return surrounding(db, *origins[context]) if context in origins else None
-    return dict(username=person['username'], notes=notes, fields=fields, sources=sources)
+    return dict(username=person['username'], notes=notes, fields=fields, sources=sources, proof=proof)
 
 
 class Directory:
