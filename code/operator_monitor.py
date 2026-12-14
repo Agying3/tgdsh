@@ -87,7 +87,7 @@ def snapshot(config):
     else:
         state = 'starting'
     phase = PHASES.get(str(s.get('phase')), '等待运行记录更新')
-    return dict(state=state, checked=int(now), heartbeat=beat, started=timestamp('started_at'),
+    return dict(state=state, running=running, checked=int(now), heartbeat=beat, started=timestamp('started_at'),
                 phase=phase, phaseSince=timestamp('phase_since'), issues=issues,
                 lastGroup=timestamp('last_group_at'), lastBatch=timestamp('last_batch_at'),
                 lastUpstream=timestamp('last_upstream_at'), lastHistory=timestamp('last_history_at'),

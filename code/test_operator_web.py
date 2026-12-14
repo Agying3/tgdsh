@@ -45,6 +45,24 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(result['running'])
         return result['people']
 
+    def test_admin_can_request_bot_start_and_readonly_cannot(self):
+        self.login()
+        with patch.object(web.operator_runtime_control, 'start', return_value=(202, {
+                'started': True, 'message': '启动请求已发送。'})) as start:
+            result = self.request('runtime/start', 202, b'')
+        self.assertTrue(result['started'])
+        start.assert_called_once_with(self.directory.config)
+
+        salt = b"r" * 16
+        store = web.operator_auth.UserStore({'i': {'role': 'readonly', 'salt': salt,
+            'expected': web.operator_auth._derive('readonly-test', salt, 100_000), 'iterations': 100_000}})
+        self.app = web.Panel(self.directory, store)
+        self.request('login', body=json.dumps({'username': 'i', 'password': 'readonly-test'}).encode())
+        self.csrf = self.request('people')['csrf']
+        with patch.object(web.operator_runtime_control, 'start') as start:
+            self.request('runtime/start', 403, b'')
+        start.assert_not_called()
+
     def test_readonly_hides_telegram_identity_and_group_metadata(self):
         salt = b"r" * 16
         expected = web.operator_auth._derive('readonly-test', salt, 100_000)

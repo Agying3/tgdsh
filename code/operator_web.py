@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import sqlite3
+import subprocess
 import threading
 import time
 from collections import deque
@@ -21,6 +22,7 @@ import operator_auth
 import operator_monitor
 import operator_statistics
 import operator_notifications
+import operator_runtime_control
 import upstream_pipeline as upstream
 from review_notify import NotificationOutbox
 import web_runtime as runtime
@@ -421,6 +423,17 @@ class Panel:
             if path == '/api/status' and method == 'GET':
                 with self.directory.lock:
                     return send(200, operator_monitor.snapshot(self.directory.config))
+            if path == '/api/runtime/start' and method == 'POST':
+                if user['role'] != 'admin':
+                    return send(403)
+                try:
+                    code, result = operator_runtime_control.start(self.directory.config)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    return send(503, {'error': '启动失败，请检查本机运行配置和日志。'})
+                with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                    operator_audit.record(box.db, user['username'], 'runtime.start',
+                                          'started' if result.get('started') else 'already_running')
+                return send(code, result)
             if path == '/api/people' and method == 'GET':
                 return send(200, dict(self.directory.listing(user['role']), csrf=csrf, user=user))
             context = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})/context/([a-f0-9]{24})', path)

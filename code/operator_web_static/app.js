@@ -56,8 +56,11 @@ async function api(path, body) {
     if (epoch === version) showLogin(csrf ? '登录已过期，请重新登录' : '');
     throw Error('');
   }
-  if (!response.ok) throw Error(({401:'用户名或密码不正确', 403:'请刷新页面后重试', 404:'联系人已变更，请刷新',
-    429:'尝试次数较多，请稍后再试'})[response.status] || '暂时无法读取名单，请稍后重试');
+  if (!response.ok) {
+    let detail = {}; try { detail = await response.json(); } catch {}
+    throw Error(detail.error || ({401:'用户名或密码不正确', 403:'当前账号无权执行此操作', 404:'联系人已变更，请刷新',
+      429:'尝试次数较多，请稍后再试'})[response.status] || '暂时无法完成操作，请稍后重试');
+  }
   return response.json();
 }
 const modes = {
@@ -84,6 +87,11 @@ function renderMonitor(s) {
   const [label, reason, tone] = modes[s.state];
   const historical = ['unexpected','stopped','offline','stale','unknown'].includes(s.state);
   $('bot').textContent = $('condition').textContent = label;
+  if (s.running) startRequested = false;
+  const startButton = $('startBot');
+  startButton.hidden = role !== 'admin' || !(startRequested || ['stopped','offline','unexpected'].includes(s.state));
+  startButton.disabled = startRequested;
+  startButton.textContent = startRequested ? '正在启动…' : '启动机器人';
   $('pet').title = label + ' · 查看运行状态';
   $('groups').textContent = s.groups == null ? '群数未知' : `${historical ? '上次 ' : ''}${s.groups} 个群`;
   updatePet(['paused','offline','stopped','stopping'].includes(s.state) ? 'sleep' :
@@ -150,7 +158,7 @@ let csrf = '', epoch = 0, timer, refreshing = false, saving = false;
 let people = [], matches = [], selected, lane = 'all', state = 'todo', readVersion = 0;
 let role = 'admin', username = 'operator', identityMode = 'all';
 const selectedNumbers = new Set();
-let petMode = 'sleep', newsTimer, news = false;
+let petMode = 'sleep', newsTimer, news = false, startRequested = false;
 function updatePet(mode) {
   petMode = mode;
   const current = news ? 'new' : mode;
@@ -187,6 +195,19 @@ function view(status) {
   if (status) updateStatus();
 }
 $('statusTab').onclick = $('pet').onclick = $('bot').onclick = () => view(true);
+$('startBot').onclick = async () => {
+  if (role !== 'admin' || !window.confirm('启动本机 Telegram 机器人？启动后会开始监听已配置的群聊并运行上下游筛选。')) return;
+  startRequested = true; $('startBot').disabled = true; $('startBot').textContent = '正在启动…';
+  try {
+    const result = await api('runtime/start', '');
+    toast(result.message || '启动请求已发送');
+    updateStatus();
+    setTimeout(() => { if (startRequested) { startRequested = false; updateStatus(); } }, 60000);
+  } catch (error) {
+    startRequested = false; $('startBot').disabled = false; $('startBot').textContent = '启动机器人';
+    toast(error.message || '启动失败，请检查本机配置');
+  }
+};
 $('contactsTab').onclick = () => { view(false); $('desk').classList.remove('reading'); };
 window.onhashchange = () => selectView(location.hash === '#status');
 $('min').onclick = () => { $('desk').hidden = true; $('restore').hidden = false; };
