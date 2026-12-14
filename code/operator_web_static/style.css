@@ -20,7 +20,12 @@ body {
   --pink: #aa426e;
   --bar: linear-gradient(100deg,#ffc8e5,#e0d6ff 54%,#c4ddff);
   --desktop: linear-gradient(120deg,#ffd6e9,#ecdcff 50%,#cceaff);
-  --grid: #ffffff69;
+  --grid: #ffffff50;
+  --dot: #785aa529;
+  --shine: #ffffffbf;
+  --shade: #5e407b35;
+  --raised: inset 2px 2px var(--shine),inset -2px -2px var(--shade);
+  --recessed: inset 1px 1px var(--shade),inset -1px -1px var(--shine);
   --cream: #fffbfa;
   --hard: #77588d;
   --cta: #ffbad9;
@@ -28,7 +33,11 @@ body {
   margin: 0;
   color: var(--ink);
   font: 14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif;
-  background: linear-gradient(var(--grid) 1px,transparent 1px) 0 0/24px 24px,linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/24px 24px,var(--desktop);
+  background:
+    radial-gradient(circle at 1px 1px,var(--dot) .75px,transparent 1px) 0 0/4px 4px,
+    linear-gradient(var(--grid) 1px,transparent 1px) 0 0/24px 24px,
+    linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/24px 24px,
+    var(--desktop);
   height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -49,6 +58,9 @@ body.night {
   --bar: linear-gradient(100deg,#673657,#50396e,#34446a);
   --desktop: linear-gradient(120deg,#38223e,#211534,#182742);
   --grid: #ffffff0c;
+  --dot: #d6baff20;
+  --shine: #ffffff30;
+  --shade: #130b2666;
   --cream: #2a2138;
   --hard: #110c24;
   --cta: #8c406e;
@@ -153,8 +165,10 @@ nav [aria-pressed=true] {
 #clock {
   color: var(--ink);
   font: bold 15px var(--mono);
-  padding-left: 15px;
-  border-left: 1px solid var(--scroll);
+  padding: 3px 9px;
+  background: var(--wash);
+  box-shadow: var(--recessed);
+  font-variant-numeric: tabular-nums;
 }
 #pet {
   position: relative;
@@ -201,7 +215,7 @@ main {
 .window,dialog,#restore,#toast {
   background: var(--paper);
   border: 2px solid var(--edge);
-  border-radius: 9px;
+  border-radius: 5px;
   overflow: hidden;
   box-shadow: 5px 5px 0 var(--hard);
   animation: appear .3s ease-out;
@@ -226,10 +240,16 @@ main {
   gap: 7px;
   flex-shrink: 0;
   border-bottom: 1.5px solid var(--edge);
-  box-shadow: inset 0 2px #ffffff88;
+  box-shadow: var(--raised);
   font-size: 16px;
   font-weight: 700;
   letter-spacing: .4px;
+}
+.title .spacer {
+  height: 13px;
+  margin-inline: 1%;
+  background: repeating-linear-gradient(var(--shade) 0 1px,var(--shine) 1px 2px,transparent 2px 4px);
+  opacity: .75;
 }
 .title small {
   font: 14px var(--mono);
@@ -249,8 +269,8 @@ main {
 .title button,#refresh,#next,.primary,.logout {
   border: 1.5px solid var(--edge);
   background: var(--paper);
-  box-shadow: 2px 2px 0 var(--edge);
-  border-radius: 5px;
+  box-shadow: var(--raised),2px 2px var(--edge);
+  border-radius: 3px;
   padding: 7px 15px;
   font-weight: 600;
 }
@@ -260,8 +280,8 @@ main {
   padding: 0;
   line-height: 1;
   font: 700 19px/1 var(--mono);
-  box-shadow: 1px 1px var(--edge);
-  border-radius: 3px;
+  box-shadow: var(--raised),1px 1px var(--edge);
+  border-radius: 2px;
   border-width: 1px;
 }
 .title button:last-child,.primary {
@@ -296,7 +316,7 @@ main {
 .tabs button[aria-pressed=true] {
   border-color: var(--edge);
   background: var(--lilac);
-  box-shadow: 1px 2px 0 var(--edge);
+  box-shadow: var(--raised),1px 2px var(--edge);
 }
 .tabs small,#lanes small {
   color: inherit;
@@ -313,7 +333,7 @@ main {
   padding: 0 12px;
   height: 37px;
   width: min(40%,355px);
-  box-shadow: inset 1px 2px 0 #a799be33;
+  box-shadow: var(--recessed);
   color: var(--muted);
 }
 .search input {
@@ -331,7 +351,7 @@ input::placeholder {
   height: 35px;
   width: 36px;
   padding: 0;
-  box-shadow: 1px 2px var(--edge);
+  box-shadow: var(--raised),1px 2px var(--edge);
 }
 .split {
   display: grid;
@@ -620,6 +640,7 @@ footer {
   min-height: 33px;
   border-top: 1px solid var(--edge);
   background: var(--lilac);
+  box-shadow: inset 0 2px var(--shine);
   font-size: 12px;
 }
 #bot:before {
@@ -1008,7 +1029,7 @@ dialog::backdrop {
     padding: 12px;
   }
   #clock {
-    padding-left: 7px;
+    padding-inline: 4px;
     font-size: 12px;
   }
   #pet {
