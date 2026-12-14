@@ -35,6 +35,7 @@ class PanelTests(unittest.TestCase):
             for flag in ('HttpOnly', 'SameSite=Strict', 'Secure'):
                 self.assertIn(flag, cookie)
             self.cookie = cookie.split(';')[0]
+        self.headers = response
         return json.loads(result)
 
     def login(self):
@@ -43,6 +44,22 @@ class PanelTests(unittest.TestCase):
         self.csrf = result['csrf']
         self.assertFalse(result['running'])
         return result['people']
+
+    def test_tunnel_enforces_browser_https_before_login(self):
+        self.app = web.Panel(self.directory, 'test-code', 'panel.example.org')
+        http = {'HTTP_CF_VISITOR': '{"scheme":"http"}'}
+        https = {'HTTP_CF_VISITOR': '{"scheme":"https"}'}
+        self.request('', 308, PATH_INFO='/', **http)
+        self.assertEqual(self.headers['Location'], 'https://panel.example.org/')
+        self.request('login', 403, b'test-code', **http)
+        self.request('login', 403, b'test-code')
+        self.request('login', 403, b'test-code', HTTP_CF_VISITOR='broken')
+        self.request('login', 403, b'test-code', HTTP_HOST='unrelated.example.org', **https)
+        self.assertFalse(self.app.sessions)
+        self.request('login', 200, b'test-code', **https)
+        self.assertIn('Strict-Transport-Security', self.headers)
+        self.request('people', 200, **https)
+        self.request('status', 401, HTTP_HOST='127.0.0.1:8765', HTTP_COOKIE='')
 
     def test_login_logout_and_expiry(self):
         for path in ('people', 'people/1', 'status'):

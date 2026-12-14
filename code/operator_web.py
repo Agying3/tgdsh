@@ -198,7 +198,8 @@ class Directory:
 
 
 class Panel:
-    def __init__(self, directory, password):
+    def __init__(self, directory, password, cloudflare_host=None):
+        self.cloudflare_host = cloudflare_host
         self.directory = directory
         self.digest = hashlib.sha256(password.encode()).digest()
         self.sessions = {}
@@ -206,11 +207,17 @@ class Panel:
         self.lock = threading.Lock()
 
     def __call__(self, env, start):
+        public = self.cloudflare_host and env.get('HTTP_HOST', '').split(':')[0].lower() not in ('localhost', '127.0.0.1')
+
         def send(status, data=None, mime='application/json', cookie=None):
             body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
             headers = [('Content-Type', mime + '; charset=utf-8'), ('Cache-Control', 'no-store'),
                        ('Referrer-Policy', 'no-referrer'), ('X-Content-Type-Options', 'nosniff'),
                        ('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")]
+            if status == 308:
+                headers.append(('Location', 'https://' + self.cloudflare_host + '/'))
+            elif public and status != 403:
+                headers.append(('Strict-Transport-Security', 'max-age=86400'))
             if cookie is not None:
                 local = env.get('HTTP_HOST', '').split(':')[0] in ('localhost', '127.0.0.1')
                 flags = '; Path=/; HttpOnly; SameSite=Strict' + ('' if local else '; Secure')
@@ -219,6 +226,17 @@ class Panel:
             return [body]
 
         path, method = env['PATH_INFO'], env['REQUEST_METHOD']
+        if public:
+            # @ADR-0007 Tunnel 在回环地址用 HTTP 回源，浏览器侧协议由 Cloudflare 提供。
+            if env.get('HTTP_HOST', '').lower().split(':')[0] != self.cloudflare_host:
+                return send(403)
+            try:
+                visitor = json.loads(env.get('HTTP_CF_VISITOR', '{}'))
+            except (ValueError, RecursionError):
+                return send(403)
+            scheme = visitor.get('scheme') if isinstance(visitor, dict) else None
+            if scheme != 'https':
+                return send(308 if scheme == 'http' and method == 'GET' else 403)
         if method == 'GET' and path in ASSETS:
             asset = STATIC / ASSETS[path]
             return send(200, asset.read_bytes(), TYPES[asset.suffix])
@@ -287,7 +305,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data', type=Path, default=root / 'web-runtime')
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--cloudflare-host', type=str.lower)
     args = parser.parse_args()
+    if args.cloudflare_host is not None and not re.fullmatch(r'[a-z0-9.-]+', args.cloudflare_host):
+        parser.error('expected a Cloudflare hostname without scheme or port')
     groups = runtime.default_groups_file(args.data.parent)
     settings = runtime.load_runtime_settings(args.data, groups)
     config = runtime.Config(args.data, groups, threshold=settings.get('threshold', .50))
@@ -303,7 +324,7 @@ def main():
     password = secret.read_text(encoding='ascii').strip()
     if len(password) < 12:
         raise ValueError('面板访问码太短')
-    serve(Panel(directory, password), host='127.0.0.1', port=args.port, max_request_body_size=1024,
+    serve(Panel(directory, password, args.cloudflare_host), host='127.0.0.1', port=args.port, max_request_body_size=1024,
           max_request_header_size=16384, expose_tracebacks=False, channel_timeout=30)
 
 
