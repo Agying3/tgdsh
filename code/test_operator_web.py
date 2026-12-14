@@ -91,6 +91,28 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(self.request(path+'/restore', body=b'')['contacted'])
             self.assertEqual(web.Directory(self.data.config).listing()['people'], people)
 
+    def test_inbox_group_search_and_bounded_source_context(self):
+        with self.data.pipeline.db as db:
+            db.executemany("INSERT INTO messages(group_peer,message_id,sender_peer,sender,text) VALUES(?,?,?,?,?)",
+                [('resgroup',str(i),'399','邻居',f'消息{i}\n  sk-abcdefghijk') for i in range(30, 65)] +
+                [('elsewhere','32','400','其他人','不应跨群')])
+        people = self.login()
+        both, = [p for p in people if p['up'] and p['down']]
+        self.assertIn('资源群', both['groups'])
+        self.assertTrue(both['time'])
+        self.assertNotIn('full', both)
+        path = 'people/' + str(both['number'])
+        item = self.request(path)['sources'][0]
+        self.assertIn(item['quote'], item['full'])
+        route = '/context/' + item['ref']
+        context = self.request(path + route)
+        self.assertEqual(len(context['after']), 20)
+        self.assertIn('\n  ', context['after'][0]['text'])
+        self.assertNotRegex(str(context), 'abcdefghijk|不应跨群')
+        other = next(p for p in people if p['number'] != both['number'])
+        self.request('people/' + str(other['number']) + route, 404)
+        self.request(path + route, 401, HTTP_COOKIE='')
+
     def test_damaged_profile_and_redacted_source(self):
         with self.data.pipeline.db as db:
             db.execute("UPDATE upstream_profiles SET current_details_json='[' WHERE sender_peer='56'")

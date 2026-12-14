@@ -1,5 +1,6 @@
 """Standalone operator address book. No collectors, inference or message dispatch."""
 import argparse
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -21,28 +22,90 @@ import web_runtime as runtime
 from telegram_store import strip_credentials
 
 STATIC = Path(__file__).with_name('operator_web_static')
-ASSETS = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/sky.svg': 'sky.svg'}
+ASSETS = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
 TYPES = {'.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml'}
 
 
-def clean(value, limit=500):
+def redact(value):
     text = re.sub(r'(?i)(?:sk-|apikey_|api_key_)[a-z0-9_-]{8,}', '[已隐藏]', str(value or ''))
-    return ' '.join(strip_credentials(text).split())[:limit]
+    return strip_credentials(text)
+
+
+def clean(value, limit=500):
+    return ' '.join(redact(value).split())[:limit]
+
+
+def body(value, limit=16384):
+    text = redact(value)
+    return text if len(text) <= limit else text[:limit] + '\n…（仅展示前 %d 字）' % limit
 
 
 def attribution(kind):
     return {'user_verified': '用户已验证', 'operator_provided_unverified': '用户提供 · 未核实'}.get(kind, '群内自述')
 
 
+def sent(row):
+    stamp = str(row.get('time') or row.get('message_time') or '')
+    try:
+        if stamp.isdecimal():
+            return dt.datetime.fromtimestamp(int(stamp), dt.timezone.utc).isoformat()
+        date = dt.datetime.fromisoformat(stamp.replace(' (+08:00)', '+08:00'))
+        return (date if date.tzinfo else date.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ''
+
+
+def index_groups(db, people):
+    by_peer = {p['peer']: p for p in people.values()}
+    for p in people.values():
+        p['groups'] = set()
+        p['time'] = ''
+
+    def add(p, row):
+        if name := clean(row.get('group_name'), 100):
+            p['groups'].add(name)
+        p['time'] = max(p['time'], sent(row))
+
+    for peer, payload in db.execute("""SELECT r.sender_peer,q.payload_json FROM upstream_reviews r
+            JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
+            WHERE r.decision!='not_supplier'"""):
+        if peer in by_peer and 'up' in by_peer[peer]:
+            add(by_peer[peer], roster.parse_object(payload))
+    for p in people.values():
+        for row in p.get('down', []):
+            add(p, row)
+
+
 def source(row, lane):
-    return dict(lane=lane, group=clean(row.get('group_name'), 100),
-                time=clean(row.get('message_time') or row.get('time'), 45),
-                quote=clean(row.get('evidence')), kind=attribution(row.get('source_kind')),
-                link=upstream._source_link(dict(row, group_handle=row.get('group_handle') or row.get('handle'))))
+    group, mid = row.get('group_peer'), str(row.get('message_id') or '')
+    ref = hashlib.sha256(f'{group}:{mid}'.encode()).hexdigest()[:24] if group and mid.isdecimal() else ''
+    original = {k: body(row.get(k)) for k in ('evidence', 'text')}
+    quote = upstream._quote(original)
+    return dict(lane=lane, group=clean(row.get('group_name'), 100), time=sent(row), ref=ref,
+                quote='' if '[已隐藏]' in quote else quote,
+                full=original['text'] or original['evidence'], kind=attribution(row.get('source_kind')),
+                reason=clean(row.get('reason')), link=upstream._source_link(dict(row, group_handle=row.get('group_handle') or row.get('handle'))))
 
 
-def detail(db, person):
+def surrounding(db, group, mid):
+    def nearby(comparator, order):
+        rows = db.execute(f"""SELECT sender,text,message_time FROM messages WHERE group_peer=?
+                AND CAST(message_id AS INTEGER) {comparator} ? AND trim(text)<>''
+                ORDER BY CAST(message_id AS INTEGER) {order} LIMIT 20""", (group, int(mid)))
+        return [dict(sender=clean(r['sender'], 96), text=body(r['text'], 500), time=sent(dict(r))) for r in rows]
+    return dict(before=nearby('<', 'DESC')[::-1], after=nearby('>', 'ASC'))
+
+
+def detail(db, person, context=None):
     fields, notes, sources = [], [], []
+    origins = {}
+
+    def append(row, lane):
+        item = source(row, lane)
+        sources.append(item)
+        if item['ref']:
+            origins[item['ref']] = row['group_peer'], row['message_id']
+
     if 'up' in person:
         up = person['up']
         notes.append(['明确供货' if up['decision'] == 'supplier' else '潜在上游', clean(up['summary']) or '供货关系待核实'])
@@ -50,20 +113,31 @@ def detail(db, person):
             entry = up['details'].get(key)
             if isinstance(entry, dict) and entry.get('value'):
                 fields.append([label, clean(entry['value']), attribution(entry.get('source_kind')), clean(entry.get('time'), 45)])
-        rows = db.execute('''SELECT r.evidence,q.payload_json FROM upstream_reviews r
+        rows = db.execute('''SELECT r.group_peer,r.message_id,r.reason,r.evidence,q.payload_json FROM upstream_reviews r
             JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
-            WHERE r.sender_peer=? AND r.decision!='not_supplier' ORDER BY r.reviewed_at DESC, r.rowid DESC LIMIT 30''', (person['peer'],))
+            WHERE r.sender_peer=? AND r.decision!='not_supplier' ORDER BY (r.decision='supplier') DESC, r.reviewed_at DESC, r.rowid DESC LIMIT 30''', (person['peer'],))
         for row in rows:
-            sources.append(source(dict(roster.parse_object(row['payload_json']), evidence=row['evidence'], source_kind='group'), '上游'))
-        for row in db.execute('''SELECT r.evidence,n.source_kind,n.created_at AS time FROM upstream_reviews r
+            payload = roster.parse_object(row['payload_json'])
+            item = dict(payload, evidence=row['evidence'], reason=row['reason'], source_kind='group')
+            if payload:
+                item.update(group_peer=row['group_peer'], message_id=row['message_id'])
+            append(item, '上游')
+        # 与 Telegram 卡片一致，优先展示包含关键供货条件的单条原话。
+        signals = ('现签', '注入', 'RPM', '不复用', '先用后付')
+        sources.sort(key=lambda item: (sum(word in item['quote'] for word in signals), item['time']), reverse=True)
+        for row in db.execute('''SELECT r.reason,r.evidence,n.content AS text,n.source_kind,n.created_at AS time FROM upstream_reviews r
             JOIN upstream_operator_note_queue n ON n.incoming_message_id=r.message_id AND n.sender_peer=r.sender_peer
             WHERE r.group_peer='__operator__' AND r.sender_peer=? AND r.decision!='not_supplier'
             ORDER BY r.reviewed_at DESC LIMIT 30''', (person['peer'],)):
-            sources.append(source(dict(row), '上游'))
+            append(dict(row), '上游')
     if 'down' in person:
         down = person['down']
         notes.append(['下游客户', clean(down[0]['reason'] or down[0]['evidence'])])
-        sources.extend(source(row, '下游') for row in down[:30])
+        for row in down[:30]:
+            append(row, '下游')
+    if context is not None:
+        # @ADR-0007 只允许查看当前联系人的已展示来源，不能由浏览器指定任意群和消息号。
+        return surrounding(db, *origins[context]) if context in origins else None
     return dict(username=person['username'], notes=notes, fields=fields, sources=sources)
 
 
@@ -92,6 +166,7 @@ class Directory:
             with closing(upstream.UpstreamPipeline(self.config.database, self.config.outbox, threshold=self.config.threshold)) as pipeline, \
                     closing(roster.commands.LeadStates(str(self.state_path))) as states:
                 self.people = roster._load(pipeline, states)
+                index_groups(pipeline.db, self.people)
             self.version = stamp
         return self.people
 
@@ -102,16 +177,19 @@ class Directory:
             running = not lock.acquire()
             lock.release()
             return dict(running=running, people=[dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
+                        groups=sorted(p['groups']), time=p['time'],
+                        upSummary=clean(p.get('up', {}).get('summary'), 100),
+                        downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
                         username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted']) for p in people])
 
-    def person(self, number, action):
+    def person(self, number, action, context=None):
         with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             p = self.load().get(number)
             if not p:
                 return None
             if not action:
-                return detail(db, p)
+                return detail(db, p, context)
             contacted = action == 'contact'
             with db:
                 roster.set_contacts(db, {p['peer']: p['name']}, 'contacted' if contacted else 'restored')
@@ -190,6 +268,10 @@ class Panel:
                     return send(200, operator_monitor.snapshot(self.directory.config))
             if path == '/api/people' and method == 'GET':
                 return send(200, dict(self.directory.listing(), csrf=csrf))
+            context = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})/context/([a-f0-9]{24})', path)
+            if context and method == 'GET':
+                data = self.directory.person(int(context[1]), None, context[2])
+                return send(404 if data is None else 200, data)
             match = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})(?:/(contact|restore))?', path)
             if match and bool(match[2]) == (method == 'POST'):
                 data = self.directory.person(int(match[1]), match[2])

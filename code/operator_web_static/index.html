@@ -3,23 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>联系名单 · tgdsh</title>
+<title>线索收件箱 · tgdsh</title>
 <link rel="stylesheet" href="/style.css">
 <script defer src="/app.js"></script>
 </head>
 <body>
-<header><nav><div class="brand"><span data-icon="sail"></span>tgdsh</div><span class="divider"></span><span class="caption">运营工作台</span>
-<div id="tools" hidden><button id="bot" title="查看运行状态"></button><button id="refresh" title="刷新数据" aria-label="刷新数据" data-icon="refresh"></button><button id="logout" title="退出登录" aria-label="退出登录" data-icon="logout"></button></div></nav></header>
+<header><nav>
+<div class="brand"><svg viewBox="0 0 13 11" class="pixel" aria-hidden="true"><path fill="#573565" d="M1 0h4v1h1v1h1V1h1V0h4v1h1v5h-1v1h-1v1h-1v1H9v1H8v1H5v-1H4V9H3V8H2V7H1V6H0V1h1z"/><path fill="#ff81b8" d="M1 1h4v1h1v1h1V2h1V1h4v5h-1v1h-1v1H9v1H8v1H5V9H4V8H3V7H2V6H1z"/><path fill="white" d="M2 2h2v1H3v1H2z"/></svg>tgdsh</div>
+<div id="tools" hidden><button id="contactsTab">线索</button><button id="groupsTab">群聊</button><button id="statusTab" title="机器人运行状态">助手</button><button id="settingsTab">设置</button></div>
+<div class="spacer"></div>
+<button id="pet" hidden aria-label="查看机器人状态"><svg class="pixel cat" viewBox="0 0 29 20" aria-hidden="true">
+<g class="head"><path fill="#523965" d="M4 2h2v1h2v2h7V4h1V3h2V2h2v9h1v5h-2v2H4v-1H2v-2H1v-4h1V9h1V3h1z"/>
+<path fill="#fffafd" d="M4 4h2v1h1v1h9V5h1V4h2v7h1v5h-2v1H4v-1H3v-1H2v-4h1V9h1z"/><path fill="#f99ac7" d="M5 5h1v1h1v1H5zm13 0h-1v1h-1v1h2zM4 13h3v1H4zm12 0h3v1h-3z"/>
+<path class="eyes" fill="#473159" d="M6 10h2v3H6zm9 0h2v3h-2z"/><path fill="#473159" d="M9 13h1v1h1v-1h1v1h1v-1h1v2H9z"/></g>
+<path class="keyboard" fill="#715597" d="M2 17h20v3H2zM4 16h3v1H4zm9 0h4v1h-4z"/></svg><b id="mood"></b></button>
+<time id="clock"></time></nav></header>
 <main>
-<section id="login" hidden>
-<div class="scene"></div>
-<form id="sign"><h1>登录工作台</h1><p>输入访问码，查看联系名单。</p>
-<label for="key">访问码</label><input id="key" name="password" type="password" autocomplete="current-password" placeholder="粘贴访问码" required maxlength="256">
-<button class="primary">进入名单 <span data-icon="right"></span></button><small id="error" role="alert"></small></form>
-</section>
+<section id="login" class="window" hidden><div class="title"><span class="mail"></span>tgdsh <small>/ login.exe</small></div>
+<form id="sign"><h1>线索收件箱</h1><label for="key">访问码</label><input id="key" name="password" type="password" autocomplete="current-password" placeholder="输入访问码" required maxlength="256">
+<button class="primary">进入工作台 <span data-icon="right"></span></button><small id="error" role="alert"></small></form></section>
 <div id="loading" role="status">正在打开工作台…</div>
-<div id="desk" hidden>
-<div class="views" role="group" aria-label="工作台页面"><button id="contactsTab" aria-pressed="true"><i data-icon="people"></i>联系名单</button><button id="statusTab" aria-pressed="false"><i data-icon="pulse"></i>运行状态</button></div>
+<button id="restore" hidden><span class="mail"></span>打开工作台</button>
+<div id="desk" class="window" hidden>
+<div class="title"><span class="mail"></span><span id="caption">线索收件箱</span><small id="exe">/ inbox.exe</small><div class="spacer"></div>
+<button id="min" title="最小化" aria-label="最小化">−</button><button id="max" title="最大化" aria-label="最大化">□</button><button id="close" title="关闭并退出登录" aria-label="关闭并退出登录">×</button></div>
 <section id="monitor" aria-label="运行状态" hidden>
 <div class="overview"><div class="monitorHead"><i data-icon="pulse"></i><span>机器人状态</span><small id="checked"></small></div>
 <h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div></div>
@@ -27,17 +34,14 @@
 <div id="metrics"></div><div id="alerts" hidden></div><div id="events"></div></div>
 </section>
 <div id="contacts">
-<section class="hero"><h1>联系名单</h1>
-<div class="stats"><div><span><i data-icon="people"></i>全部联系人</span><b id="total"></b></div><div><span><i data-icon="clock"></i>未联系</span><b id="todo"></b></div><div><span><i data-icon="check"></i>已联系</span><b id="done"></b></div></div>
-</section>
-<section class="book" aria-label="联系人">
-<div class="bar"><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all" aria-pressed="true">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div>
-<label class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索昵称或用户名" aria-label="搜索昵称或用户名"></label>
-<label class="select"><i data-icon="filter"></i><select id="state" aria-label="联系状态"><option value="all">全部状态</option><option value="todo">未联系</option><option value="done">已联系</option></select><i data-icon="down"></i></label>
-<label class="select"><i data-icon="lines"></i><select id="depth" aria-label="展开程度"><option value="0">仅昵称</option><option value="1">看摘要</option><option value="2">全展开</option></select><i data-icon="down"></i></label></div>
-<div class="labels"><span id="count" aria-live="polite"></span><span>已联系</span></div>
-<div id="rows"></div>
-<footer><span id="range"></span><div><button id="prev" aria-label="上一页" data-icon="left"></button><span id="page"></span><button id="next" aria-label="下一页" data-icon="right"></button></div></footer>
-</section></div></div>
-</main><div id="toast" role="status" hidden></div>
+<div class="bar"><div class="tabs" id="states"><button data-state="todo"><i data-icon="inbox"></i>未联系 <small></small></button><button data-state="done"><i data-icon="check"></i>已联系 <small></small></button></div>
+<label class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索昵称、账号或群名" aria-label="搜索昵称、账号或群名"></label>
+<button id="refresh" title="刷新名单和状态" aria-label="刷新名单和状态" data-icon="refresh"></button></div>
+<div class="split"><aside><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div><div id="rows"></div></aside>
+<section id="reader" aria-label="线索详情"><button id="back"><i data-icon="left"></i>返回名单</button><div id="detail"></div><div class="actions" hidden><span id="position"></span><button id="next">下一位 <i data-icon="right"></i></button><button id="mark" class="primary"></button></div></section></div></div>
+<footer><button id="bot" title="查看运行状态">正在读取…</button><span id="groups"></span><div class="spacer"></div><span id="sync"></span><i class="grip"></i></footer></div>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle"><div class="title"><span id="dialogTitle"></span><div class="spacer"></div><button id="dismiss" aria-label="关闭对话框">×</button></div><div id="content"></div></dialog>
+<div id="toast" role="status" hidden></div>
+<template id="envelope"><svg class="pixel" viewBox="0 0 22 17" aria-hidden="true"><path fill="#55396d" d="M0 1h22v16H0z"/><path fill="#fffcf8" d="M1 2h20v14H1z"/><path fill="#ffd2e5" d="M1 4h2v2h3v2h3v2h4V8h3V6h3V4h2v12H1z"/><path fill="#765281" d="M1 3h2v2h3v2h3v2h4V7h3V5h3V3h2v2h-2v1h-2v2h-3v2H8V8H5V6H3V5H1z"/><path fill="#ee609e" d="M8 8h2v1h2V8h2v3h-1v1h-1v1h-2v-1H9v-1H8z"/></svg></template>
 </body></html>
