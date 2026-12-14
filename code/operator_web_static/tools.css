@@ -74,3 +74,19 @@
 .auditRow time {grid-column:1/-1;color:var(--muted);font-size:11px}
 body[data-role="readonly"] #bulkToolbar {display:none!important}
 body[data-role="readonly"] #mark {display:none!important}
+
+
+/* Keep destructive or state-changing confirmations inside the pixel-workstation UI. */
+#dialog:has(.confirmPanel) {width:min(510px,92vw)}
+#dialog:has(.confirmPanel) #content {padding:24px}
+.confirmPanel {display:grid;grid-template-columns:42px minmax(0,1fr);gap:14px;align-items:start}
+.confirmMark {display:grid;place-items:center;width:38px;height:38px;border:1px solid var(--pink);background:var(--blush);color:var(--pink);box-shadow:var(--raised);font:700 23px var(--mono)}
+.confirmCopy {display:grid;gap:8px}
+.confirmCopy h2 {color:var(--ink);font-size:19px}
+.confirmCopy p {line-height:1.75}
+.confirmCopy small {padding-top:5px}
+.confirmActions {grid-column:1/-1;display:flex;justify-content:flex-end;gap:10px;margin-top:10px;padding-top:14px;border-top:1px solid var(--line)}
+.confirmActions button {min-height:38px;padding:7px 15px;border:1px solid var(--edge);box-shadow:2px 2px var(--hard)}
+.confirmActions .secondary {background:var(--wash)}
+.confirmActions .primary {background:var(--cta);font-weight:700}
+@media(max-width:420px){#dialog:has(.confirmPanel) #content{padding:18px}.confirmPanel{grid-template-columns:32px minmax(0,1fr);gap:10px}.confirmMark{width:30px;height:30px;font-size:19px}.confirmActions{gap:8px}.confirmActions button{flex:1;padding-inline:6px}}

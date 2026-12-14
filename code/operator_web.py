@@ -422,7 +422,16 @@ class Panel:
                 return send(200, readonly_groups(result) if user['role'] == 'readonly' else result)
             if path == '/api/status' and method == 'GET':
                 with self.directory.lock:
-                    return send(200, operator_monitor.snapshot(self.directory.config))
+                    result = operator_monitor.snapshot(self.directory.config)
+                    try:
+                        result['analysis_pipelines'] = operator_runtime_control.current_mode(
+                            self.directory.config, {'upstream': result.get('upstream'),
+                                                    'downstream': result.get('downstream')})
+                        result['upstream'] = result['analysis_pipelines']['upstream']
+                        result['downstream'] = result['analysis_pipelines']['downstream']
+                    except (OSError, sqlite3.Error):
+                        pass
+                    return send(200, result)
             if path == '/api/runtime/start' and method == 'POST':
                 if user['role'] != 'admin':
                     return send(403)
@@ -433,6 +442,38 @@ class Panel:
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                     operator_audit.record(box.db, user['username'], 'runtime.start',
                                           'started' if result.get('started') else 'already_running')
+                return send(code, result)
+            if path == '/api/runtime/control' and method == 'POST':
+                if user['role'] != 'admin':
+                    return send(403)
+                try:
+                    size = int(env.get('CONTENT_LENGTH') or 0)
+                    if not 0 < size <= 1024:
+                        return send(400)
+                    payload = json.loads(env['wsgi.input'].read(size).decode('utf-8'))
+                except (ValueError, TypeError, UnicodeDecodeError, RecursionError):
+                    return send(400)
+                if not isinstance(payload, dict) or set(payload) - {'action', 'mode'}:
+                    return send(400)
+                action, mode = payload.get('action'), payload.get('mode')
+                if (action not in {'start', 'stop', 'mode'}
+                        or (action in {'start', 'mode'} and mode is not None and mode not in {'upstream', 'downstream', 'both'})
+                        or (action == 'mode' and mode is None)
+                        or (action == 'stop' and mode is not None)):
+                    return send(400)
+                try:
+                    if action == 'stop':
+                        code, result = operator_runtime_control.stop(self.directory.config)
+                    elif action == 'mode':
+                        lanes = operator_runtime_control.set_mode(self.directory.config, mode)
+                        code, result = 200, {'mode': mode, 'analysis_pipelines': lanes, 'message': '筛选方向已即时更新。'}
+                    else:
+                        code, result = operator_runtime_control.start(self.directory.config, mode=mode or 'both')
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    return send(503, {'error': clean(str(exc), 700) or '无法更新机器人状态。'})
+                with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                    operator_audit.record(box.db, user['username'], 'runtime.' + action,
+                                          str(mode or result.get('stopping') or result.get('started') or 'updated'))
                 return send(code, result)
             if path == '/api/people' and method == 'GET':
                 return send(200, dict(self.directory.listing(user['role']), csrf=csrf, user=user))

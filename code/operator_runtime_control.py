@@ -54,22 +54,74 @@ def _startup_error(log_path):
     return "启动失败：" + text[-700:]
 
 
-def start(config, *, popen=subprocess.Popen, wait=time.sleep):
+def set_mode(config, mode):
+    """Persist the independently controlled analysis lanes for the runtime."""
+    if mode not in {"upstream", "downstream", "both"}:
+        raise ValueError("运行模式无效")
+    import command_entry
+    store = command_entry.CommandStore(str(config.audit))
+    try:
+        values = {"upstream_enabled": mode in {"upstream", "both"},
+                  "downstream_enabled": mode in {"downstream", "both"}}
+        for key, enabled in values.items():
+            store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP",
+                             (key, "1" if enabled else "0"))
+        store.db.commit()
+    finally:
+        store.close()
+    return values
+
+
+def current_mode(config, fallback=None):
+    import command_entry
+    store = command_entry.CommandStore(str(config.audit))
+    try:
+        values = {}
+        for lane, key in (("upstream", "upstream_enabled"), ("downstream", "downstream_enabled")):
+            row = store.db.execute("SELECT value FROM runtime_control WHERE key=?", (key,)).fetchone()
+            values[lane] = (str(row[0]).casefold() in {"1", "true", "yes", "on"} if row
+                            else bool((fallback or {}).get(lane, True)))
+        return values
+    finally:
+        store.close()
+
+
+def stop(config):
+    """Request graceful shutdown; the runtime drains its current unit of work."""
+    running = bool(operator_monitor.snapshot(config).get("running"))
+    if running:
+        config.stop.parent.mkdir(parents=True, exist_ok=True)
+        config.stop.touch()
+    return 202 if running else 200, {"stopping": running,
+                                      "message": "已请求机器人停止，正在结束当前任务。" if running else "机器人当前未运行。"}
+
+
+def start(config, *, mode=None, popen=subprocess.Popen, wait=time.sleep):
     """Request one detached local runtime start; the runtime lock remains authoritative."""
     # @ADR-0007 Keep the Telegram worker separate from the public web process; only
     # an authenticated administrator can request a local child process start.
+    if mode is not None:
+        set_mode(config, mode)
     if operator_monitor.snapshot(config).get("running"):
-        return 200, {"started": False, "message": "机器人已经在运行。"}
+        return 200, {"started": False, "message": "机器人已经在运行，筛选方向已即时更新。"}
     if not config.groups.is_file() or not _RUNTIME.is_file():
         raise RuntimeError("机器人运行配置不完整")
 
+    # Derive the product root from the actual groups file. Packaged Codex installs
+    # redirect LocalAppData, so relying on the shell's default root breaks gotd lookup.
+    product_root = config.groups.resolve().parent.parent
+    settings = web_runtime.load_runtime_settings(config.data, config.groups)
+    tg_config = Path(settings.get("tg_config") or product_root / "gotd-cli" / "gotd.cli.yaml").resolve()
+    if not tg_config.is_file():
+        raise RuntimeError("gotd 登录配置不存在：请检查本机 gotd-cli 配置目录。")
+    settings.setdefault("tg_config", str(tg_config))
     command = [sys.executable, str(_RUNTIME), "run", "--data-dir", str(config.data),
                "--groups", str(config.groups), "--cdp", config.cdp]
-    settings = web_runtime.load_runtime_settings(config.data, config.groups)
     log_path = config.data / "web-runtime-startup.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     options = {"cwd": str(_CODE), "stdin": subprocess.DEVNULL,
-               "close_fds": True, "env": _runtime_environment(settings, config.data.parent)}
+               "close_fds": True, "env": _runtime_environment(settings, product_root)}
     if os.name == "nt":
         options["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0x00000008) |
                                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) |

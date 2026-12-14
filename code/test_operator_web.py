@@ -63,6 +63,33 @@ class PanelTests(unittest.TestCase):
             self.request('runtime/start', 403, b'')
         start.assert_not_called()
 
+    def test_runtime_control_supports_admin_modes_and_rejects_readonly(self):
+        self.login()
+        payload = json.dumps({'action': 'mode', 'mode': 'upstream'}).encode()
+        with patch.object(web.operator_runtime_control, 'set_mode', return_value={
+                'upstream_enabled': True, 'downstream_enabled': False}) as set_mode:
+            result = self.request('runtime/control', 200, payload)
+        self.assertEqual(result['mode'], 'upstream')
+        set_mode.assert_called_once_with(self.directory.config, 'upstream')
+
+        salt = b"s" * 16
+        store = web.operator_auth.UserStore({'i': {'role': 'readonly', 'salt': salt,
+            'expected': web.operator_auth._derive('readonly-test', salt, 100_000), 'iterations': 100_000}})
+        self.app = web.Panel(self.directory, store)
+        self.request('login', body=json.dumps({'username': 'i', 'password': 'readonly-test'}).encode())
+        self.csrf = self.request('people')['csrf']
+        with patch.object(web.operator_runtime_control, 'stop') as stop:
+            self.request('runtime/control', 403, json.dumps({'action': 'stop'}).encode())
+        stop.assert_not_called()
+
+    def test_runtime_control_rejects_invalid_payload_and_applies_start_mode(self):
+        self.login()
+        self.request('runtime/control', 400, b'{"action":"mode"}')
+        with patch.object(web.operator_runtime_control, 'start', return_value=(202, {
+                'started': True, 'message': 'started'})) as start:
+            self.request('runtime/control', 202, json.dumps({'action': 'start', 'mode': 'downstream'}).encode())
+        start.assert_called_once_with(self.directory.config, mode='downstream')
+
     def test_readonly_hides_telegram_identity_and_group_metadata(self):
         salt = b"r" * 16
         expected = web.operator_auth._derive('readonly-test', salt, 100_000)

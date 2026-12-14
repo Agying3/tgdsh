@@ -69,6 +69,10 @@ class BrowserTests(unittest.TestCase):
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.set_default_timeout(6000)
             page.goto('http://127.0.0.1:%d/' % server.server_port)
+            page.set_viewport_size({'width':390,'height':820})
+            for selector in ('#sign button', '.account-option', '#key'):
+                self.assertIn('rgba(0, 0, 0, 0)', page.eval_on_selector(selector, '(el) => getComputedStyle(el).webkitTapHighlightColor'))
+            page.set_viewport_size({'width':1320,'height':900})
             page.locator('input[name=loginAccount][value=admin]').check()
             page.fill('#key', 'test-pass')
             page.click('#sign button')
@@ -203,6 +207,26 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#scope')).to_have_text('最后一次运行记录')
             expect(page.locator('.metric')).to_have_count(4)
             expect(page.locator('#alerts')).to_contain_text('上游队列')
+            start_requests = []
+            page.route('**/api/runtime/control', lambda route: (
+                start_requests.append(route.request.method),
+                route.fulfill(status=200, content_type='application/json', body='{"message":"演示启动成功"}')))
+            page.select_option('#runtimeMode', 'upstream')
+            page.click('#startBot')
+            expect(page.locator('#dialog .confirmPanel')).to_be_visible()
+            expect(page.locator('#dialog')).to_contain_text('只会向指定运营账号汇报')
+            for width in [390, 320]:
+                page.set_viewport_size({'width': width, 'height': 820})
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                self.assertIn('rgba(0, 0, 0, 0)', page.evaluate('getComputedStyle(document.querySelector("button")).webkitTapHighlightColor'))
+                self.assertTrue(page.locator('#dialog .confirmActions button').nth(0).is_visible())
+            page.get_by_role('button', name='暂不启动').click()
+            self.assertEqual(start_requests, [])
+            page.click('#startBot')
+            page.locator('#content .confirmActions .primary').click()
+            expect(page.locator('#toast')).to_contain_text('演示启动成功')
+            self.assertEqual(start_requests, ['POST'])
+            page.set_viewport_size({'width': 1320, 'height': 900})
             for width in [1320, 768, 390, 320]:
                 page.set_viewport_size({'width': width, 'height': 900})
                 self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))

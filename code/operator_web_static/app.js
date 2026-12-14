@@ -49,7 +49,8 @@ async function api(path, body) {
   if (csrf) headers['X-CSRF'] = csrf;
   let response;
   try {
-    response = await fetch('/api/' + path, {method:body === undefined ? 'GET' : 'POST', body, headers,
+    response = await fetch('/api/' + path, {method:body === undefined ? 'GET' : 'POST', body,
+      headers:{...headers,...(body !== undefined && typeof body === 'string' ? {'Content-Type':'application/json'} : {})},
       signal:AbortSignal.timeout(20000), cache:'no-store'});
   } catch { throw Error('连接中断，请刷新重试'); }
   if (response.status === 401 && path !== 'login') {
@@ -89,9 +90,15 @@ function renderMonitor(s) {
   $('bot').textContent = $('condition').textContent = label;
   if (s.running) startRequested = false;
   const startButton = $('startBot');
-  startButton.hidden = role !== 'admin' || !(startRequested || ['stopped','offline','unexpected'].includes(s.state));
+  const isStopped = ['stopped','offline','unexpected'].includes(s.state);
+  startButton.hidden = role !== 'admin' || !(startRequested || isStopped);
   startButton.disabled = startRequested;
   startButton.textContent = startRequested ? '正在启动…' : '启动机器人';
+  $('runtimeControls').hidden = role !== 'admin';
+  $('stopBot').hidden = !s.running || s.state === 'stopping';
+  const currentMode = s.upstream === false ? 'downstream' : s.downstream === false ? 'upstream' : 'both';
+  $('runtimeMode').value = currentMode;
+  $('applyMode').disabled = role !== 'admin';
   $('pet').title = label + ' · 查看运行状态';
   $('groups').textContent = s.groups == null ? '群数未知' : `${historical ? '上次 ' : ''}${s.groups} 个群`;
   updatePet(['paused','offline','stopped','stopping'].includes(s.state) ? 'sleep' :
@@ -195,19 +202,45 @@ function view(status) {
   if (status) updateStatus();
 }
 $('statusTab').onclick = $('pet').onclick = $('bot').onclick = () => view(true);
-$('startBot').onclick = async () => {
-  if (role !== 'admin' || !window.confirm('启动本机 Telegram 机器人？启动后会开始监听已配置的群聊并运行上下游筛选。')) return;
-  startRequested = true; $('startBot').disabled = true; $('startBot').textContent = '正在启动…';
+function confirmAction(title, heading, description, note, actionLabel) {
+  return new Promise(resolve => {
+    const card = node('section','confirmPanel');
+    const mark = node('span','confirmMark','!');
+    mark.setAttribute('aria-hidden','true');
+    const body = node('div','confirmCopy');
+    body.append(node('h2','',heading),node('p','',description),node('small','',note));
+    const actions = node('div','confirmActions');
+    const cancel = button('暂不启动',() => $('dialog').close('cancel'),'secondary');
+    const confirm = button(actionLabel,() => $('dialog').close('confirm'),'primary');
+    cancel.autofocus = true;
+    actions.append(cancel,confirm);
+    card.append(mark,body,actions);
+    popup(title,card);
+    const dialog = $('dialog');
+    const finish = () => resolve(dialog.returnValue === 'confirm');
+    dialog.addEventListener('close',finish,{once:true});
+    cancel.focus();
+  });
+}
+async function controlRuntime(action, mode) {
+  const names = {both:'上下游同时筛选',upstream:'只找上游',downstream:'只找下游'};
+  if (action === 'start' && !await confirmAction('启动机器人',`启动并${names[mode]}吗？`,
+      '机器人会持续监听已配置的群聊；你可以随时停止或切换筛选方向。',
+      '机器人只会向指定运营账号汇报，不会主动私聊群成员。','启动机器人')) return;
+  if (action === 'stop' && !await confirmAction('停止机器人','要停止群消息监听和筛选吗？',
+      '当前正在处理的任务结束后，机器人会退出。','网页控制面板仍可继续使用。','停止机器人')) return;
   try {
-    const result = await api('runtime/start', '');
-    toast(result.message || '启动请求已发送');
-    updateStatus();
-    setTimeout(() => { if (startRequested) { startRequested = false; updateStatus(); } }, 60000);
-  } catch (error) {
-    startRequested = false; $('startBot').disabled = false; $('startBot').textContent = '启动机器人';
-    toast(error.message || '启动失败，请检查本机配置');
-  }
-};
+    const result = await api('runtime/control', JSON.stringify({action,mode}));
+    toast(result.message || '控制请求已完成'); updateStatus();
+    if (action === 'start') {
+      startRequested = true; $('startBot').disabled = true; $('startBot').textContent = '正在启动…';
+      setTimeout(() => { if (startRequested) { startRequested = false; updateStatus(); } }, 60000);
+    }
+  } catch (error) { toast(error.message || '无法更新机器人状态'); }
+}
+$('startBot').onclick = () => controlRuntime('start',$('runtimeMode').value);
+$('stopBot').onclick = () => controlRuntime('stop');
+$('applyMode').onclick = () => controlRuntime('mode',$('runtimeMode').value);
 $('contactsTab').onclick = () => { view(false); $('desk').classList.remove('reading'); };
 window.onhashchange = () => selectView(location.hash === '#status');
 $('min').onclick = () => { $('desk').hidden = true; $('restore').hidden = false; };

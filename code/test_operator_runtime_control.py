@@ -10,7 +10,12 @@ class RuntimeControlTests(unittest.TestCase):
         self.data = fixtures.OperatorListTests()
         self.addCleanup(self.data.doCleanups)
         self.data.setUp()
+        product_root = self.data.config.data.parent
+        gotd = product_root / "gotd-cli"
+        gotd.mkdir(parents=True, exist_ok=True)
+        self.data.config.groups = gotd / "groups.json"
         self.data.config.groups.write_text('{"groups": []}', encoding="utf-8")
+        (gotd / "gotd.cli.yaml").write_text("config: test\n", encoding="utf-8")
 
     def test_existing_runtime_is_not_started_again(self):
         with patch.object(control.operator_monitor, "snapshot", return_value={"running": True}):
@@ -73,6 +78,29 @@ class RuntimeControlTests(unittest.TestCase):
                 control.start(self.data.config, popen=popen, wait=lambda _: None)
         self.assertEqual(launched["env"]["MODEL_REVIEW_API_KEY"], "test-secret")
         self.assertEqual(launched["env"]["DSHTARGETBOT_HOME"], str(self.data.config.data.parent.resolve()))
+
+
+    def test_mode_switch_persists_independent_lanes(self):
+        self.assertEqual(control.set_mode(self.data.config, "upstream"),
+                         {"upstream_enabled": True, "downstream_enabled": False})
+        self.assertEqual(control.set_mode(self.data.config, "downstream"),
+                         {"upstream_enabled": False, "downstream_enabled": True})
+        self.assertEqual(control.set_mode(self.data.config, "both"),
+                         {"upstream_enabled": True, "downstream_enabled": True})
+        with self.assertRaises(ValueError):
+            control.set_mode(self.data.config, "neither")
+
+    def test_stop_only_requests_shutdown_when_runtime_is_alive(self):
+        with patch.object(control.operator_monitor, "snapshot", return_value={"running": False}):
+            code, result = control.stop(self.data.config)
+        self.assertEqual(code, 200)
+        self.assertFalse(result["stopping"])
+        self.assertFalse(self.data.config.stop.exists())
+        with patch.object(control.operator_monitor, "snapshot", return_value={"running": True}):
+            code, result = control.stop(self.data.config)
+        self.assertEqual(code, 202)
+        self.assertTrue(result["stopping"])
+        self.assertTrue(self.data.config.stop.exists())
 
 
 if __name__ == "__main__":
