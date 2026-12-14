@@ -8,6 +8,7 @@ from pathlib import Path
 from wsgiref.simple_server import make_server, WSGIRequestHandler, WSGIServer
 
 import operator_web as web
+import operator_auth
 import test_operator_list as fixtures
 
 
@@ -27,10 +28,11 @@ class BrowserTests(unittest.TestCase):
         data = fixtures.OperatorListTests()
         self.addCleanup(data.doCleanups)
         data.setUp()
-        data.vendors([55, 56, *range(100, 116)])
+        data.vendors([55, 56, *range(100, 116), 300])
         data.buyers()
         with data.pipeline.db as db:
             db.execute("UPDATE upstream_profiles SET last_seen_at='2020-01-01'")
+            db.execute("UPDATE upstream_profiles SET display_name='芒星广告代发_01' WHERE sender_peer='300'")
             examples = [
                 ('晴川云', '自营 CCMax 号池，支持现签和先用后付。可提供小量测试，报价需进一步确认。', '我们是自营号池，现签不复用，支持先用后付，可以先小量试一下。'),
                 ('海风科技', '提供多渠道 API 中转服务', '可供货'), ('林檎', '有稳定的模型资源，可按量结算', '可供货'),
@@ -53,7 +55,10 @@ class BrowserTests(unittest.TestCase):
         web.runtime.write_status(data.config, phase='stopping', watch_groups={'group':{'status':'watching'}},
             analysis_pipelines={'upstream':True,'downstream':True}, upstream={'pending':93,'failed':2},
             jev_backlog={'pending':12000}, review={'queue':{'pending':3}}, phase_since=1700000000)
-        server = make_server('127.0.0.1', 0, web.Panel(web.Directory(data.config), 'test-code'), handler_class=Quiet, server_class=BrowserServer)
+        salt = b'browser-test-salt'
+        credentials = operator_auth.UserStore({'admin': {'role': 'admin', 'salt': salt,
+            'expected': operator_auth._derive('test-pass', salt), 'iterations': operator_auth.ITERATIONS}})
+        server = make_server('127.0.0.1', 0, web.Panel(web.Directory(data.config), credentials), handler_class=Quiet, server_class=BrowserServer)
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -64,9 +69,33 @@ class BrowserTests(unittest.TestCase):
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.set_default_timeout(6000)
             page.goto('http://127.0.0.1:%d/' % server.server_port)
-            page.fill('#key', 'test-code')
+            page.locator('input[name=loginAccount][value=admin]').check()
+            page.fill('#key', 'test-pass')
             page.click('#sign button')
             expect(page.locator('.person')).to_have_count(19)
+            expect(page.locator('#relayNote')).to_contain_text('1 个')
+            page.locator('#identityToggle').click()
+            page.locator('[data-identity=username]').click()
+            expect(page.locator('.person')).to_have_count(2)
+            page.locator('#identityToggle').click()
+            page.locator('[data-identity=nickname]').click()
+            expect(page.locator('.person')).to_have_count(17)
+            page.locator('#identityToggle').click()
+            page.locator('[data-identity=all]').click()
+            expect(page.locator('.person')).to_have_count(19)
+            page.locator('.personSelect').nth(0).check()
+            page.locator('.personSelect').nth(1).check()
+            expect(page.locator('#selectionCount')).to_have_text('已选 2 位')
+            page.click('#bulkAction')
+            expect(page.locator('.person')).to_have_count(17)
+            page.click('[data-state=done]')
+            expect(page.locator('.person')).to_have_count(2)
+            page.check('#selectVisible')
+            page.click('#bulkAction')
+            expect(page.locator('#rows .empty')).to_be_visible()
+            page.click('[data-state=todo]')
+            expect(page.locator('.person')).to_have_count(19)
+            self.assertEqual(page.evaluate("getComputedStyle(document.body,'::selection').backgroundColor"), 'rgb(224, 214, 255)')
             expect(page.locator('#bot')).to_have_text('已按指令停止')
             expect(page.locator('#pet')).to_have_attribute('data-mode','sleep')
             def check_popup(name):
@@ -90,15 +119,25 @@ class BrowserTests(unittest.TestCase):
             page.locator('.searchHelp .group').filter(has_text='低于').click()
             expect(page.locator('.person')).to_have_count(18)
             page.fill('#query', '')
+            page.locator('#identityToggle').click()
+            page.locator('[data-identity=nickname]').click()
             page.click('#noticeTab')
             expect(page.locator('.noticeItem')).not_to_have_count(0)
+            unread_before = page.locator('.noticeItem.unread').count()
+            page.locator('.noticeItem.unread .noticeSelect').nth(0).check()
+            page.locator('.noticeItem.unread .noticeSelect').nth(1).check()
+            page.get_by_role('button', name='标记所选已读').click()
+            expect(page.locator('.noticeItem.unread')).to_have_count(unread_before - 2)
+            expect(page.locator('.readBy').first).to_contain_text('admin')
             check_popup('notifications')
             page.select_option('.delivery select','web')
             page.click('.delivery button')
             expect(page.locator('.saved')).to_be_visible()
-            page.click('.noticeHead button')
+            page.get_by_role('button', name='全部已读').click()
             expect(page.locator('.noticeHead')).to_contain_text('0 条未读')
-            page.click('#dismiss')
+            page.locator('.noticeOpen').filter(has_text='晴川云').first.click()
+            expect(page.locator('#identityToggle')).to_contain_text('\u6240\u6709\u8eab\u4efd')
+            expect(page.locator('.personHead h1')).to_have_text('晴川云')
             page.click('#statsTab')
             expect(page.locator('.trendDay')).to_have_count(7)
             check_popup('statistics')
@@ -187,7 +226,22 @@ class BrowserTests(unittest.TestCase):
             page.click('#settingsTab')
             page.locator('.setting input').first.check()
             expect(page.locator('body')).to_have_class('night')
+            self.assertEqual(page.evaluate("getComputedStyle(document.body,'::selection').backgroundColor"), 'rgb(103, 75, 135)')
             page.click('#dismiss')
+            page.click('#settingsTab')
+            page.locator('.setting input').last.check()
+            page.click('#dismiss')
+            expect(page.locator('.personMain strong').first).to_be_visible()
+            expect(page.locator('.personSelect').first).to_be_visible()
+            with data.pipeline.db as db:
+                web.roster.set_contacts(db, {str(n):f'测试{n}' for n in range(1000,1102)}, 'restored')
+            page.reload()
+            expect(page.locator('.person')).to_have_count(120)
+            page.check('#selectVisible')
+            expect(page.locator('.personSelect:checked')).to_have_count(100)
+            expect(page.locator('.personSelect:disabled')).to_have_count(20)
+            page.click('#bulkAction')
+            expect(page.locator('.person')).to_have_count(20)
             page.click('#min')
             page.click('#restore')
             page.click('#max')

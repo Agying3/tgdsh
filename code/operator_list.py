@@ -3,6 +3,7 @@ import html
 import json
 import re
 import sqlite3
+import unicodedata
 from contextlib import closing
 
 import command_entry as commands
@@ -19,6 +20,21 @@ CREATE TABLE IF NOT EXISTS operator_list_replies (
 """
 PAGE = 10
 HELP = "发 #list 查看未联系名单，可加 上游、下游、已联系 或 全部。发 详情 03、01 03 已联系 或 恢复 03。"
+RELAY_NAME_ALIASES = ("港澳台盗刷官key", "亿鸿发", "芒星广告代发")
+
+
+def _identity_text(value):
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return "".join(char for char in normalized if char.isalnum())
+
+
+def is_relay_identity(name, username=""):
+    """Only hide known names and numbered copies. Never merge their Telegram IDs."""
+    for value in (name, username):
+        candidate = re.sub(r'^\d+|\d+$', '', _identity_text(value))
+        if candidate in RELAY_NAME_ALIASES:
+            return True
+    return False
 
 
 def parse(text):

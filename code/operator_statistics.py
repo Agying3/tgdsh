@@ -30,7 +30,8 @@ def snapshot(directory):
                 names[group] = strip_credentials(str(name))[:100]
 
     with directory.lock:
-        people = list(directory.load().values())
+        people = [p for p in directory.load().values() if p['peer'] not in directory.hidden_peers]
+        hidden_peers = directory.hidden_peers
     for p in people:
         for row in p.get('down', []):
             hit('down', p['peer'], row['group_peer'], row.get('group_name'), row.get('reviewed_at'))
@@ -40,7 +41,8 @@ def snapshot(directory):
                 CASE WHEN json_valid(q.payload_json) THEN json_extract(q.payload_json,'$.group_name') END,r.reviewed_at
                 FROM upstream_reviews r LEFT JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
                 WHERE r.decision IN ('supplier','pending')'''):
-            hit('up', peer, group, name, when)
+            if peer not in hidden_peers:
+                hit('up', peer, group, name, when)
         start = next(iter(days))
         for day, count in db.execute("SELECT date(collected_at,'localtime'),count(*) FROM messages GROUP BY 1"):
             if day in days:

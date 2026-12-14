@@ -16,10 +16,13 @@ from http import HTTPStatus
 from pathlib import Path
 
 import operator_list as roster
+import operator_audit
+import operator_auth
 import operator_monitor
 import operator_statistics
 import operator_notifications
 import upstream_pipeline as upstream
+from review_notify import NotificationOutbox
 import web_runtime as runtime
 from telegram_store import strip_credentials
 
@@ -171,17 +174,22 @@ class Directory:
             with closing(upstream.UpstreamPipeline(self.config.database, self.config.outbox, threshold=self.config.threshold)) as pipeline, \
                     closing(roster.commands.LeadStates(str(self.state_path))) as states:
                 self.people = roster._load(pipeline, states)
+                # Web filtering is reversible. Keep the original roster, evidence and stable IDs intact.
+                self.hidden_peers = {p['peer'] for p in self.people.values()
+                                     if roster.is_relay_identity(p['name'], p['username'])}
                 index_groups(pipeline.db, self.people)
             self.version = stamp
         return self.people
 
     def listing(self):
         with self.lock:
-            people = sorted(self.load().values(), key=roster._rank, reverse=True)
+            all_people = sorted(self.load().values(), key=roster._rank, reverse=True)
+            people = [p for p in all_people if p['peer'] not in self.hidden_peers]
             lock = runtime.InstanceLock(self.config.lock)
             running = not lock.acquire()
             lock.release()
-            return dict(running=running, people=[dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
+            return dict(running=running, relayHiddenCount=len(all_people) - len(people),
+                        people=[dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
                         groups=sorted(p['groups']), time=p['time'],
                         facts={k: clean(v.get('value'), 300) for k, v in p.get('up', {}).get('details', {}).items()
                                if k in upstream.FIELDS and isinstance(v, dict)},
@@ -193,7 +201,7 @@ class Directory:
         with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             p = self.load().get(number)
-            if not p:
+            if not p or p['peer'] in self.hidden_peers:
                 return None
             if not action:
                 return detail(db, p, context)
@@ -203,12 +211,26 @@ class Directory:
             self.version = None
             return {'contacted': contacted}
 
+    def bulk_contact(self, numbers, action):
+        with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
+            people = self.load()
+            selected = [people.get(number) for number in numbers]
+            if not selected or any(not p or p['peer'] in self.hidden_peers for p in selected):
+                return None
+            contacted = action == 'contact'
+            peers = {p['peer']: p['name'] for p in selected}
+            with db:
+                roster.set_contacts(db, peers, 'contacted' if contacted else 'restored')
+            self.version = None
+            return {'contacted': contacted, 'numbers': numbers}
+
 
 class Panel:
-    def __init__(self, directory, password, cloudflare_host=None):
+    def __init__(self, directory, credentials, cloudflare_host=None):
         self.cloudflare_host = cloudflare_host
         self.directory = directory
-        self.digest = hashlib.sha256(password.encode()).digest()
+        self.user_store = credentials if isinstance(credentials, operator_auth.UserStore) else None
+        self.digest = None if self.user_store else hashlib.sha256(str(credentials).encode()).digest()
         self.sessions = {}
         self.attempts = deque()
         self.lock = threading.Lock()
@@ -269,19 +291,31 @@ class Panel:
                     size = int(env.get('CONTENT_LENGTH') or 0)
                 except (TypeError, ValueError):
                     return send(400)
-                if not 0 < size <= 256:
+                if not 0 < size <= 8192:
                     return send(400)
-                if not hmac.compare_digest(hashlib.sha256(env['wsgi.input'].read(size)).digest(), self.digest):
+                raw = env['wsgi.input'].read(size)
+                if self.user_store:
+                    try:
+                        payload = json.loads(raw.decode('utf-8'))
+                        valid_shape = isinstance(payload, dict) and set(payload) == {'username', 'password'}
+                        user = self.user_store.verify(payload.get('username'), payload.get('password')) if valid_shape else None
+                    except (ValueError, TypeError, UnicodeDecodeError, RecursionError):
+                        user = None
+                else:
+                    ok = hmac.compare_digest(hashlib.sha256(raw).digest(), self.digest)
+                    user = {'username': 'operator', 'role': 'admin'} if ok else None
+                if not user:
                     self.attempts.append(now)
                     return send(401)
                 token = secrets.token_urlsafe(32)
                 if len(self.sessions) >= 32:
                     self.sessions.pop(next(iter(self.sessions)))
-                self.sessions[token] = (now + 43200, secrets.token_urlsafe(32))
-                return send(200, {}, cookie=token)
+                self.sessions[token] = (now + 43200, secrets.token_urlsafe(32), user)
+                return send(200, {'user': user}, cookie=token)
             if token not in self.sessions:
                 return send(401)
-            csrf = self.sessions[token][1]
+            session = self.sessions[token]
+            csrf, user = session[1], session[2]
             if method == 'POST' and env.get('HTTP_X_CSRF') != csrf:
                 return send(403)
             if path == '/api/logout' and method == 'POST':
@@ -293,28 +327,68 @@ class Panel:
                 if method == 'POST':
                     try:
                         size = int(env.get('CONTENT_LENGTH') or 0)
-                        if not 0 < size <= 32:
+                        if not 0 < size <= 2048:
                             return send(400)
                         action = env['wsgi.input'].read(size).decode('ascii')
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, UnicodeDecodeError):
                         return send(400)
-                    if action not in operator_notifications.MODES and not re.fullmatch(r'(read|through):[1-9][0-9]{0,17}', action):
+                    if not operator_notifications.valid_action(action):
                         return send(400)
-                return send(200, operator_notifications.inbox(self.directory, action))
+                    if user['role'] != 'admin' and not action.startswith(('read:', 'through:')):
+                        return send(403)
+                admins = tuple(sorted(name for name, item in self.user_store.users.items()
+                                      if item['role'] == 'admin')) if self.user_store else ()
+                result = operator_notifications.inbox(self.directory, action, user['username'], user['role'], admins)
+                if method == 'GET':
+                    with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                        operator_audit.record(box.db, user['username'], 'notification.view')
+                return send(200, result)
+            if path == '/api/audit' and method == 'GET':
+                if user['role'] != 'admin':
+                    return send(403)
+                with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                    return send(200, {'events': operator_audit.recent(box.db)})
+            if path == '/api/people/bulk' and method == 'POST':
+                if user['role'] != 'admin':
+                    return send(403)
+                try:
+                    size = int(env.get('CONTENT_LENGTH') or 0)
+                    if not 0 < size <= 8192:
+                        return send(400)
+                    payload = json.loads(env['wsgi.input'].read(size).decode('utf-8'))
+                except (ValueError, TypeError, UnicodeDecodeError, RecursionError):
+                    return send(400)
+                if (not isinstance(payload, dict) or set(payload) != {'numbers', 'action'}
+                        or payload['action'] not in ('contact', 'restore')
+                        or not isinstance(payload['numbers'], list)
+                        or not 1 <= len(payload['numbers']) <= 100
+                        or any(type(number) is not int or not 1 <= number <= 10**18 - 1 for number in payload['numbers'])):
+                    return send(400)
+                numbers = list(dict.fromkeys(payload['numbers']))
+                result = self.directory.bulk_contact(numbers, payload['action'])
+                return send(404 if result is None else 200, result)
             if path == '/api/statistics' and method == 'GET':
                 return send(200, operator_statistics.snapshot(self.directory))
             if path == '/api/status' and method == 'GET':
                 with self.directory.lock:
                     return send(200, operator_monitor.snapshot(self.directory.config))
             if path == '/api/people' and method == 'GET':
-                return send(200, dict(self.directory.listing(), csrf=csrf))
+                return send(200, dict(self.directory.listing(), csrf=csrf, user=user))
             context = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})/context/([a-f0-9]{24})', path)
             if context and method == 'GET':
                 data = self.directory.person(int(context[1]), None, context[2])
+                if data is not None:
+                    with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                        operator_audit.record(box.db, user['username'], 'lead.context.view', f"{context[1]}:{context[2]}")
                 return send(404 if data is None else 200, data)
             match = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})(?:/(contact|restore))?', path)
             if match and bool(match[2]) == (method == 'POST'):
+                if match[2] and user['role'] != 'admin':
+                    return send(403)
                 data = self.directory.person(int(match[1]), match[2])
+                if data is not None and method == 'GET':
+                    with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                        operator_audit.record(box.db, user['username'], 'lead.detail.view', match[1])
                 return send(404 if data is None else 200, data)
             return send(404)
         except (sqlite3.Error, OSError, ValueError):
@@ -338,15 +412,11 @@ def main():
     directory.listing()
     private = args.data.parent / 'web-panel'
     private.mkdir(mode=0o700, exist_ok=True)
-    secret = private / 'access.txt'
-    if not secret.exists():
-        with secret.open('x', encoding='ascii') as file:
-            secret.chmod(0o600)
-            file.write(secrets.token_urlsafe(24))
-    password = secret.read_text(encoding='ascii').strip()
-    if len(password) < 12:
-        raise ValueError('面板访问码太短')
-    serve(Panel(directory, password, args.cloudflare_host), host='127.0.0.1', port=args.port, max_request_body_size=1024,
+    users_file = private / 'users.json'
+    if not users_file.exists():
+        raise RuntimeError(f'请先初始化面板账号: python operator_auth.py --init "{users_file}"')
+    users = operator_auth.UserStore.load(users_file)
+    serve(Panel(directory, users, args.cloudflare_host), host='127.0.0.1', port=args.port, max_request_body_size=8192,
           max_request_header_size=16384, expose_tracebacks=False, channel_timeout=30)
 
 

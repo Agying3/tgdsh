@@ -47,3 +47,15 @@ python -m unittest test_operator_web test_operator_list test_operator_notificati
 $env:PANEL_BROWSER_TEST = '1'
 python -m unittest test_operator_web_browser
 ```
+
+
+## 账号与访问留痕（2026-12-14）
+
+面板使用本机私有 `web-panel/users.json` 账号库，不再以共享访问码作为正式认证。文件只保存 PBKDF2-SHA256 加盐密码哈希。`root`、`admin` 具有管理员权限，`i` 具有只读权限；后端对每个写接口执行角色校验，前端隐藏只读账号不可用的写操作。只读用户可以标记自己的通知为已读，但不能改变提醒策略或线索联系状态。
+
+通知已读通过 `(event_id, username)` 单独保存，管理员可查看每条通知的管理员阅读名单；线索详情、群聊上下文和通知阅读行为写入本机审计表，可由管理员在工作台查看。审计日志仅保留账号、操作类型、线索编号/通知编号和时间，不复制消息正文或凭据。
+
+首次升级需要运行 `python code/operator_auth.py --init <本机私有路径>　` 并在终端交互输入密码。
+
+
+访问审计由服务端按账号、操作和资源记录，客户端请求头不能关闭日志。名单自动刷新产生的同一资源访问会在 60 秒内合并，因此记录表示近期访问，不区分手动打开与自动刷新。

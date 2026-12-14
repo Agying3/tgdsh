@@ -18,6 +18,8 @@ body {
   --blush: #fff1f7;
   --scroll: #ccbbe2;
   --pink: #aa426e;
+  --selection: #e0d6ff;
+  --selection-ink: #392d54;
   --bar: linear-gradient(100deg,#ffc8e5,#e0d6ff 54%,#c4ddff);
   --desktop: linear-gradient(120deg,#ffd6e9,#ecdcff 50%,#cceaff);
   --grid: #ffffff50;
@@ -55,6 +57,8 @@ body.night {
   --blush: #40263e;
   --scroll: #63517f;
   --pink: #ffb6d9;
+  --selection: #674b87;
+  --selection-ink: #fff7ff;
   --bar: linear-gradient(100deg,#673657,#50396e,#34446a);
   --desktop: linear-gradient(120deg,#38223e,#211534,#182742);
   --grid: #ffffff0c;
@@ -64,6 +68,10 @@ body.night {
   --cream: #2a2138;
   --hard: #110c24;
   --cta: #8c406e;
+}
+::selection {
+  background: var(--selection);
+  color: var(--selection-ink);
 }
 button,input,select {
   color: inherit;
@@ -341,6 +349,37 @@ main {
   outline: none;
   color: var(--ink);
 }
+.identity-picker {
+  position: relative;
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-size: 12px;
+}
+.identity-picker summary {
+  min-width: 80px;
+  height: 28px;
+  padding: 0 7px 0 10px;
+  border-left: 1px solid var(--line);
+  list-style: none;
+  gap: 7px;
+}
+.identity-picker summary::-webkit-details-marker {display:none}
+.identity-picker[open] summary {background:var(--lilac);box-shadow:inset 0 -2px var(--accent)}
+.identity-picker .chevron {
+  width: 7px;height: 7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;
+  transform:translateY(-2px) rotate(45deg);transition:transform .15s;
+}
+.identity-picker[open] .chevron {transform:translateY(2px) rotate(225deg)}
+.identity-menu {
+  position:absolute;z-index:20;top:calc(100% + 5px);right:0;min-width:126px;padding:4px;
+  display:grid;gap:2px;background:var(--paper);border:1px solid var(--edge);border-radius:4px;
+  box-shadow:3px 3px var(--hard),var(--raised);
+}
+.identity-menu button {
+  justify-content:flex-start;text-align:left;padding:6px 9px;color:var(--accent);font-size:12px;border-radius:2px;
+}
+.identity-menu button:hover,.identity-menu button[aria-selected=true] {background:var(--lilac);color:var(--ink)}
+.identity-menu button[aria-selected=true]::before {content:'›';font:700 14px var(--mono);color:var(--pink)}
 .search:focus-within {
   box-shadow: 0 0 0 2px var(--scroll);
 }
@@ -388,6 +427,23 @@ aside {
 #lanes small {
   font-size: 12px;
 }
+#bulkToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--wash);
+  font-size: 12px;
+}
+#bulkToolbar label {display:flex;align-items:center;gap:6px;white-space:nowrap}
+#bulkToolbar input {accent-color:var(--accent);width:16px;height:16px}
+#selectionCount {color:var(--muted);white-space:nowrap}
+#relayNote {order:1;flex-basis:100%;color:var(--muted);text-align:left}
+#bulkAction {margin-left:auto;padding:5px 8px;white-space:nowrap;font-size:12px}
+#bulkAction:disabled {opacity:.48;box-shadow:none;cursor:not-allowed}
 #rows,#detail,#monitor,#content {
   overflow: auto;
   flex: 1;
@@ -399,17 +455,22 @@ aside {
   text-align: left;
   border-bottom: 1px solid var(--line);
   display: grid;
-  grid-template-columns: 42px minmax(0,1fr) auto;
-  gap: 4px 11px;
+  grid-template-columns: 20px minmax(0,1fr) auto;
+  gap: 4px 10px;
   align-items: center;
-  padding: 14px 16px;
+  padding: 12px 14px;
   min-height: 76px;
   position: relative;
 }
-.person[aria-pressed=true] {
+.person:has(.personMain[aria-pressed=true]) {
   background: var(--lilac);
   box-shadow: inset 4px 0 var(--accent);
 }
+.personSelect {grid-column:1;grid-row:1/3;width:16px;height:16px;accent-color:var(--accent)}
+.personMain {grid-column:2;grid-row:1/3;display:grid;grid-template-columns:38px minmax(0,1fr);gap:2px 9px;align-items:center;text-align:left;min-height:48px}
+.personMain .avatar {grid-row:1/3}
+.personMain strong {min-width:0}
+.personMain:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
 .person time {
   font-size: 12px;
 }
@@ -465,7 +526,10 @@ aside {
   min-height: 46px;
   justify-content: start;
 }
-.compact .person :not(strong) {
+body[data-role="readonly"] .personMain {grid-column:1/3}
+.compact .personMain {display:block;flex:1;min-width:0;min-height:28px}
+.compact .personMain strong {display:block}
+.compact .person .avatar,.compact .person .preview,.compact .person time {
   display: none;
 }
 #back {
@@ -676,9 +740,30 @@ footer {
   width: min(406px,92%);
 }
 #sign {
-  padding: 32px;
+  padding: 30px;
   display: grid;
   gap: 12px;
+}
+#sign .account-picker {
+  min-width:0;margin:0 0 4px;padding:0;border:0;
+}
+#sign .account-picker legend {margin-bottom:8px;font-size:13px;color:var(--muted)}
+.account-options {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.account-option {
+  position:relative;display:flex;align-items:center;gap:7px;min-width:0;padding:9px 7px;
+  border:1px solid var(--line);border-radius:4px;background:var(--wash);cursor:pointer;
+  transition:background .15s,border-color .15s,transform .12s;
+}
+.account-option:hover {background:var(--lilac);border-color:var(--accent);transform:translateY(-1px)}
+.account-option:has(input:checked) {border-color:var(--edge);background:var(--lilac);box-shadow:inset 1px 1px var(--shine),2px 2px var(--edge)}
+.account-option input {position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer}
+.account-option:has(input:focus-visible) {outline:2px solid var(--accent);outline-offset:2px}
+.account-option>span:last-child {display:grid;min-width:0;line-height:1.3}
+.account-option b {font:600 12px var(--mono);overflow:hidden;text-overflow:ellipsis}
+.account-option small {font-size:10px;color:var(--muted);white-space:nowrap}
+.account-glyph {
+  display:grid;place-items:center;width:25px;height:25px;flex:0 0 25px;border:1px solid var(--edge);
+  border-radius:3px;background:var(--blush);box-shadow:1px 1px var(--edge);font:700 13px var(--mono);color:var(--pink);
 }
 #sign h1 {
   margin-bottom: 14px;
@@ -687,6 +772,7 @@ footer {
   border: 1px solid var(--edge);
   padding: 10px;
   border-radius: 5px;
+  background:var(--paper);box-shadow:var(--recessed);
 }
 #error {
   color: var(--pink);
@@ -948,10 +1034,16 @@ dialog::backdrop {
     width: 18px;
   }
   .person {
-    padding: 12px 16px;
-    gap: 3px 10px;
+    padding: 10px 12px;
+    gap: 3px 8px;
     min-height: 70px;
   }
+  #bulkToolbar {gap:6px;padding-inline:7px}
+  #bulkToolbar label {font-size:11px}
+  #selectionCount {font-size:11px}
+  #bulkAction {font-size:11px;padding-inline:6px}
+  #relayNote {font-size:10px}
+ .identity-picker summary {min-width:68px;padding-left:6px;padding-right:4px;font-size:11px}.identity-menu {min-width:116px}
   .title {
     padding: 0 9px;
     font-size: 14px;

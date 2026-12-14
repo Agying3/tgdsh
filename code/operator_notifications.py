@@ -1,12 +1,28 @@
 """One inbox event per report. Only the bot can queue Telegram deliveries."""
 import datetime as dt
+import re
+import json
 import time
 from contextlib import closing
 
 from review_notify import NotificationOutbox
+import operator_audit
 
 MODES = ('instant', 'priority', 'hourly', 'daily', 'web')
 DIGEST = '__operator_digest__'
+READ_MANY = re.compile(r'read:([1-9][0-9]{0,17}(?:,[1-9][0-9]{0,17}){1,99})\Z')
+READ_ONE = re.compile(r'read:[1-9][0-9]{0,17}\Z')
+THROUGH = re.compile(r'through:[1-9][0-9]{0,17}\Z')
+
+
+def valid_action(action):
+    if action in MODES or READ_ONE.fullmatch(action or '') or THROUGH.fullmatch(action or ''):
+        return True
+    match = READ_MANY.fullmatch(action or '')
+    if not match:
+        return False
+    ids = match[1].split(',')
+    return len(ids) == len(set(ids))
 
 
 def prepare(db):
@@ -18,6 +34,7 @@ def prepare(db):
         due INTEGER, seen INTEGER NOT NULL DEFAULT 0)''')
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS panel_buyer ON panel_events(peer) WHERE lane='down' AND peer<>''")
     db.execute('CREATE INDEX IF NOT EXISTS panel_due ON panel_events(due) WHERE due IS NOT NULL')
+    operator_audit.prepare(db)
 
 
 def mode(db):
@@ -67,28 +84,61 @@ def schedule(box, destination):
         db.execute('UPDATE panel_events SET due=NULL WHERE due<=?', (now,))
 
 
-def inbox(directory, action=''):
+def inbox(directory, action='', username='operator', role='admin', admin_users=()):
+    if action and not valid_action(action):
+        raise ValueError('invalid action')
     with closing(NotificationOutbox(directory.config.outbox)) as box:
         db = box.db
         prepare(db)
+        with directory.lock:
+            numbers = {p['peer']: p['number'] for p in directory.load().values()}
+            hidden = json.dumps(list(directory.hidden_peers))
+        # Filter before LIMIT and unread counts. A historical event without a profile stays visible.
+        visible = 'peer NOT IN (SELECT value FROM json_each(?))'
         if action:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 if action in MODES:
+                    if role != 'admin':
+                        raise PermissionError('admin role required')
                     if mode(db) != action:
                         db.execute('UPDATE panel_events SET due=NULL WHERE due IS NOT NULL')
                         db.execute('INSERT OR REPLACE INTO panel_delivery VALUES(1,?)', (action,))
-                elif action.startswith('read:') and action[5:].isdecimal():
-                    db.execute('UPDATE panel_events SET seen=1 WHERE id=?', (int(action[5:]),))
+                    operator_audit.record(db, username, 'notification.mode', action)
+                elif action.startswith('read:'):
+                    event_ids = [int(part) for part in action[5:].split(',')]
+                    marks = ','.join('?' for _ in event_ids)
+                    db.execute('INSERT OR IGNORE INTO panel_user_receipts(event_id,username,seen_at) '
+                               f'SELECT id,?,? FROM panel_events WHERE id IN ({marks}) AND {visible}',
+                               (username, int(time.time()), *event_ids, hidden))
+                    for event_id in event_ids:
+                        operator_audit.record(db, username, 'notification.read', str(event_id))
                 elif action.startswith('through:') and action[8:].isdecimal():
-                    db.execute('UPDATE panel_events SET seen=1 WHERE id<=?', (int(action[8:]),))
+                    event_id = int(action[8:])
+                    db.execute('INSERT OR IGNORE INTO panel_user_receipts(event_id,username,seen_at) '
+                               f'SELECT id,?,? FROM panel_events WHERE id<=? AND {visible}',
+                               (username, int(time.time()), event_id, hidden))
+                    operator_audit.record(db, username, 'notification.read_through', str(event_id))
                 else:
                     raise ValueError('invalid action')
-        with directory.lock:
-            numbers = {p['peer']: p['number'] for p in directory.load().values()}
         db.execute('BEGIN')
-        rows = db.execute('SELECT * FROM panel_events ORDER BY id DESC LIMIT 100')
+        rows = db.execute(f'SELECT * FROM panel_events WHERE {visible} ORDER BY id DESC LIMIT 100', (hidden,)).fetchall()
         events = [dict(id=r['id'], number=numbers.get(r['peer']), lane=r['lane'], time=r['created'],
-                       important=bool(r['important']), seen=bool(r['seen'])) for r in rows]
-        unread = db.execute('SELECT count(*) FROM panel_events WHERE seen=0').fetchone()[0]
+                       important=bool(r['important']),
+                       seen=bool(r['seen']) or db.execute(
+                           'SELECT 1 FROM panel_user_receipts WHERE event_id=? AND username=?',
+                           (r['id'], username)).fetchone() is not None) for r in rows]
+        if role == 'admin' and admin_users:
+            ids = [event['id'] for event in events]
+            marks = ','.join('?' for _ in ids) or 'NULL'
+            read_by = {}
+            for event_id, reader in db.execute(
+                    f'SELECT event_id,username FROM panel_user_receipts WHERE event_id IN ({marks})', ids):
+                if reader in admin_users:
+                    read_by.setdefault(event_id, []).append(reader)
+            for event in events:
+                event['readBy'] = sorted(read_by.get(event['id'], []))
+        unread = db.execute(f"SELECT count(*) FROM panel_events p WHERE {visible} AND p.seen=0 AND NOT EXISTS "
+                            "(SELECT 1 FROM panel_user_receipts r WHERE r.event_id=p.id AND r.username=?)",
+                            (hidden, username)).fetchone()[0]
         return dict(mode=mode(db), unread=unread, events=events)

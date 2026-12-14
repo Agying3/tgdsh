@@ -53,10 +53,10 @@ async function api(path, body) {
       signal:AbortSignal.timeout(20000), cache:'no-store'});
   } catch { throw Error('连接中断，请刷新重试'); }
   if (response.status === 401 && path !== 'login') {
-    if (epoch === version) showLogin(csrf ? '登录已过期，请重新输入访问码' : '');
+    if (epoch === version) showLogin(csrf ? '登录已过期，请重新登录' : '');
     throw Error('');
   }
-  if (!response.ok) throw Error(({401:'访问码不正确', 403:'请刷新页面后重试', 404:'联系人已变更，请刷新',
+  if (!response.ok) throw Error(({401:'用户名或密码不正确', 403:'请刷新页面后重试', 404:'联系人已变更，请刷新',
     429:'尝试次数较多，请稍后再试'})[response.status] || '暂时无法读取名单，请稍后重试');
   return response.json();
 }
@@ -148,6 +148,8 @@ lanes.forEach(el => el.append(node('small')));
 document.querySelectorAll('.mail').forEach(el => el.append($('envelope').content.cloneNode(true)));
 let csrf = '', epoch = 0, timer, refreshing = false, saving = false;
 let people = [], matches = [], selected, lane = 'all', state = 'todo', readVersion = 0;
+let role = 'admin', username = 'operator', identityMode = 'all';
+const selectedNumbers = new Set();
 let petMode = 'sleep', newsTimer, news = false;
 function updatePet(mode) {
   petMode = mode;
@@ -159,15 +161,17 @@ function tick() { $('clock').textContent = new Date().toTimeString().slice(0, 5)
 tick(); setInterval(tick, 1000);
 function showLogin(message = '') {
   epoch++; readVersion++; recentQueries.length = 0; setBadge(0);
-  csrf = ''; people = []; matches = []; selected = null; displayed = '';
+  csrf = ''; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
   resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
   $('dialog').close();
   for (const id of ['rows','detail','content','groups','sync','toast','position']) $(id).replaceChildren();
-  $('query').value = $('key').value = ''; state = 'todo'; lane = 'all';
+  identityMode = 'all'; updateIdentityPicker(); $('selectVisible').checked = false; $('relayNote').hidden = true;
+  $('query').value = $('key').value = ''; document.querySelector('input[name=loginAccount][value=root]').checked = true; state = 'todo'; lane = 'all';
+  role = 'admin'; username = 'operator'; document.body.dataset.role = '';
   $('desk').className = 'window';
   $('max').title = '最大化'; $('max').setAttribute('aria-label','最大化'); $('max').textContent = '□';
   for (const id of ['desk','tools','loading','toast','pet','restore']) $(id).hidden = true;
-  $('login').hidden = false; $('error').textContent = message; $('key').focus();
+  $('login').hidden = false; $('error').textContent = message; document.querySelector('input[name=loginAccount]:checked').focus();
 }
 function selectView(status) {
   $('monitor').hidden = !status; $('contacts').hidden = status;
@@ -194,6 +198,7 @@ $('max').onclick = () => {
 };
 function busy() {
   $('refresh').disabled = $('close').disabled = $('mark').disabled = saving || refreshing;
+  updateBulkToolbar();
 }
 async function refresh(auto = false) {
   if (refreshing || saving) return;
@@ -203,6 +208,8 @@ async function refresh(auto = false) {
     const result = await api('people');
     if (version !== epoch) return;
     csrf = result.csrf;
+    role = result.user?.role || 'admin'; username = result.user?.username || 'operator';
+    document.body.dataset.role = role;
     updateBadge();
     if (first) {
       $('login').hidden = $('loading').hidden = true;
@@ -220,6 +227,8 @@ async function refresh(auto = false) {
       }
     }
     $('sync').textContent = '名单同步 ' + new Date().toTimeString().slice(0, 8);
+    $('relayNote').textContent = result.relayHiddenCount ? `已过滤疑似代发账号 ${result.relayHiddenCount} 个` : '';
+    $('relayNote').hidden = !result.relayHiddenCount;
     if (!auto) updateStatus();
     if (auto && JSON.stringify(people) === JSON.stringify(result.people)) {
       // 供货条件、补充材料可单独变化。相同内容不重绘，避免打断阅读或切换来源。
@@ -245,7 +254,7 @@ setInterval(() => { if (csrf && !document.hidden) refresh(true); }, 30000);
 $('sign').onsubmit = async event => {
   event.preventDefault(); const submit = $('sign').querySelector('button');
   submit.disabled = true; $('error').textContent = '';
-  try { await api('login', $('key').value.trim()); $('key').value = ''; await refresh(); }
+  try { await api('login', JSON.stringify({username:document.querySelector('input[name=loginAccount]:checked')?.value || '', password:$('key').value})); $('key').value = ''; await refresh(); }
   catch (e) { $('error').textContent = e.message; }
   finally { submit.disabled = false; }
 };
@@ -271,8 +280,10 @@ $('settingsTab').onclick = () => {
     };
     row.append(input); return row;
   }
-  popup('显示设置',setting('午夜紫深色模式','night'),setting('名单仅显示昵称','compact'),
-    button('退出登录', () => { $('dialog').close(); $('close').click(); },'logout'));
+  const items = [node('small','muted',`当前账号：${username} · ${role === 'admin' ? '管理员' : '只读'}`), setting('午夜紫深色模式','night'),setting('名单仅显示昵称','compact')];
+  if (role === 'admin') items.push(button('查看管理员访问记录', () => showAudit(), 'link'));
+  items.push(button('退出登录', () => { $('dialog').close(); $('close').click(); },'logout'));
+  popup('显示设置', ...items);
 };
 $('groupsTab').onclick = () => {
   const groups = new Map();
@@ -295,14 +306,64 @@ function stamp(time, full = false) {
   return full ? date.join('.') + '  ' + t : date.slice(1).join('/');
 }
 function filter() {
+  selectedNumbers.clear();
   $('desk').classList.remove('reading'); $('rows').scrollTop = 0; render(null);
 }
 lanes.forEach(el => el.onclick = () => { lane = el.dataset.lane; filter(); });
 tabs.forEach(el => el.onclick = () => { state = el.dataset.state; filter(); });
 $('query').oninput = filter;
-function render(preferred) {
+function updateIdentityPicker() {
+  const picker = $('identityPicker');
+  picker.querySelector('#identityToggle span').textContent = ({all:'\u6240\u6709\u8eab\u4efd',username:'\u6709\u7528\u6237\u540d',nickname:'\u4ec5\u6635\u79f0'})[identityMode];
+  picker.querySelectorAll('[data-identity]').forEach(option => option.setAttribute('aria-selected', String(option.dataset.identity === identityMode)));
+  $('identityToggle').setAttribute('aria-expanded', String(picker.open));
+}
+$('identityPicker').ontoggle = updateIdentityPicker;
+$('identityToggle').onkeydown = event => {
+  if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault(); $('identityPicker').open = true;
+    $('identityPicker').querySelector('[data-identity="' + identityMode + '"]').focus();
+  }
+};
+$('identityPicker').querySelectorAll('[data-identity]').forEach(option => {
+  option.onclick = () => {
+    identityMode = option.dataset.identity; updateIdentityPicker(); $('identityPicker').open = false;
+    $('identityToggle').focus(); filter();
+  };
+  option.onkeydown = event => {
+    if (event.key === 'Escape') { $('identityPicker').open = false; $('identityToggle').focus(); }
+  };
+});
+document.addEventListener('click', event => {
+  if (!$('identityPicker').contains(event.target)) $('identityPicker').open = false;
+});
+const maxSelected = 100;
+$('selectVisible').onchange = () => {
+  selectedNumbers.clear();
+  if ($('selectVisible').checked) matches.slice(0, maxSelected).forEach(p => selectedNumbers.add(p.number));
+  updateBulkToolbar();
+};
+$('bulkAction').onclick = () => bulkContact();
+function updateBulkToolbar() {
+  const count = selectedNumbers.size;
+  const limit = Math.min(matches.length, maxSelected);
+  $('selectLabel').textContent = matches.length > maxSelected ? `选前 ${maxSelected} 位` : '选择当前结果';
+  $('selectionCount').textContent = `已选 ${count} 位`;
+  $('bulkAction').textContent = state === 'todo' ? '批量标记已联系' : '批量恢复未联系';
+  $('bulkAction').disabled = saving || refreshing || count === 0;
+  $('selectVisible').disabled = saving || !limit;
+  $('selectVisible').checked = limit > 0 && count === limit;
+  $('selectVisible').indeterminate = count > 0 && count < limit;
+  for (const input of $('rows').querySelectorAll('.personSelect')) {
+    input.checked = selectedNumbers.has(Number(input.value));
+    input.disabled = saving || (!input.checked && count >= maxSelected);
+  }
+}
+function render(preferred, open = false) {
   const query = $('query').value.trim().replace(/^@/, '').toLowerCase();
-  const pool = people.filter(compileSearch(query));
+  const searchMatch = compileSearch(query);
+
+  const pool = people.filter(p => (identityMode === 'all' || (identityMode === 'username') === Boolean(p.username)) && searchMatch(p));
   const subset = pool.filter(p => p.contacted === (state === 'done'));
   for (const el of tabs) {
     el.setAttribute('aria-pressed', el.dataset.state === state);
@@ -314,12 +375,19 @@ function render(preferred) {
     el.querySelector('small').textContent = inLane(el.dataset.lane).length;
   }
   matches = inLane(lane);
+  const visible = new Set(matches.map(p => p.number));
+  selectedNumbers.forEach(n => { if (!visible.has(n)) selectedNumbers.delete(n); });
   const rows = matches.map(p => {
-    const row = button('', () => choose(p.number, true), 'person' + (p.contacted ? ' contacted' : ''));
-    row.dataset.number = p.number;
+    const row = node('div','person' + (p.contacted ? ' contacted' : ''));
+    const check = node('input','personSelect'); check.type = 'checkbox'; check.value = p.number;
+    check.checked = selectedNumbers.has(p.number); check.setAttribute('aria-label','选择 '+p.name);
+    check.onchange = () => { if (check.checked) selectedNumbers.add(p.number); else selectedNumbers.delete(p.number); updateBulkToolbar(); };
+    const main = button('',() => choose(p.number,true),'personMain'); main.dataset.number = p.number;
     const summary = lane === 'down' ? p.downSummary : p.upSummary || p.downSummary;
     const avatar = node('span','avatar c' + (p.number % 6),Array.from(p.name)[0]);
-    row.append(avatar,node('strong','',p.name),node('time','',stamp(p.time)),node('span','preview',summary || '暂无摘要'));
+    main.append(avatar,node('strong','',p.name),node('span','preview',summary || '暂无摘要'));
+    if (role === 'admin') row.append(check);
+    row.append(main,node('time','',stamp(p.time)));
     return row;
   });
   $('rows').replaceChildren(...rows);
@@ -328,23 +396,25 @@ function render(preferred) {
     if (query) empty.append(button('清除搜索', () => { $('query').value = ''; filter(); }));
     $('rows').append(empty); $('desk').classList.remove('reading');
   }
-  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number);
+  updateBulkToolbar();
+  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open);
 }
 function choose(number, open = false) {
   const version = ++readVersion;
   selected = number; displayed = '';
   const index = matches.findIndex(p => p.number === number), p = matches[index];
   actions.hidden = !p;
-  for (const row of $('rows').children) row.setAttribute('aria-pressed', +row.dataset.number === number);
+  for (const row of $('rows').querySelectorAll('.personMain')) row.setAttribute('aria-pressed', +row.dataset.number === number);
   if (!p) { $('detail').replaceChildren(node('div','empty','暂无可展示的线索')); return; }
   $('rows').children[index].scrollIntoView({block:'nearest'});
   if (open) $('desk').classList.add('reading');
   $('position').textContent = `${index+1} / ${matches.length}`;
   $('next').disabled = matches.length < 2;
+  $('mark').hidden = role !== 'admin';
   $('mark').replaceChildren(icon(p.contacted ? 'refresh' : 'check'), p.contacted ? '恢复未联系' : '标为已联系');
   $('detail').scrollTop = 0;
   $('detail').replaceChildren(node('div','empty','正在读取线索…'));
-  api('people/' + number).then(data => {
+  api('people/' + number, undefined, !open).then(data => {
     if (version === readVersion) renderDetail(p, data);
   }).catch(e => {
     if (version === readVersion) $('detail').replaceChildren(e.message,button('重试', () => choose(number)));
@@ -353,6 +423,26 @@ function choose(number, open = false) {
 $('back').onclick = () => { $('desk').classList.remove('reading'); $('rows').querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'}); };
 function nextNumber() { return matches[(matches.findIndex(p => p.number === selected)+1) % matches.length]?.number; }
 $('next').onclick = () => choose(nextNumber(), true);
+async function bulkContact() {
+  if (saving || refreshing || !csrf) return;
+  const numbers = matches.filter(p => selectedNumbers.has(p.number)).map(p => p.number);
+  if (!numbers.length) return;
+  const contacted = state === 'todo';
+  const version = epoch;
+  saving = true; busy();
+  try {
+    const result = await api('people/bulk', JSON.stringify({numbers,action:contacted ? 'contact' : 'restore'}));
+    if (version !== epoch) return;
+    for (const number of result.numbers) {
+      const person = people.find(p => p.number === number);
+      if (person) person.contacted = result.contacted;
+      selectedNumbers.delete(number);
+    }
+    render(selected);
+    toast(`已批量${contacted ? '标记' : '恢复'} ${result.numbers.length} 位`);
+  } catch (e) { if (version === epoch) toast(e.message); }
+  finally { saving = false; busy(); }
+}
 async function mark(number, contacted, undo = false) {
   if (saving || refreshing || !csrf) return;
   const version = epoch;

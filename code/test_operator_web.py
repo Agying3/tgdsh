@@ -97,6 +97,67 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.request('notifications', body=f'through:{mid}'.encode())['unread'], 1)
         self.assertEqual(self.request('notifications')['mode'], 'web')
 
+
+    def test_relay_accounts_are_hidden_from_list_detail_and_bulk_actions(self):
+        self.login()
+        self.data.vendors([80, 81, 82, 83])
+        with self.data.pipeline.db:
+            for peer, name in {
+                '80': '港澳台-盗刷官key 1', '81': '亿鸿发_02',
+                '82': '芒星广告代发✦', '83': '亿鸿发资源群管理员',
+            }.items():
+                self.data.pipeline.db.execute('UPDATE upstream_profiles SET display_name=? WHERE sender_peer=?', (name, peer))
+        self.directory.version = None
+        result = self.request('people')
+        visible_names = {person['name'] for person in result['people']}
+        self.assertEqual(result['relayHiddenCount'], 3)
+        self.assertIn('亿鸿发资源群管理员', visible_names)
+        self.assertFalse({'港澳台-盗刷官key 1','亿鸿发_02','芒星广告代发✦'} & visible_names)
+        all_people = self.directory.load()
+        hidden_numbers = [p['number'] for p in all_people.values()
+                          if web.roster.is_relay_identity(p['name'], p['username'])]
+        self.assertEqual(len(hidden_numbers), 3)
+        for number in hidden_numbers:
+            self.request(f'people/{number}', 404)
+        visible = next(p for p in result['people'] if p['name'] == '亿鸿发资源群管理员')
+        self.request('people/bulk', 404,
+                     json.dumps({'numbers':[hidden_numbers[0], visible['number']], 'action':'contact'}).encode())
+        self.assertFalse(next(p for p in self.request('people')['people'] if p['number']==visible['number'])['contacted'])
+        self.assertEqual(self.data.pipeline.db.execute(
+            "SELECT count(*) FROM upstream_profiles WHERE sender_peer IN ('80','81','82')").fetchone()[0], 3)
+
+    def test_relay_notifications_filtered_before_limit_receipts_and_statistics(self):
+        self.login()
+        before = self.request('notifications')
+        stats = self.request('statistics')
+        self.data.vendors([80], mid=80)
+        with self.data.pipeline.db as db:
+            db.execute("UPDATE upstream_profiles SET display_name='02✦亿鸿发③' WHERE sender_peer='80'")
+        with web.closing(web.NotificationOutbox(self.data.config.outbox)) as box:
+            box.db.executemany("INSERT INTO panel_events(report,peer,lane,important,created) VALUES(?, '80', 'up', 0, 100)",
+                               [(f'relay-{n}',) for n in range(105)])
+            box.db.execute("INSERT INTO panel_events(report,peer,lane,important,created) VALUES('old', '999', 'up', 0, 100)")
+        result = self.request('notifications')
+        self.assertIsNone(result['events'][0]['number'])
+        self.assertEqual(result['events'][1:], before['events'])
+        self.assertEqual(result['unread'], before['unread'] + 1)
+        latest = result['events'][0]['id']
+        self.assertEqual(self.request('notifications', body=f'through:{latest}'.encode())['unread'], 0)
+        with web.closing(web.NotificationOutbox(self.data.config.outbox)) as box:
+            self.assertEqual(box.db.execute("SELECT count(*) FROM panel_user_receipts r JOIN panel_events e ON r.event_id=e.id WHERE e.peer='80'").fetchone()[0], 0)
+        after = self.request('statistics')
+        for key in ('total', 'groups', 'days'):
+            self.assertEqual(after[key], stats[key])
+
+    def test_client_cannot_suppress_access_audit_with_refresh_header(self):
+        people = self.login()
+        self.request('notifications', HTTP_X_PANEL_REFRESH='1')
+        self.request('people/' + str(people[0]['number']), HTTP_X_PANEL_REFRESH='1')
+        events = self.request('audit')['events']
+        actions = {event['action'] for event in events}
+        self.assertIn('notification.view', actions)
+        self.assertIn('lead.detail.view', actions)
+
     def test_weekly_statistics(self):
         self.request('statistics', 401)
         self.login()

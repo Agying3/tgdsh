@@ -176,6 +176,31 @@ class OperatorListTests(unittest.TestCase):
         self.assertIn('共 1 人', self.send('#list'))
         self.assertIn('02 已标记', self.send('编号 02 已联系'))
 
+
+    def test_known_relay_variants_are_hidden_without_merging_or_false_prefix_matches(self):
+        self.vendors([80, 81, 82, 83])
+        names = {
+            '80': '港澳台-盗刷官key ①',
+            '81': '亿鸿发_02',
+            '82': '芒星广告代发✦',
+            '83': '亿鸿发资源群管理员',
+        }
+        with self.pipeline.db:
+            for peer, name in names.items():
+                self.pipeline.db.execute('UPDATE upstream_profiles SET display_name=? WHERE sender_peer=?', (name, peer))
+        from operator_web import Directory
+        directory = Directory(self.config)
+        listing = directory.listing()
+        visible = {person['name'] for person in listing['people']}
+        self.assertEqual(listing['relayHiddenCount'], 3)
+        self.assertEqual(visible, {'亿鸿发资源群管理员'})
+        self.assertEqual(len({person['number'] for person in directory.load().values()}), 4)
+        self.assertEqual(self.pipeline.db.execute(
+            "SELECT count(*) FROM upstream_profiles WHERE sender_peer IN ('80','81','82','83')").fetchone()[0], 4)
+        self.assertTrue(operator_list.is_relay_identity('港澳台-盗刷官key 1'))
+        self.assertTrue(operator_list.is_relay_identity('芒星广告代发📣'))
+        self.assertFalse(operator_list.is_relay_identity('亿鸿发资源群管理员'))
+
     def test_legacy_name_does_not_hide_distinct_accounts(self):
         self.vendors([55, 56])
         with self.pipeline.db:

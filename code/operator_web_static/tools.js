@@ -2,9 +2,10 @@
 
 function openPerson(number) {
   const p = people.find(person => person.number === number);
-  if (!p) return;
+  if (!p) { toast('该线索已不在当前名单中，请刷新'); return; }
   $('dialog').close(); view(false); state = p.contacted ? 'done' : 'todo';
-  lane = 'all'; $('query').value = ''; render(number); $('desk').classList.add('reading');
+  lane = 'all'; identityMode = 'all'; updateIdentityPicker(); $('query').value = '';
+  selectedNumbers.clear(); render(number, true);
 }
 
 function pickSuppliers(previous = []) {
@@ -187,12 +188,13 @@ function setBadge(n) {
 async function updateBadge() {
   const v = ++noticeVersion, current = epoch;
   try {
-    const result = await api('notifications');
+    const result = await api('notifications', undefined, true);
     if (v === noticeVersion && current === epoch) setBadge(result.unread);
   } catch { /* The center reports connection errors when opened. */ }
 }
 $('noticeTab').onclick = () => {
   const box = node('div','inboxCenter','读取通知…'); popup('通知中心 / alerts.exe', box);
+  const selectedEvents = new Set();
   async function load(action, target) {
     const current = epoch;
     ++noticeVersion;
@@ -203,14 +205,34 @@ $('noticeTab').onclick = () => {
       setBadge(result.unread);
       if (!box.isConnected || !$('dialog').open) return;
       if (target) { openPerson(target); return; }
-      const mode = node('select'); mode.setAttribute('aria-label','Telegram 线索提醒');
-      for (const [value,text] of Object.entries({instant:'逐条提醒',priority:'仅重点提醒',hourly:'每小时整点汇总',daily:'每天 09:00 汇总',web:'仅网页显示'})) {
-        mode.add(new Option(text,value,false,result.mode === value));
-      }
-      const save = button('保存',()=>load(mode.value),'primary'); save.disabled = true;
-      mode.onchange = () => save.disabled = mode.value === result.mode;
-      const controls = node('div','delivery'); controls.append(mode,save);
+      const controls = node('div','delivery');
+      if (role === 'admin') {
+        const mode = node('select'); mode.setAttribute('aria-label','Telegram 线索提醒');
+        for (const [value,text] of Object.entries({instant:'逐条提醒',priority:'仅重点提醒',hourly:'每小时整点汇总',daily:'每天 09:00 汇总',web:'仅网页显示'})) {
+          mode.add(new Option(text,value,false,result.mode === value));
+        }
+        const save = button('保存',()=>load(mode.value),'primary'); save.disabled = true;
+        mode.onchange = () => save.disabled = mode.value === result.mode;
+        controls.append(mode,save);
+      } else controls.append(node('small','muted','只读账号不能修改提醒设置'));
       const head = node('div','noticeHead'); head.append(node('b','',result.unread+' 条未读'));
+      const unreadIds = new Set(result.events.filter(e => !e.seen).map(e => e.id));
+      selectedEvents.forEach(id => { if (!unreadIds.has(id)) selectedEvents.delete(id); });
+      const selectUnread = button('选择未读',() => {
+        if (selectedEvents.size === unreadIds.size) selectedEvents.clear();
+        else unreadIds.forEach(id => selectedEvents.add(id));
+        for (const check of box.querySelectorAll('.noticeSelect')) check.checked = selectedEvents.has(Number(check.value));
+        syncSelection();
+      });
+      const readSelected = button('标记所选已读',()=>load('read:'+([...selectedEvents].join(','))));
+      function syncSelection() {
+        selectUnread.disabled = !unreadIds.size;
+        selectUnread.textContent = unreadIds.size && selectedEvents.size === unreadIds.size ? '取消选择' : '选择未读';
+        readSelected.disabled = !selectedEvents.size;
+        readSelected.textContent = '标记所选已读' + (selectedEvents.size ? ` (${selectedEvents.size})` : '');
+      }
+      syncSelection();
+      head.append(selectUnread,readSelected);
       if (result.unread) head.append(button('全部已读',()=>load('through:'+result.events[0].id)));
       box.replaceChildren(node('h2','','Telegram 线索提醒'),controls,
         node('small','','仅影响新线索。改模式会取消尚未生成的汇总。整点按机器人本机时间。重点为单渠道单模型 ≥2000 RPM 的明确上游，或采购分 ≥0.8 的确认买家。'),head);
@@ -218,11 +240,16 @@ $('noticeTab').onclick = () => {
       if (!result.events.length) box.append(node('p','muted','还没有新通知'));
       for (const e of result.events) {
         const p = people.find(person => person.number === e.number);
-        const item = button('',()=>load('read:'+e.id,p?.number),'noticeItem');
-        item.classList.toggle('unread',!e.seen);
+        const item = node('div','noticeItem' + (e.seen ? '' : ' unread'));
+        const check = node('input','noticeSelect'); check.type = 'checkbox'; check.checked = selectedEvents.has(e.id);
+        check.value = e.id; check.disabled = e.seen; check.setAttribute('aria-label','选择 '+(p?.name || '该条通知')+' 并标为已读');
+        check.onchange = () => { if (check.checked) selectedEvents.add(e.id); else selectedEvents.delete(e.id); syncSelection(); };
+        const open = button('',()=>e.seen ? openPerson(e.number) : load('read:'+e.id,p?.number),'noticeOpen');
+        open.disabled = e.seen && !p;
         const info = node('span','',p?.name || '暂无对应名单记录');
         info.append(node('small','',(e.important?'★ 重点 · ':'')+(e.lane==='up'?'上游':'下游')));
-        item.append(info,node('time','',stamp(e.time*1000,true)));box.append(item);
+        if (e.readBy?.length) info.append(node('small','readBy','已读 · '+e.readBy.join('、')));
+        open.append(info,node('time','',stamp(e.time*1000,true))); item.append(check,open);box.append(item);
       }
       if (result.events.length === 100) box.append(node('small','','展示最近 100 条，全部已读也包含更早的通知。'));
     } catch (e) {box.replaceChildren(node('p','',e.message),button('重新读取',()=>load()));}
@@ -230,3 +257,18 @@ $('noticeTab').onclick = () => {
   }
   load();
 };
+async function showAudit() {
+  const box = node('div','auditLog','正在读取访问记录…'); popup('管理员访问记录',box);
+  try {
+    const result = await api('audit');
+    const labels = {'lead.detail.view':'查看线索详情','lead.context.view':'查看群聊上下文',
+      'notification.read':'读通知','notification.read_through':'批量读通知','notification.view':'打开通知中心',
+      'notification.mode':'修改提醒方式'};
+    if (!result.events.length) box.replaceChildren(node('p','muted','暂时没有记录'));
+    else box.replaceChildren(...result.events.map(e => {
+      const row = node('div','auditRow');
+      row.append(node('b','',e.username),node('span','',labels[e.action] || e.action),
+        node('code','',e.resource || '—'),node('time','',stamp(e.time*1000,true))); return row;
+    }));
+  } catch (e) { box.textContent = e.message; }
+}

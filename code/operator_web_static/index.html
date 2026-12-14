@@ -22,7 +22,12 @@
 <time id="clock"></time></nav></header>
 <main>
 <section id="login" class="window" hidden><div class="title"><span class="mail"></span>tgdsh <small>/ login.exe</small></div>
-<form id="sign"><h1>线索收件箱</h1><label for="key">访问码</label><input id="key" name="password" type="password" autocomplete="current-password" placeholder="输入访问码" required maxlength="256">
+<form id="sign"><h1>线索收件箱</h1><fieldset class="account-picker"><legend>选择账号</legend><div class="account-options">
+<!-- Keep these as branded account tiles: a plain username textbox loses the workstation's role-first login design. -->
+<label class="account-option"><input type="radio" name="loginAccount" value="root" checked><span class="account-glyph">R</span><span><b>root</b><small>管理员</small></span></label>
+<label class="account-option"><input type="radio" name="loginAccount" value="admin"><span class="account-glyph">A</span><span><b>admin</b><small>管理员</small></span></label>
+<label class="account-option"><input type="radio" name="loginAccount" value="i"><span class="account-glyph">i</span><span><b>i</b><small>只读访问</small></span></label>
+</div></fieldset><label for="key">密码</label><input id="key" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required maxlength="2048">
 <button class="primary">进入工作台 <span data-icon="right"></span></button><small id="error" role="alert"></small></form></section>
 <div id="loading" role="status">正在打开工作台…</div>
 <button id="restore" hidden><span class="mail"></span>打开工作台</button>
@@ -37,9 +42,15 @@
 </section>
 <div id="contacts">
 <div class="bar"><div class="tabs" id="states"><button data-state="todo"><i data-icon="inbox"></i>未联系 <small></small></button><button data-state="done"><i data-icon="check"></i>已联系 <small></small></button></div>
-<div class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索账号、群名或条件" aria-label="搜索昵称、账号或群名" maxlength="160" autocomplete="off"><button id="smart" title="组合筛选与搜索历史" aria-label="组合筛选与搜索历史" data-icon="filter"></button></div>
+<div class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索账号、群名或条件" aria-label="搜索昵称、账号或群名" maxlength="160" autocomplete="off"><details id="identityPicker" class="identity-picker">
+<summary id="identityToggle" aria-label="按是否有 Telegram 用户名筛选" aria-haspopup="true" aria-expanded="false"><span>所有身份</span><i class="chevron" aria-hidden="true"></i></summary>
+<div class="identity-menu" role="group" aria-label="身份筛选">
+<button type="button" role="option" aria-selected="true" data-identity="all">所有身份</button>
+<button type="button" role="option" aria-selected="false" data-identity="username">有用户名</button>
+<button type="button" role="option" aria-selected="false" data-identity="nickname">仅昵称</button>
+</div></details><button id="smart" title="组合筛选与搜索历史" aria-label="组合筛选与搜索历史" data-icon="filter"></button></div>
 <button id="refresh" title="刷新名单和状态" aria-label="刷新名单和状态" data-icon="refresh"></button></div>
-<div class="split"><aside><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div><div id="rows"></div></aside>
+<div class="split"><aside><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div><div id="bulkToolbar"><label><input id="selectVisible" type="checkbox"><span id="selectLabel">选择当前结果</span></label><span id="selectionCount">已选 0 位</span><small id="relayNote" hidden></small><button id="bulkAction" class="primary" disabled>批量标记已联系</button></div><div id="rows"></div></aside>
 <section id="reader" aria-label="线索详情"><button id="back"><i data-icon="left"></i>返回名单</button><div id="detail"></div><div class="actions" hidden><span id="position"></span><button id="next">下一位 <i data-icon="right"></i></button><button id="mark" class="primary"></button></div></section></div></div>
 <footer><button id="bot" title="查看运行状态">正在读取…</button><span id="groups"></span><div class="spacer"></div><span id="sync"></span><i class="grip"></i></footer></div>
 </main>

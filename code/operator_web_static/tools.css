@@ -52,15 +52,25 @@
 .delivery,.noticeHead,.noticeItem {display:flex;align-items:center;justify-content:space-between;gap:10px}
 .delivery {margin:10px 0}
 .delivery select {flex:1;min-width:0;box-shadow:var(--recessed);padding:8px;background:var(--paper);color:inherit;border:1px solid var(--edge);border-radius:4px}
-.noticeHead {margin-top:18px;background:var(--lilac);padding:7px 10px}
-.noticeItem {width:100%;border-bottom:1px dashed var(--line);text-align:left;padding:10px 6px}
-.noticeItem span {flex:1}
-.noticeItem small,.saved {display:block;color:var(--accent)}
-.noticeItem time {font-size:11px}
-.noticeItem::before {content:'';width:8px;height:8px;border-radius:50%}
-.noticeItem.unread::before {background:var(--pink)}
-.noticeItem.unread span {font-weight:700}
+.noticeHead {margin-top:18px;background:var(--lilac);padding:7px 10px;flex-wrap:wrap}
+.noticeHead button {padding:5px 7px;border:1px solid var(--line);border-radius:4px;font-size:12px}
+.noticeHead button:disabled {opacity:.5}
+.noticeItem {border-bottom:1px dashed var(--line);padding:5px 6px}
+.noticeSelect {width:17px;height:17px;accent-color:var(--accent)}
+.noticeSelect:disabled {opacity:.35}
+.noticeOpen {display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;padding:5px;flex:1;min-width:0}
+.noticeOpen span {flex:1;min-width:0;overflow-wrap:anywhere}
+.noticeOpen small,.saved {display:block;color:var(--accent)}
+.noticeOpen time {font-size:11px;white-space:nowrap}
+.noticeItem.unread .noticeOpen span {font-weight:700}
 @media(max-width:830px){nav button{padding-inline:7px}}
 @media(max-width:620px){#tools:not([hidden])~#clock{display:none}nav button{padding-inline:5px}}
 @media(max-width:460px){nav:has(#tools:not([hidden])) .brand{font-size:0;gap:0}nav button{padding-inline:4px}}
 @media(max-width:365px){nav:has(#tools:not([hidden])) .brand{display:none}nav button{padding-inline:3px}}
+.readBy {display:block;color:var(--accent);font-size:11px}
+.auditLog {display:grid;gap:7px;max-height:65vh;overflow:auto}
+.auditRow {display:grid;grid-template-columns:60px 1fr;gap:4px 10px;padding:8px;border-bottom:1px dashed var(--line);font-size:12px}
+.auditRow code {grid-column:1/-1;overflow-wrap:anywhere}
+.auditRow time {grid-column:1/-1;color:var(--muted);font-size:11px}
+body[data-role="readonly"] #bulkToolbar {display:none!important}
+body[data-role="readonly"] #mark {display:none!important}
