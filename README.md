@@ -2,6 +2,12 @@
 
 tgdsh 用一个 Telegram 普通账号读取指定群，帮你找两类 CCmax 中转线索。**上游**包括直接供货方、转售代理和渠道引荐人。**下游**是可能购买中转的客户。机器人只向指定运营账号私聊汇报，由你决定是否联系对方。运行不需要 DSH。
 
+<p align="center">
+  <a href="docs/screenshots/inbox-desktop.png"><img src="docs/screenshots/inbox-desktop.png" width="72%" alt="电脑版线索收件箱，左侧筛选名单，右侧查看线索和群聊原话"></a>
+  <a href="docs/screenshots/inbox-mobile.png"><img src="docs/screenshots/inbox-mobile.png" width="25.76%" alt="手机版线索详情，可查看上下文、切换下一位或标为已联系"></a>
+</p>
+<p align="center">电脑版与手机版 · 使用演示数据 · 点击截图查看原图</p>
+
 ## 网页联系名单
 
 在已运行过机器人的电脑上，从仓库根目录启动独立工作台。只启动网页时，机器人可以保持停止。
