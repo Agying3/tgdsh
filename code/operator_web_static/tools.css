@@ -1,5 +1,5 @@
-.picker,.proof {display:grid;gap:12px}
-.picker input[type=search] {width:100%;min-width:0;padding:10px;border:1px solid var(--edge);background:var(--wash);color:inherit;box-shadow:var(--recessed)}
+.supplierPicker,.proof {display:grid;gap:12px}
+.supplierPicker input[type=search] {width:100%;min-width:0;padding:10px;border:1px solid var(--edge);background:var(--wash);color:inherit;box-shadow:var(--recessed)}
 .pickList {overflow:auto;max-height:40dvh}
 .pick {display:flex;gap:12px;align-items:center;cursor:pointer;padding:9px 4px;border-bottom:1px solid var(--line)}
 .pick:hover,.pick:has(:checked) {background:var(--lilac)}
@@ -21,3 +21,10 @@
 @media(max-width:740px){nav button{padding-inline:7px}.brand{margin-right:6px}}
 @media(max-width:540px){#tools:not([hidden])~#clock{display:none}#content:has(.comparison){padding:10px}.matrix td,.matrix thead th:not(:first-child){min-width:100px}.matrix :is(td,th){padding:5px;font-size:13px}}
 @media(max-width:420px){nav:has(#tools:not([hidden])) .brand{font-size:0;gap:0}nav button{padding-inline:5px}}
+
+.search input {min-width:0}
+#smart {height:32px;min-width:30px;color:var(--accent)}
+.searchHelp {display:grid;gap:12px}
+.searchHelp input {min-width:0;padding:10px;background:var(--paper);color:inherit;border:1px solid var(--edge);box-shadow:var(--recessed)}
+.chips {display:flex;flex-wrap:wrap;gap:8px}
+.chip {padding:6px 10px;background:var(--wash);border:1px solid var(--line);border-radius:6px;box-shadow:var(--raised)}

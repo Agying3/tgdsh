@@ -10,7 +10,7 @@ function openPerson(number) {
 function pickSuppliers(previous = []) {
   const suppliers = people.filter(p => p.up);
   const chosen = new Set(previous.filter(n => suppliers.some(p => p.number === n)));
-  const box = node('div','picker'), list = node('div','pickList'), search = node('input');
+  const box = node('div','supplierPicker'), list = node('div','pickList'), search = node('input');
   search.type = 'search'; search.placeholder = '搜索上游昵称、账号或群名'; search.setAttribute('aria-label',search.placeholder);
   const submit = button('', () => compareSuppliers([...chosen]), 'primary');
   function update() {
@@ -72,3 +72,71 @@ async function compareSuppliers(ids) {
     grid.replaceChildren(labels.size ? table : node('p','muted','这些上游还没有记录供货条件。'));
   } catch (e) { grid.textContent = e.message; }
 }
+
+
+// Searches stay on this page. Missing or ambiguous quantities never satisfy a numeric filter.
+const recentQueries = [];
+function compileSearch(query) {
+  const tests = [], original = query;
+  const direct = p => [p.name,p.username,...p.groups].some(x => x?.toLowerCase().includes(original));
+  query = query.normalize('NFKC').replace(/\s+/g,' ');
+  query = query.replace(/(?:最近|近|过去)\s*([一二两三四五六七八九十]|\d+)\s*天|今天/g, (s,d) => {
+    const days = s === '今天' ? 1 : Number(d) || ' 一二三四五六七八九十'.indexOf(d.replace('两','二'));
+    const start = new Date(); start.setHours(0,0,0,0); start.setDate(start.getDate()-days+1);
+    tests.push(p => Date.parse(p.time) >= +start); return ' ';
+  });
+  const comparisons = {'低于':'<','小于':'<','高于':'>','超过':'>','至少':'>=','不低于':'>=','不超过':'<=','至多':'<=','≥':'>=','≤':'<='};
+  query = query.replace(/(价格|报价|单价|并发|rpm)\s*(不低于|不超过|低于|小于|高于|超过|至少|至多|[<>]=?|[≥≤=])\s*(\d+(?:\.\d+)?)/g,(_,label,op,n) => {
+    const key = label==='rpm' ? 'rpm' : label==='并发' ? 'concurrency' : 'price';
+    tests.push(p => {
+      const text = (p.facts[key] || '').replace(/(\d),(?=\d{3}\b)/g,'$1');
+      const value = text.match(/^(?:[￥¥$]|rpm\s*[:：]?)?\s*(\d+(?:\.\d+)?)\s*(万|k)?(?:元|美元|rpm|并发|倍|折)?(?:\s*\/[^\d]+)?$/i);
+      if (!value) return false;
+      const x = +value[1]*(value[2]==='万'?10000:value[2]?1000:1);
+      return ({'<':x<+n,'>':x>+n,'<=':x<=+n,'>=':x>=+n,'=':x===+n})[comparisons[op] || op];
+    }); return ' ';
+  });
+  const rules = [
+    [/上游|供货方|供应商/g,p=>p.up], [/下游|采购需求|买家|客户/g,p=>p.down],
+    [/0\s*注入|零注入|无注入/g,p=>/^(0注入|零注入|无注入|不注入|是|true|yes)$/i.test(p.facts.zero_injection?.replace(/\s/g,''))],
+    [/现签|签名不复用/g,p=>/现签|不复用|独立签名/.test(p.facts.signature_reuse) && !/不支持现签|非现签|不是现签/.test(p.facts.signature_reuse)],
+    [/自营(?:号池)?/g,p=>/^(自营|自有)/.test(p.facts.pool_relation)],
+    [/不限客户端/g,p=>/^(不限|无限制|不限制)/.test(p.facts.client_limits)],
+    [/先用后付/g,p=>/^(支持|是|先用后付|后付|true|yes)/i.test(p.facts.postpaid)]
+  ];
+  for (const [re,test] of rules) query = query.replace(re,()=>{tests.push(test);return ' ';});
+  if (tests.length) query = query.replace(/帮我|找一下|找出|找|支持|且|并且|同时|的|有|和|[、,]/g,' ');
+  const terms = query.trim().split(/\s+/).filter(Boolean);
+  return p => {
+    if (!original || direct(p)) return true;
+    if (!tests.every(test => test(p))) return false;
+    const haystack = [p.name,p.username,...p.groups,p.upSummary,p.downSummary,...Object.values(p.facts)].join(' ').toLowerCase();
+    return terms.every(term => haystack.includes(term));
+  };
+}
+function rememberQuery() {
+  const q = $('query').value.trim();
+  if (!q || !csrf) return;
+  if (recentQueries.includes(q)) recentQueries.splice(recentQueries.indexOf(q),1);
+  recentQueries.unshift(q); recentQueries.splice(8);
+}
+$('query').onchange = rememberQuery;
+$('query').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) {rememberQuery(); $('query').blur();} };
+$('smart').onclick = () => {
+  const box = node('div','searchHelp'), input = node('input');
+  input.type = 'search'; input.value = $('query').value; input.maxLength = 160; input.placeholder = '试试 价格低于 0.9 的上游';
+  function apply() {
+    $('query').value = input.value; rememberQuery(); lane = 'all'; $('dialog').close(); filter();
+  }
+  input.onkeydown = e => {if (e.key === 'Enter' && !e.isComposing) apply();};
+  const tags = node('div','chips');
+  for (const tag of ['上游','下游','最近三天','现签','0 注入','自营号池','不限客户端','先用后付','RPM≥2000','价格低于0.9']) {
+    tags.append(button(tag,()=>{input.value = (input.value+' '+tag).trim(); input.focus();},'chip'));
+  }
+  box.append(input,tags,node('small','','按最近来源日期和已记录条件筛选。价格按原值比较，不换算币种或计费单位。'),button('应用筛选',apply,'primary'));
+  if (recentQueries.length) {
+    box.append(button('清空本页历史',()=>{recentQueries.length=0; $('smart').click();}));
+    for (const q of recentQueries) box.append(button(q,()=>{input.value=q; apply();},'group'));
+  }
+  popup('智能搜索 / find.exe',box); input.focus();
+};

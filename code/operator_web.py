@@ -181,6 +181,8 @@ class Directory:
             lock.release()
             return dict(running=running, people=[dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
                         groups=sorted(p['groups']), time=p['time'],
+                        facts={k: clean(v.get('value'), 300) for k, v in p.get('up', {}).get('details', {}).items()
+                               if k in upstream.FIELDS and isinstance(v, dict)},
                         upSummary=clean(p.get('up', {}).get('summary'), 100),
                         downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
                         username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted']) for p in people])

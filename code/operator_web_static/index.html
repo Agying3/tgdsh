@@ -37,7 +37,7 @@
 </section>
 <div id="contacts">
 <div class="bar"><div class="tabs" id="states"><button data-state="todo"><i data-icon="inbox"></i>未联系 <small></small></button><button data-state="done"><i data-icon="check"></i>已联系 <small></small></button></div>
-<label class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索昵称、账号或群名" aria-label="搜索昵称、账号或群名"></label>
+<div class="search"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索账号、群名或条件" aria-label="搜索昵称、账号或群名" maxlength="160" autocomplete="off"><button id="smart" title="组合筛选与搜索历史" aria-label="组合筛选与搜索历史" data-icon="filter"></button></div>
 <button id="refresh" title="刷新名单和状态" aria-label="刷新名单和状态" data-icon="refresh"></button></div>
 <div class="split"><aside><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div><div id="rows"></div></aside>
 <section id="reader" aria-label="线索详情"><button id="back"><i data-icon="left"></i>返回名单</button><div id="detail"></div><div class="actions" hidden><span id="position"></span><button id="next">下一位 <i data-icon="right"></i></button><button id="mark" class="primary"></button></div></section></div></div>

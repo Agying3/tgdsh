@@ -158,7 +158,7 @@ function updatePet(mode) {
 function tick() { $('clock').textContent = new Date().toTimeString().slice(0, 5); }
 tick(); setInterval(tick, 1000);
 function showLogin(message = '') {
-  epoch++; readVersion++;
+  epoch++; readVersion++; recentQueries.length = 0;
   csrf = ''; people = []; matches = []; selected = null; displayed = '';
   resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
   $('dialog').close();
@@ -301,7 +301,7 @@ tabs.forEach(el => el.onclick = () => { state = el.dataset.state; filter(); });
 $('query').oninput = filter;
 function render(preferred) {
   const query = $('query').value.trim().replace(/^@/, '').toLowerCase();
-  const pool = people.filter(p => [p.name,p.username,...p.groups].some(x => (x || '').toLowerCase().includes(query)));
+  const pool = people.filter(compileSearch(query));
   const subset = pool.filter(p => p.contacted === (state === 'done'));
   for (const el of tabs) {
     el.setAttribute('aria-pressed', el.dataset.state === state);
