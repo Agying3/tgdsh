@@ -46,3 +46,21 @@
 .ranking strong {margin-left:auto;white-space:nowrap}
 @media(max-width:490px){.totals{grid-template-columns:1fr 1fr}.trendDay small{font-size:10px}}
 @media(prefers-reduced-motion:no-preference){.trend rect{transform-origin:center bottom;animation:growBars .36s ease-out both}@keyframes growBars{from{transform:scaleY(0)}}}
+
+#noticeTab {position:relative}
+#badge {position:absolute;top:1px;right:0;line-height:15px;min-width:15px;padding:0 2px;border-radius:9px;background:#ad3369;color:white;font:700 11px/15px var(--mono)}
+.delivery,.noticeHead,.noticeItem {display:flex;align-items:center;justify-content:space-between;gap:10px}
+.delivery {margin:10px 0}
+.delivery select {flex:1;min-width:0;box-shadow:var(--recessed);padding:8px;background:var(--paper);color:inherit;border:1px solid var(--edge);border-radius:4px}
+.noticeHead {margin-top:18px;background:var(--lilac);padding:7px 10px}
+.noticeItem {width:100%;border-bottom:1px dashed var(--line);text-align:left;padding:10px 6px}
+.noticeItem span {flex:1}
+.noticeItem small,.saved {display:block;color:var(--accent)}
+.noticeItem time {font-size:11px}
+.noticeItem::before {content:'';width:8px;height:8px;border-radius:50%}
+.noticeItem.unread::before {background:var(--pink)}
+.noticeItem.unread span {font-weight:700}
+@media(max-width:830px){nav button{padding-inline:7px}}
+@media(max-width:620px){#tools:not([hidden])~#clock{display:none}nav button{padding-inline:5px}}
+@media(max-width:460px){nav:has(#tools:not([hidden])) .brand{font-size:0;gap:0}nav button{padding-inline:4px}}
+@media(max-width:365px){nav:has(#tools:not([hidden])) .brand{display:none}nav button{padding-inline:3px}}

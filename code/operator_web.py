@@ -18,6 +18,7 @@ from pathlib import Path
 import operator_list as roster
 import operator_monitor
 import operator_statistics
+import operator_notifications
 import upstream_pipeline as upstream
 import web_runtime as runtime
 from telegram_store import strip_credentials
@@ -269,6 +270,19 @@ class Panel:
                 del self.sessions[token]
                 return send(200, {}, cookie='')
         try:
+            if path == '/api/notifications':
+                action = ''
+                if method == 'POST':
+                    try:
+                        size = int(env.get('CONTENT_LENGTH') or 0)
+                        if not 0 < size <= 32:
+                            return send(400)
+                        action = env['wsgi.input'].read(size).decode('ascii')
+                    except (ValueError, TypeError):
+                        return send(400)
+                    if action not in operator_notifications.MODES and not re.fullmatch(r'(read|through):[1-9][0-9]{0,17}', action):
+                        return send(400)
+                return send(200, operator_notifications.inbox(self.directory, action))
             if path == '/api/statistics' and method == 'GET':
                 return send(200, operator_statistics.snapshot(self.directory))
             if path == '/api/status' and method == 'GET':

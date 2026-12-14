@@ -4,7 +4,7 @@ function openPerson(number) {
   const p = people.find(person => person.number === number);
   if (!p) return;
   $('dialog').close(); view(false); state = p.contacted ? 'done' : 'todo';
-  lane = 'all'; $('query').value = ''; render(number); choose(number, true);
+  lane = 'all'; $('query').value = ''; render(number); $('desk').classList.add('reading');
 }
 
 function pickSuppliers(previous = []) {
@@ -62,7 +62,7 @@ async function compareSuppliers(ids) {
         const control = button(value, () => {
           const src = data[i].proof[label];
           proof.replaceChildren(node('b','',suppliers[i].name+' · '+label),
-            node('p','',src.quote || '该记录未保留原话'),node('small','',[origin,src.group,time].filter(Boolean).join(' · ')));
+            node('p','',src.quote || '该记录未保留原话'),node('small','',[origin,src.group,Number.isFinite(Date.parse(time)) ? stamp(time,true) : time].filter(Boolean).join(' · ')));
           for (const el of tbody.querySelectorAll('button')) el.setAttribute('aria-pressed',String(el === control));
           proof.scrollIntoView({block:'nearest'});
         });
@@ -177,4 +177,56 @@ $('statsTab').onclick = async () => {
       node('small','','按保留记录首次命中的日期计数，同一人可分别计入上下游。'),node('h2','','来源群 · 按命中人数排名'),ranking,
       node('small','','每个群内同一人只计一次，含老线索的新命中。'),node('h2','','模型用量'),node('p','',usage),node('p','','复核结果 '+reviews+' 条 · 复核费用未记录'));
   } catch (e) {box.textContent=e.message;}
+};
+
+let noticeVersion = 0;
+function setBadge(n) {
+  $('badge').hidden = !n; $('badge').textContent = n > 99 ? '99+' : n;
+  $('noticeTab').title = n ? n+' 条未读' : '通知中心';
+}
+async function updateBadge() {
+  const v = ++noticeVersion, current = epoch;
+  try {
+    const result = await api('notifications');
+    if (v === noticeVersion && current === epoch) setBadge(result.unread);
+  } catch { /* The center reports connection errors when opened. */ }
+}
+$('noticeTab').onclick = () => {
+  const box = node('div','inboxCenter','读取通知…'); popup('通知中心 / alerts.exe', box);
+  async function load(action, target) {
+    const current = epoch;
+    ++noticeVersion;
+    box.inert = true;
+    try {
+      const result = await api('notifications',action);
+      if (epoch !== current) return;
+      setBadge(result.unread);
+      if (!box.isConnected || !$('dialog').open) return;
+      if (target) { openPerson(target); return; }
+      const mode = node('select'); mode.setAttribute('aria-label','Telegram 线索提醒');
+      for (const [value,text] of Object.entries({instant:'逐条提醒',priority:'仅重点提醒',hourly:'每小时整点汇总',daily:'每天 09:00 汇总',web:'仅网页显示'})) {
+        mode.add(new Option(text,value,false,result.mode === value));
+      }
+      const save = button('保存',()=>load(mode.value),'primary'); save.disabled = true;
+      mode.onchange = () => save.disabled = mode.value === result.mode;
+      const controls = node('div','delivery'); controls.append(mode,save);
+      const head = node('div','noticeHead'); head.append(node('b','',result.unread+' 条未读'));
+      if (result.unread) head.append(button('全部已读',()=>load('through:'+result.events[0].id)));
+      box.replaceChildren(node('h2','','Telegram 线索提醒'),controls,
+        node('small','','仅影响新线索。改模式会取消尚未生成的汇总。整点按机器人本机时间。重点为单渠道单模型 ≥2000 RPM 的明确上游，或采购分 ≥0.8 的确认买家。'),head);
+      if (action === result.mode) controls.after(node('small','saved','已保存 · 从下一条线索生效'));
+      if (!result.events.length) box.append(node('p','muted','还没有新通知'));
+      for (const e of result.events) {
+        const p = people.find(person => person.number === e.number);
+        const item = button('',()=>load('read:'+e.id,p?.number),'noticeItem');
+        item.classList.toggle('unread',!e.seen);
+        const info = node('span','',p?.name || '暂无对应名单记录');
+        info.append(node('small','',(e.important?'★ 重点 · ':'')+(e.lane==='up'?'上游':'下游')));
+        item.append(info,node('time','',stamp(e.time*1000,true)));box.append(item);
+      }
+      if (result.events.length === 100) box.append(node('small','','展示最近 100 条，全部已读也包含更早的通知。'));
+    } catch (e) {box.replaceChildren(node('p','',e.message),button('重新读取',()=>load()));}
+    finally {box.inert = false;}
+  }
+  load();
 };

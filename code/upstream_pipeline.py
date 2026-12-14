@@ -11,6 +11,7 @@ import sqlite3
 from pathlib import Path
 
 import command_entry as commands
+import operator_notifications
 from review_notify import NotificationOutbox
 from review_round import adjacent_messages
 from telegram_store import SENDER_SCHEMA, public_username, sanitize_record, strip_credentials
@@ -647,8 +648,9 @@ class UpstreamPipeline:
                 fields = data["changed"] if old_card else profile["details"]
                 payload = _format_card(profile, data["items"], changed_fields=fields if old_card else None)
                 if not old_card or fields or data.get("material_update"):
-                    for index, part in enumerate(_split_report(payload), 1):
-                        queued += int(box.enqueue(commands.DESTINATION, SCOPE, f"{key}:part:{index}", part))
+                    parts = [(f"{key}:part:{index}", part) for index, part in enumerate(_split_report(payload), 1)]
+                    queued += operator_notifications.record(box, commands.DESTINATION, SCOPE, key, peer, 'up',
+                        profile['decision'] == 'supplier' and _priority_rpm(profile), parts)
                     self.db.execute("INSERT OR IGNORE INTO upstream_report_history(sender_peer,report_key) VALUES(?,?)", (peer, key))
         finally:
             box.close()

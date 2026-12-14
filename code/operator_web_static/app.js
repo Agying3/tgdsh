@@ -158,7 +158,7 @@ function updatePet(mode) {
 function tick() { $('clock').textContent = new Date().toTimeString().slice(0, 5); }
 tick(); setInterval(tick, 1000);
 function showLogin(message = '') {
-  epoch++; readVersion++; recentQueries.length = 0;
+  epoch++; readVersion++; recentQueries.length = 0; setBadge(0);
   csrf = ''; people = []; matches = []; selected = null; displayed = '';
   resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
   $('dialog').close();
@@ -203,6 +203,7 @@ async function refresh(auto = false) {
     const result = await api('people');
     if (version !== epoch) return;
     csrf = result.csrf;
+    updateBadge();
     if (first) {
       $('login').hidden = $('loading').hidden = true;
       $('tools').hidden = $('pet').hidden = false;
@@ -456,4 +457,4 @@ function renderDetail(p, data) {
   if (sources.length > 1) { const other = node('label','other',`全部来源 (${sources.length})`); other.append(sourcePicker); sheet.append(other); }
   $('detail').replaceChildren(sheet);
 }
-refresh();
+window.addEventListener('DOMContentLoaded', () => refresh());

@@ -29,6 +29,7 @@ import gotd_collector
 import jev_classify
 import upstream_pipeline
 import operator_list
+import operator_notifications
 from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
 from review_notify import NotificationOutbox
 from telegram_store import TelegramStore
@@ -838,7 +839,9 @@ class WebRuntime:
                 first = hits[0]
                 key = f"lead:{first.get('group_peer')}:{first.get('message_id')}"
                 payload = commands.render_targets(hits, label="新确认目标")
-                queued += int(box.enqueue(commands.DESTINATION, LIVE_LEAD_SCOPE, key, payload))
+                queued += operator_notifications.record(box, commands.DESTINATION, LIVE_LEAD_SCOPE, key,
+                    first.get('sender_peer'), 'down', any(float(h['purchase_intent_score']) >= .8 for h in hits),
+                    [(key, payload)])
         finally:
             box.close()
         # Keep the full batch until every idempotent outbox insert succeeds.
@@ -1703,12 +1706,13 @@ class WebRuntime:
         box = NotificationOutbox(str(self.config.outbox))
         flushed = []
         try:
+            operator_notifications.schedule(box, commands.DESTINATION)
             # {意图：指令回执和本轮新复核的线索即时发送；旧版批量队列不自动回放。}
             rows = list(box.db.execute(
                 "SELECT group_peer,message_id FROM private_notification_outbox "
-                "WHERE destination=? AND group_peer IN (?,?,?) AND status='pending' "
+                "WHERE destination=? AND group_peer IN (?,?,?,?) AND status='pending' "
                 "ORDER BY created_at,rowid LIMIT 20",
-                (commands.DESTINATION, commands.REPLY_SCOPE, LIVE_LEAD_SCOPE, commands.UPSTREAM_SCOPE)))
+                (commands.DESTINATION, commands.REPLY_SCOPE, LIVE_LEAD_SCOPE, commands.UPSTREAM_SCOPE, operator_notifications.DIGEST)))
             if rows:
                 with self.telegram_access():
                     for row in rows:

@@ -64,6 +64,22 @@ class PanelTests(unittest.TestCase):
         with patch.object(web.time, 'monotonic', return_value=web.time.monotonic()+43201):
             self.request('people', 401)
 
+    def test_notification_privacy_and_read_state(self):
+        self.request('notifications', 401)
+        self.login()
+        self.request('notifications', 403, b'web', HTTP_X_CSRF='bad')
+        self.request('notifications', 400, b'invalid')
+        result = self.request('notifications', body=b'web')
+        self.assertEqual(result['mode'], 'web')
+        self.assertTrue(result['unread'])
+        self.assertNotIn('sender_peer', json.dumps(result))
+        self.assertTrue(all(e['number'] for e in result['events']))
+        mid = result['events'][0]['id']
+        self.assertEqual(self.request('notifications', body=f'read:{mid}'.encode())['unread'], result['unread']-1)
+        self.data.vendors([600], mid=70)
+        self.assertEqual(self.request('notifications', body=f'through:{mid}'.encode())['unread'], 1)
+        self.assertEqual(self.request('notifications')['mode'], 'web')
+
     def test_weekly_statistics(self):
         self.request('statistics', 401)
         self.login()
