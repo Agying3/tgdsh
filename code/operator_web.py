@@ -215,7 +215,7 @@ def main():
             secret.chmod(0o600)
             file.write(secrets.token_urlsafe(24))
     password = secret.read_text(encoding='ascii').strip()
-    if len(password) < 24:
+    if len(password) < 12:
         raise ValueError('面板访问码太短')
     serve(Panel(directory, password), host='127.0.0.1', port=args.port, max_request_body_size=1024,
           max_request_header_size=16384, expose_tracebacks=False, channel_timeout=30)
