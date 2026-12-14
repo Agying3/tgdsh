@@ -72,6 +72,7 @@ class RuntimeControlTests(unittest.TestCase):
             with patch.object(control.operator_monitor, "snapshot", return_value={"running": False}):
                 control.start(self.data.config, popen=popen, wait=lambda _: None)
         self.assertEqual(launched["env"]["MODEL_REVIEW_API_KEY"], "test-secret")
+        self.assertEqual(launched["env"]["DSHTARGETBOT_HOME"], str(self.data.config.data.parent.resolve()))
 
 
 if __name__ == "__main__":

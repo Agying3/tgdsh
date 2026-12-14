@@ -17,9 +17,13 @@ _CODE = Path(__file__).resolve().parent
 _RUNTIME = _CODE / "web_runtime.py"
 
 
-def _runtime_environment(settings):
-    """Pass current-user model credentials to a scheduled-task web process safely."""
+def _runtime_environment(settings, product_data):
+    """Pass current-user model credentials and the panel data root to the worker."""
     env = os.environ.copy()
+    # The panel can use a packaged LocalCache data root that differs from the
+    # shell default %LOCALAPPDATA%\DSHTargetBot. Keep worker path validation
+    # anchored to the exact private root that owns this panel configuration.
+    env["DSHTARGETBOT_HOME"] = str(Path(product_data).resolve())
     names = {"TYPESAFE_API_KEY", str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY")}
     if os.name == "nt":
         try:
@@ -65,7 +69,7 @@ def start(config, *, popen=subprocess.Popen, wait=time.sleep):
     log_path = config.data / "web-runtime-startup.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     options = {"cwd": str(_CODE), "stdin": subprocess.DEVNULL,
-               "close_fds": True, "env": _runtime_environment(settings)}
+               "close_fds": True, "env": _runtime_environment(settings, config.data.parent)}
     if os.name == "nt":
         options["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0x00000008) |
                                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) |
