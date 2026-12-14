@@ -45,6 +45,35 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(result['running'])
         return result['people']
 
+    def test_readonly_hides_telegram_identity_and_group_metadata(self):
+        salt = b"r" * 16
+        expected = web.operator_auth._derive('readonly-test', salt, 100_000)
+        store = web.operator_auth.UserStore({'i': {'role': 'readonly', 'salt': salt,
+                                                    'expected': expected, 'iterations': 100_000}})
+        target_number = next(p['number'] for p in self.directory.listing()['people'] if p['username'] == 'real_buyer')
+        self.app = web.Panel(self.directory, store)
+        self.request('login', body=json.dumps({'username': 'i', 'password': 'readonly-test'}).encode())
+        listing = self.request('people')
+        self.csrf = listing['csrf']
+        person = next(p for p in listing['people'] if p['number'] == target_number)
+        self.assertTrue(person['name'])
+        self.assertNotIn('real_buyer', json.dumps(listing, ensure_ascii=False))
+        detail = self.request(f"people/{person['number']}")
+        self.assertEqual(detail['username'], '')
+        self.assertTrue(detail['sources'])
+        self.assertTrue(all(s['group'] == '' and s['link'] == '' for s in detail['sources']))
+        serialized = json.dumps(detail, ensure_ascii=False)
+        self.assertNotIn('real_buyer', serialized)
+        self.assertNotIn('资源群', serialized)
+        self.assertNotIn('t.me/', serialized)
+        ref = next((s['ref'] for s in detail['sources'] if s['ref']), None)
+        if ref:
+            context = self.request(f"people/{person['number']}/context/{ref}")
+            self.assertNotIn('资源群', json.dumps(context, ensure_ascii=False))
+            self.assertNotIn('real_buyer', json.dumps(context, ensure_ascii=False))
+        stats = self.request('statistics')
+        self.assertTrue(all(g['name'] == '群名已隐藏' for g in stats['groups']))
+
     def test_tunnel_enforces_browser_https_before_login(self):
         self.app = web.Panel(self.directory, 'test-code', 'panel.example.org')
         http = {'HTTP_CF_VISITOR': '{"scheme":"http"}'}

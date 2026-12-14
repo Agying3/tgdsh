@@ -93,6 +93,45 @@ def source(row, lane):
                 reason=clean(row.get('reason')), link=upstream._source_link(dict(row, group_handle=row.get('group_handle') or row.get('handle'))))
 
 
+def readonly_view(value, hidden_terms=()):
+    """Remove identity and Telegram navigation data before it reaches readonly clients."""
+    terms = sorted((str(term) for term in hidden_terms if term), key=len, reverse=True)
+    pattern = re.compile(r"https?://t\.me/[^\s<>\"']+", re.IGNORECASE)
+    def scrub(text):
+        text = pattern.sub('[Telegram 链接已隐藏]', text)
+        for term in terms:
+            text = re.sub(re.escape(term), '[已隐藏]', text, flags=re.IGNORECASE)
+        return text
+    def walk(item):
+        if isinstance(item, dict):
+            result = {}
+            for key, child in item.items():
+                if key in ('username', 'link', 'group', 'group_name'):
+                    result[key] = ''
+                elif key == 'groups':
+                    result[key] = []
+                else:
+                    result[key] = walk(child)
+            return result
+        if isinstance(item, list):
+            return [walk(child) for child in item]
+        if isinstance(item, str):
+            return scrub(item)
+        return item
+    return walk(value)
+
+
+def readonly_groups(value):
+    """Keep aggregate group counts while withholding group names from readonly users."""
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    if isinstance(result.get('groups'), list):
+        result['groups'] = [dict(item, name='群名已隐藏') if isinstance(item, dict) else item
+                            for item in result['groups']]
+    return result
+
+
 def surrounding(db, group, mid):
     def nearby(comparator, order):
         rows = db.execute(f"""SELECT sender,text,message_time FROM messages WHERE group_peer=?
@@ -181,30 +220,39 @@ class Directory:
             self.version = stamp
         return self.people
 
-    def listing(self):
+    def listing(self, role="admin"):
         with self.lock:
             all_people = sorted(self.load().values(), key=roster._rank, reverse=True)
             people = [p for p in all_people if p['peer'] not in self.hidden_peers]
             lock = runtime.InstanceLock(self.config.lock)
             running = not lock.acquire()
             lock.release()
-            return dict(running=running, relayHiddenCount=len(all_people) - len(people),
-                        people=[dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
-                        groups=sorted(p['groups']), time=p['time'],
-                        facts={k: clean(v.get('value'), 300) for k, v in p.get('up', {}).get('details', {}).items()
-                               if k in upstream.FIELDS and isinstance(v, dict)},
-                        upSummary=clean(p.get('up', {}).get('summary'), 100),
-                        downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
-                        username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted']) for p in people])
+            listed = []
+            for p in people:
+                item = dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
+                            groups=sorted(p['groups']), time=p['time'],
+                            facts={k: clean(v.get('value'), 300) for k, v in p.get('up', {}).get('details', {}).items()
+                                   if k in upstream.FIELDS and isinstance(v, dict)},
+                            upSummary=clean(p.get('up', {}).get('summary'), 100),
+                            downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
+                            username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted'])
+                if role == 'readonly':
+                    item = readonly_view(item, [p.get('username'), *p.get('groups', ())])
+                listed.append(item)
+            return dict(running=running, relayHiddenCount=len(all_people) - len(people), people=listed)
 
-    def person(self, number, action, context=None):
+    def person(self, number, action, context=None, role='admin'):
         with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             p = self.load().get(number)
             if not p or p['peer'] in self.hidden_peers:
                 return None
             if not action:
-                return detail(db, p, context)
+                result = detail(db, p, context)
+                if role == 'readonly':
+                    terms = [p.get('username'), *(p.get('groups') or ())]
+                    result = readonly_view(result, terms)
+                return result
             contacted = action == 'contact'
             with db:
                 roster.set_contacts(db, {p['peer']: p['name']}, 'contacted' if contacted else 'restored')
@@ -368,15 +416,16 @@ class Panel:
                 result = self.directory.bulk_contact(numbers, payload['action'])
                 return send(404 if result is None else 200, result)
             if path == '/api/statistics' and method == 'GET':
-                return send(200, operator_statistics.snapshot(self.directory))
+                result = operator_statistics.snapshot(self.directory)
+                return send(200, readonly_groups(result) if user['role'] == 'readonly' else result)
             if path == '/api/status' and method == 'GET':
                 with self.directory.lock:
                     return send(200, operator_monitor.snapshot(self.directory.config))
             if path == '/api/people' and method == 'GET':
-                return send(200, dict(self.directory.listing(), csrf=csrf, user=user))
+                return send(200, dict(self.directory.listing(user['role']), csrf=csrf, user=user))
             context = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})/context/([a-f0-9]{24})', path)
             if context and method == 'GET':
-                data = self.directory.person(int(context[1]), None, context[2])
+                data = self.directory.person(int(context[1]), None, context[2], user['role'])
                 if data is not None:
                     with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                         operator_audit.record(box.db, user['username'], 'lead.context.view', f"{context[1]}:{context[2]}")
@@ -385,7 +434,7 @@ class Panel:
             if match and bool(match[2]) == (method == 'POST'):
                 if match[2] and user['role'] != 'admin':
                     return send(403)
-                data = self.directory.person(int(match[1]), match[2])
+                data = self.directory.person(int(match[1]), match[2], role=user['role'])
                 if data is not None and method == 'GET':
                     with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                         operator_audit.record(box.db, user['username'], 'lead.detail.view', match[1])

@@ -502,9 +502,9 @@ function renderDetail(p, data) {
   sources.forEach((s,i) => sourcePicker.add(new Option(`${s.lane} · ${s.group || s.kind} · ${stamp(s.time,true)}`,i)));
   const pane = node('article','letter');
   function display(item) {
-    const who = copyRow('账号',data.username && '@'+data.username,'无公开用户名');
+    const who = copyRow('账号',data.username && '@'+data.username,role === 'readonly' ? '只读隐藏' : '无公开用户名');
     if (data.username) who.append(external('Telegram','https://t.me/'+encodeURIComponent(data.username)));
-    const group = copyRow('来源群',item?.group,item && !item.ref ? item.kind : '未记录群名');
+    const group = copyRow('来源群',item?.group,role === 'readonly' ? '只读隐藏' : item && !item.ref ? item.kind : '未记录群名');
     const time = node('time','',stamp(item?.time || p.time,true));
     head.querySelector('time')?.remove(); head.append(time);
     const down = item?.lane === '下游';
