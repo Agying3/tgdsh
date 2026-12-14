@@ -28,6 +28,10 @@ contacts.example.org {
 
 上线前在外网打开 HTTPS 页面，确认未登录的 `/api/people` 返回 401，登录后能读取名单，退出后再次访问返回 401。只部署静态文件无法读写本机名单。网页和入口需要同时在线。
 
+### Cloudflare Tunnel 部署
+
+2026-12-14 补充。使用命名隧道时，在启动网页的命令后加 `--cloudflare-host contacts.example.org`，替换为实际域名。隧道只把该域名转发到 `http://127.0.0.1:8765`，其余域名返回 404。保留 Host 和 Cloudflare 写入的 `CF-Visitor`。网页根据浏览器侧协议将 HTTP 浏览跳转到固定的 HTTPS 首页，拒绝明文登录和缺失协议的公网请求。本机仍可直接访问。隧道和网页随用户登录启动，Telegram 采集进程单独控制。
+
 ## 验证
 
 在 `code` 下运行以下命令。浏览器验收需要本机 Edge 与 Python Playwright，使用临时数据，不改真实联系记录。
