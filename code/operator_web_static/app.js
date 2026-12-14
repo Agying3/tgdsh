@@ -7,6 +7,8 @@ function node(tag, cls = '', text = '') {
   return el;
 }
 const paths = {
+  pulse: 'M2 12h5l3-9 4 18 3-9h5', up:'M12 20V4m-7 7 7-7 7 7',
+  inbox:'M3 4h18v16H3zM3 14h5l2 3h4l2-3h5', chat:'M3 4h18v13H9l-6 4V4ZM7 9h10m-10 4h6',
   sail: 'M11 3 3 16h8V3Zm3 4v9h6L14 7ZM2 19l3 2h14l3-2H2Z',
   refresh: 'M20 10a8 8 0 1 0-1 7M20 4v6h-6', logout: 'M10 4H4v16h6M10 12h11m-5-5 5 5-5 5',
   right: 'm9 5 7 7-7 7', left: 'm15 5-7 7 7 7', down: 'm6 9 6 6 6-6',
@@ -49,6 +51,7 @@ function toast(message, undo) {
 function showLogin(message = '') {
   epoch++;
   csrf = '';
+  resetMonitor();
   people = [];
   depth.clear(); details.clear(); pending.clear();
   $('rows').replaceChildren();
@@ -93,8 +96,8 @@ async function refresh() {
     details.clear();
     csrf = result.csrf;
     people = result.people;
-    $('bot').textContent = result.running ? '机器人运行中' : '机器人已停止';
-    $('bot').classList.toggle('on', result.running);
+    selectView(location.hash === '#status');
+    updateStatus();
     $('login').hidden = $('loading').hidden = $('toast').hidden = true;
     $('desk').hidden = $('tools').hidden = false;
     render();
@@ -119,7 +122,7 @@ $('sign').onsubmit = async event => {
   } catch (e) { $('error').textContent = e.message; }
   finally { submit.disabled = false; }
 };
-$('refresh').onclick = refresh;
+$('refresh').onclick = () => $('monitor').hidden ? refresh() : updateStatus();
 $('logout').onclick = async () => {
   refreshing = true; busy();
   try { await api('logout', ''); showLogin(); }
@@ -277,4 +280,91 @@ function go(delta) {
   $('rows').querySelector('.toggle')?.focus({preventScroll:true});
 }
 $('prev').onclick = () => go(-1); $('next').onclick = () => go(1);
+const modes = {
+  stopped: ['已按指令停止','没有采集群消息或发送通知。联系名单仍可使用。','quiet'],
+  offline: ['未运行','没有检测到运行中的机器人，也没有可核对的停机记录。','quiet'],
+  unexpected: ['疑似异常退出','检测不到机器人进程，也没有收到停止指令的记录。','danger'],
+  stale: ['疑似卡住','进程仍在，但心跳超过 15 分钟未更新。','danger'],
+  stopping: ['正在停止','已收到停止指令，正在等待后台任务结束。','warn'],
+  unknown: ['状态待核实','进程仍在，暂时读不到有效的心跳。','warn'],
+  paused: ['筛选已暂停','机器人进程仍在，群消息筛选已暂停。','warn'],
+  starting: ['正在启动','','quiet'], degraded: ['部分环节异常','','warn'], healthy: ['运行正常','','good']
+};
+let monitoring = null;
+function resetMonitor() {
+  monitoring = null;
+  for (const id of ['activity','heartbeat','checked','metrics','alerts','events','bot']) $(id).replaceChildren();
+  $('condition').textContent = '正在读取…';
+  $('readings').hidden = true;
+}
+function selectView(status) {
+  $('monitor').hidden = !status;
+  $('contacts').hidden = status;
+  $('contactsTab').setAttribute('aria-pressed', String(!status));
+  $('statusTab').setAttribute('aria-pressed', String(status));
+  document.title = (status ? '运行状态' : '联系名单') + ' · tgdsh';
+}
+$('statusTab').onclick = $('bot').onclick = () => {location.hash = 'status'; selectView(true); updateStatus();};
+$('contactsTab').onclick = () => {location.hash = 'contacts'; selectView(false);};
+window.addEventListener('hashchange', () => selectView(location.hash === '#status'));
+function formatTime(value) {
+  return value ? new Date(value * 1000).toLocaleString('zh-CN', {hour12:false}) : '暂无记录';
+}
+function renderMonitor(s) {
+  const [label, reason, tone] = modes[s.state];
+  const historical = ['unexpected','stopped','offline','stale','unknown'].includes(s.state);
+  $('bot').textContent = $('condition').textContent = label;
+  $('monitor').dataset.tone = $('bot').dataset.tone = tone;
+  $('checked').textContent = '检查于 ' + formatTime(s.checked).split(' ').pop();
+  $('activity').textContent = reason || (s.phase + (s.upstreamBusy ? ' · 上游正在检查队列' : ''));
+  $('heartbeat').textContent = '最近心跳　' + formatTime(s.heartbeat);
+  $('readings').hidden = !s.heartbeat;
+  if (!s.heartbeat) return;
+  $('scope').textContent = historical ? '最后一次运行记录' : '任务概览';
+  const count = n => n == null ? '—' : n.toLocaleString('zh-CN');
+  const enabled = val => val == null ? '未知' : val ? '已启用' : '已关闭';
+  function tile(symbol, title, value, name, lines) {
+    const el = node('div','metric'), head = node('div','metricTitle',title);
+    head.prepend(icon(symbol));
+    el.append(head,node('b','',count(value)),node('span','',name));
+    for (const [key,val] of lines) {
+      const row = node('div','measure',key);
+      row.append(node('strong','',val)); el.append(row);
+    }
+    return el;
+  }
+  $('metrics').replaceChildren(
+    tile('inbox','群消息采集',s.groups,'个群',[['监听异常',count(s.failedGroups)],['最近补读消息',count(s.stored)]]),
+    tile('up','上游筛选',s.upPending,'条待处理',[['筛选开关',enabled(s.upstream)],['其中处理失败',count(s.upFailed)],['此前 24 小时复核',count(s.upReviewed)]]),
+    tile('down','下游筛选',s.jevPending,'条待初筛',[['筛选开关',enabled(s.downstream)],['待模型复核',count(s.reviewPending)],['最近一批消息',count(s.batch)]]),
+    tile('chat','运营私聊',s.chatPending,'条待回复',[['私聊入口',enabled(s.operator)],['上批新增下游通知',count(s.leads)]])
+  );
+  $('alerts').hidden = !s.issues.length;
+  $('alerts').replaceChildren(node('h2','',historical ? '上次记录的异常' : '需要留意'),...s.issues.map(issue=>node('p','',issue)));
+  const events = [[s.started,'机器人启动'],[s.lastGroup,'实时群消息入库'],[s.lastHistory,'完成群历史补读检查'],
+    [s.lastBatch,'完成下游批次处理'],[s.lastUpstream,'处理上游线索'],[s.phaseSince,s.phase]]
+    .filter(([when])=>when).sort((a,b)=>b[0]-a[0]);
+  $('events').hidden = !events.length;
+  $('events').replaceChildren(node('h2','','最近活动'),...events.map(([when,desc])=>{
+    const row = node('div','event',desc);row.append(node('time','',formatTime(when)));return row;
+  }));
+}
+async function updateStatus() {
+  const version = epoch;
+  if (!csrf || monitoring === version) return;
+  monitoring = version;
+  try {
+    const data = await api('status');
+    if (version === epoch) renderMonitor(data);
+  } catch (e) {
+    if (version !== epoch) return;
+    $('bot').textContent = $('condition').textContent = '状态不可用';
+    $('monitor').dataset.tone = $('bot').dataset.tone = 'warn';
+    $('activity').textContent = '无法连接状态服务，稍后自动重试。';
+    $('heartbeat').textContent = $('checked').textContent = '';
+    $('readings').hidden = true;
+  } finally { if (monitoring === version) monitoring = null; }
+}
+setInterval(() => { if (!document.hidden) updateStatus(); }, 10000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) updateStatus(); });
 refresh();

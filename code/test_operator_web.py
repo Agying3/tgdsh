@@ -45,7 +45,7 @@ class PanelTests(unittest.TestCase):
         return result['people']
 
     def test_login_logout_and_expiry(self):
-        for path in ('people', 'people/1'):
+        for path in ('people', 'people/1', 'status'):
             self.request(path, 401)
         self.request('people/1/contact', 401, b'')
         self.request('login', 403, b'test-code', HTTP_X_PANEL='')
@@ -116,3 +116,45 @@ class PanelTests(unittest.TestCase):
         self.assertIn(dict(old, contacted=False), self.request('people')['people'])
         vendor, = [p for p in people if p['up'] and not p['down']]
         self.assertEqual(len(self.request(f"people/{vendor['number']}")['sources']), 30)
+
+    def test_status_lifecycle_and_data_minimization(self):
+        self.login()
+        cfg = self.data.config
+        self.assertEqual(self.request('status')['state'], 'offline')
+        lock = web.runtime.InstanceLock(cfg.lock)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        cfg.status_file.write_text('[]', encoding='utf8')
+        self.assertEqual(self.request('status')['state'], 'unknown')
+        state = dict(health={'state':'healthy'}, phase='history', watch_groups={'secret-peer':{'status':'watching'}},
+                     analysis_pipelines={'upstream':True, 'downstream':False}, upstream={'pending':37},
+                     scan={'batch_size':20, 'jev_errors':2}, jev_backlog={'pending':0}, review={'queue':{'pending':6}})
+        web.runtime.write_status(cfg, **state)
+        status = self.request('status')
+        self.assertEqual(status['state'], 'healthy')
+        self.assertEqual((status['groups'], status['upPending'], status['reviewPending']), (1,37,6))
+        self.assertIn('补读', status['phase'])
+        self.assertFalse(status['downstream'])
+        web.runtime.write_status(cfg, **state, poll_error='secret-token')
+        status = self.request('status')
+        self.assertEqual(status['state'], 'degraded')
+        self.assertNotIn('secret', json.dumps(status))
+        web.runtime.write_status(cfg, **state, scans_paused=True)
+        self.assertEqual(self.request('status')['state'], 'paused')
+        with patch.object(web.time, 'time', return_value=web.time.time()+901):
+            self.assertEqual(self.request('status')['state'], 'stale')
+        cfg.stop.touch()
+        self.assertEqual(self.request('status')['state'], 'stopping')
+        lock.release()
+        self.assertEqual(self.request('status')['state'], 'stopped')
+        cfg.stop.unlink()
+        self.assertEqual(self.request('status')['state'], 'unexpected')
+
+    def test_locked_checkpoint_recovers_on_next_write(self):
+        cfg = self.data.config
+        web.runtime.write_status(cfg, phase='history')
+        with patch.object(type(cfg.status_file), 'replace', side_effect=PermissionError()):
+            web.runtime.write_status(cfg, phase='screen')
+        self.assertEqual(json.loads(cfg.status_file.read_text())['phase'], 'history')
+        web.runtime.write_status(cfg, phase='idle')
+        self.assertEqual(json.loads(cfg.status_file.read_text())['phase'], 'idle')

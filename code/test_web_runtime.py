@@ -800,6 +800,11 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertNotEqual(snapshot["result"], "no_target")
         self.assertTrue(snapshot["issues"])
 
+    def test_successful_retry_supersedes_previous_batch_errors(self):
+        state = {'scan': {'jev_errors': 1}, 'watch_started': True, 'recovery': {'groups': 3},
+                 'jev_backlog': {'pending': 0, 'retrying': 0, 'exhausted': 0}}
+        self.assertEqual(wr.WebRuntime.assess_health(state)['state'], 'healthy')
+
     def test_health_groups_partial_and_total_failure_severity(self):
         runtime = self.runtime()
         base = {"operator_enabled": True, "operator_identity_ok": True, "watch_started": True,

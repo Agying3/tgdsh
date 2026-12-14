@@ -9,7 +9,7 @@
 </head>
 <body>
 <header><nav><div class="brand"><span data-icon="sail"></span>tgdsh</div><span class="divider"></span><span class="caption">运营工作台</span>
-<div id="tools" hidden><span id="bot"></span><button id="refresh" title="刷新名单" aria-label="刷新名单" data-icon="refresh"></button><button id="logout" title="退出登录" aria-label="退出登录" data-icon="logout"></button></div></nav></header>
+<div id="tools" hidden><button id="bot" title="查看运行状态"></button><button id="refresh" title="刷新数据" aria-label="刷新数据" data-icon="refresh"></button><button id="logout" title="退出登录" aria-label="退出登录" data-icon="logout"></button></div></nav></header>
 <main>
 <section id="login" hidden>
 <div class="scene"></div>
@@ -19,6 +19,14 @@
 </section>
 <div id="loading" role="status">正在打开工作台…</div>
 <div id="desk" hidden>
+<div class="views" role="group" aria-label="工作台页面"><button id="contactsTab" aria-pressed="true"><i data-icon="people"></i>联系名单</button><button id="statusTab" aria-pressed="false"><i data-icon="pulse"></i>运行状态</button></div>
+<section id="monitor" aria-label="运行状态" hidden>
+<div class="overview"><div class="monitorHead"><i data-icon="pulse"></i><span>机器人状态</span><small id="checked"></small></div>
+<h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div></div>
+<div id="readings"><div class="sectionHead"><h2 id="scope"></h2><span>每 10 秒刷新</span></div>
+<div id="metrics"></div><div id="alerts" hidden></div><div id="events"></div></div>
+</section>
+<div id="contacts">
 <section class="hero"><h1>联系名单</h1>
 <div class="stats"><div><span><i data-icon="people"></i>全部联系人</span><b id="total"></b></div><div><span><i data-icon="clock"></i>未联系</span><b id="todo"></b></div><div><span><i data-icon="check"></i>已联系</span><b id="done"></b></div></div>
 </section>
@@ -30,6 +38,6 @@
 <div class="labels"><span id="count" aria-live="polite"></span><span>已联系</span></div>
 <div id="rows"></div>
 <footer><span id="range"></span><div><button id="prev" aria-label="上一页" data-icon="left"></button><span id="page"></span><button id="next" aria-label="下一页" data-icon="right"></button></div></footer>
-</section></div>
+</section></div></div>
 </main><div id="toast" role="status" hidden></div>
 </body></html>

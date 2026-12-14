@@ -15,6 +15,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 import operator_list as roster
+import operator_monitor
 import upstream_pipeline as upstream
 import web_runtime as runtime
 from telegram_store import strip_credentials
@@ -184,6 +185,9 @@ class Panel:
                 del self.sessions[token]
                 return send(200, {}, cookie='')
         try:
+            if path == '/api/status' and method == 'GET':
+                with self.directory.lock:
+                    return send(200, operator_monitor.snapshot(self.directory.config))
             if path == '/api/people' and method == 'GET':
                 return send(200, dict(self.directory.listing(), csrf=csrf))
             match = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})(?:/(contact|restore))?', path)

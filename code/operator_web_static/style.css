@@ -163,3 +163,41 @@ footer>div{gap:8px}
 
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}
 }
+.views,.monitorHead,.sectionHead,.metricTitle,.measure,.event{display:flex;align-items:center;gap:9px}
+.views{margin-bottom:18px;border-bottom:1px solid #dbe3ef;gap:20px}
+.views button{font-weight:600;color:var(--muted);border-bottom:3px solid transparent;border-radius:0;padding:6px 4px 13px}
+.views button[aria-pressed=true]{color:var(--blue);border-color:var(--blue)}
+#tools #bot{width:auto;height:auto;white-space:nowrap;background:var(--wash,#f2f5f9);color:var(--tone,#546780)}
+#bot:before{background:var(--tone,#94a2b7)}
+[data-tone=good]{--tone:#078361;--wash:#e3f8f0}
+[data-tone=warn]{--tone:#a25c0e;--wash:#fff2db}
+[data-tone=danger]{--tone:#b6314c;--wash:#ffe9ec}
+#monitor{animation:enter .25s;--ink:var(--tone,#294f82)}
+.overview,.metric,#alerts,#events{border-radius:18px;border:1px solid var(--border);padding:22px 26px;background:white}
+.overview{background:linear-gradient(100deg,#fff 5%,#ffffffeb 37%,#ffffff08 90%),url('/sky.svg') right center/cover no-repeat;padding:26px 32px}
+.monitorHead{color:var(--ink);font-weight:600}
+.monitorHead small{font-weight:400;color:var(--muted);border-left:1px solid #ccd9ea;padding-left:10px}
+#condition{margin:12px 0 6px;color:var(--ink)}
+#heartbeat{color:var(--muted);font-size:13px;margin-top:14px}
+.sectionHead,.measure,.event{justify-content:space-between}
+.sectionHead{margin:24px 0 12px}
+#monitor h2{margin:0;font-size:17px}
+#metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.metric{padding:20px;box-shadow:0 3px 8px #22568804}
+.metricTitle{font-weight:600;margin-bottom:12px}
+.metricTitle svg{color:#2870de;background:#eaf3ff;width:30px;height:30px;border-radius:9px;padding:6px}
+.metric:nth-child(2) svg{color:#7354c7;background:#f1ebff}
+.metric:nth-child(3) svg{color:#00846c;background:#dff7f1}
+.metric:nth-child(4) svg{color:#b75f21;background:#fff2e4}
+.metric b{font-size:28px;margin-right:7px;font-variant-numeric:tabular-nums}
+.metric span,.measure,.sectionHead span,.event time{font-size:13px;color:var(--muted)}
+.measure{margin-top:8px}
+.measure strong{font-weight:500;color:#253f60}
+#alerts,#events{margin-top:16px}
+#alerts{background:#fffbf3;border-color:#f6dfbc;color:#88511a}
+#alerts p{margin-top:8px}
+#alerts p:before{content:'•';color:#e4a044;margin-right:10px}
+.event{margin-top:13px;border-top:1px solid var(--border);padding-top:12px;flex-wrap:wrap}
+@media(max-width:980px){#metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:720px){.overview,.metric,#alerts,#events{padding:16px}.overview{background:linear-gradient(90deg,#fff,#ffffffa8),url('/sky.svg') center/cover}#condition{font-size:24px}#metrics{gap:10px}.metric b{font-size:23px}.metric{padding:12px}.measure,.metric span{font-size:12px}.metricTitle{gap:5px}.metricTitle svg{width:25px;height:25px;padding:4px}.views{margin-bottom:12px}#tools #bot{padding:5px 7px;gap:5px}}
+@media(max-width:370px){#metrics{grid-template-columns:1fr}.brand{font-size:17px}#tools button{width:30px}.brand span{display:none}}

@@ -315,8 +315,12 @@ def status(config):
 
 def write_status(config, **values):
     tmp = config.status_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps({**values, "heartbeat_at": time.time()}, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(config.status_file)
+    # Windows 读取状态时可能短暂占用文件，监控写入失败不能让主循环退出。下次心跳重试。
+    try:
+        tmp.write_text(json.dumps({**values, "heartbeat_at": time.time()}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(config.status_file)
+    except OSError:
+        return
 
 
 def _gotd_client(config):
@@ -419,6 +423,8 @@ class WebRuntime:
         self.activity = threading.Event()
         self._upstream_thread = None
         self._upstream_stop = threading.Event()
+        self.upstream_busy = False
+        self.last_upstream_at = self.last_group_at = None
         self._upstream_error = None
         self.operator_activity = threading.Event()
         self.watch_status: dict[str, dict[str, str | None]] = {}
@@ -444,6 +450,7 @@ class WebRuntime:
             return False
         inserted = self._watch_store().insert_messages([item])
         if inserted:
+            self.last_group_at = time.time()
             self.activity.set()
             return True
         return False
@@ -574,7 +581,7 @@ class WebRuntime:
         if state.get("scan_error"):
             issues.append("群消息筛选流程异常")
         latest_scan = state.get("scan") or {}
-        if isinstance(latest_scan, dict) and latest_scan.get("jev_errors"):
+        if isinstance(latest_scan, dict) and latest_scan.get("jev_errors") and "jev_backlog" not in state:
             issues.append(f"JEV 初筛失败，{int(latest_scan['jev_errors'])} 条消息已保留待重试")
         backlog = state.get("jev_backlog") or {}
         pending_jev = backlog.get("pending", 0)
@@ -946,7 +953,13 @@ class WebRuntime:
                 finally:
                     control.close()
                 if not paused and self._pipeline_enabled("upstream_enabled", default=True):
-                    result = self.process_upstream_batch(limit=MAX_BATCH, scheduled=True)
+                    self.upstream_busy = True
+                    try:
+                        result = self.process_upstream_batch(limit=MAX_BATCH, scheduled=True)
+                        if result["screened"] or result["operator_notes"]["completed"] or result.get("reviewed"):
+                            self.last_upstream_at = time.time()
+                    finally:
+                        self.upstream_busy = False
                     if result["queued"] or result["operator_notes"]["completed"]:
                         self.operator_activity.set()
                         self.activity.set()
@@ -2013,16 +2026,19 @@ def run(config, adapter=None):
     lock = InstanceLock(config.lock)
     if not lock.acquire():
         raise RuntimeError("another web runtime is running")
+    runtime = None
     try:
-        runtime = WebRuntime(config, adapter=adapter)
         config.stop.unlink(missing_ok=True)
+        started = time.time()
+        write_status(config, pid=os.getpid(), started_at=started, phase="starting", phase_since=started)
+        runtime = WebRuntime(config, adapter=adapter)
         recovered = runtime.prepare()
         next_poll = next_recovery = time.monotonic()
         next_watch = next_poll
         runtime.next_operator_recovery = next_poll
         next_review = time.monotonic()
         next_health = time.monotonic()
-        state = {"pid": os.getpid(), "recovered": recovered,
+        state = {"pid": os.getpid(), "recovered": recovered, "started_at": started,
                  "review_adapter": "available" if getattr(getattr(runtime, "adapter", None), "available", False)
                  else "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))
@@ -2034,14 +2050,27 @@ def run(config, adapter=None):
         if hasattr(runtime, "start_upstream_worker"):
             runtime.start_upstream_worker()
             state["upstream_loaded"] = runtime._upstream_thread.is_alive()
-        write_status(config, **state)
+        def checkpoint(phase):
+            if state.get("phase") != phase:
+                state.update(phase=phase, phase_since=time.time())
+            state.update(upstream_busy=getattr(runtime, "upstream_busy", None),
+                         last_upstream_at=getattr(runtime, "last_upstream_at", None),
+                         last_group_at=getattr(runtime, "last_group_at", None))
+            write_status(config, **state)
+
+        checkpoint("idle")
         operator_activity = getattr(runtime, "operator_activity", None)
         while not config.stop.exists():
             now = time.monotonic()
+            if (state.get("upstream_busy") != getattr(runtime, "upstream_busy", None) or
+                    state.get("last_upstream_at") != getattr(runtime, "last_upstream_at", None) or
+                    state.get("last_group_at") != getattr(runtime, "last_group_at", None)):
+                checkpoint("idle")
             chat_delay = runtime.operator_chat_delay() if hasattr(runtime, "operator_chat_delay") else None
             chat_due = chat_delay is not None and chat_delay <= 0
             if now >= next_poll or chat_due or (operator_activity is not None and operator_activity.is_set()):
                 next_poll = now + POLL_SECONDS
+                checkpoint("operator")
                 try:
                     if hasattr(runtime, "service_operator"):
                         runtime.service_operator(state)
@@ -2051,14 +2080,17 @@ def run(config, adapter=None):
                     state.pop("poll_error", None)
                 except Exception as exc:
                     state["poll_error"] = type(exc).__name__
-                write_status(config, **state)
+                checkpoint("idle")
             if not state["scans_paused"] and not config.stop.exists():
                 try:
                     if now >= next_recovery and hasattr(runtime, "telegram_access"):
                         next_recovery = now + RECOVERY_SECONDS
+                        checkpoint("history")
                         state["recovery"] = runtime.scan(process=False)
+                        state["last_history_at"] = time.time()
                     if now >= next_watch and hasattr(runtime, "telegram_access") and runtime.watcher is None:
                         next_watch = now + WATCH_RETRY_SECONDS
+                        checkpoint("watch")
                         try:
                             runtime.start_watch()
                             state["watch_started"] = True
@@ -2066,16 +2098,18 @@ def run(config, adapter=None):
                         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                             state["watch_started"] = False
                             state["watch_start_error"] = type(exc).__name__
-                        write_status(config, **state)
                     delay = runtime.batch_delay()
                     if delay is not None and delay <= 0:
+                        checkpoint("screen")
                         state["scan"] = runtime.scan(collect_history=False, review_limit=REVIEW_SLICE)
+                        state["last_batch_at"] = time.time()
                         state["review"] = state["scan"]
                         state["review_adapter"] = state["scan"].get("review_adapter", state["review_adapter"])
                         next_review = time.monotonic() + REVIEW_RETRY_SECONDS
                         state.pop("scan_error", None)
                     elif now >= next_review and hasattr(runtime, "review_pending"):
                         next_review = now + REVIEW_RETRY_SECONDS
+                        checkpoint("review")
                         result = runtime.review_pending(enqueue_candidates=True, limit=REVIEW_SLICE)
                         state["review"] = result
                         state["review_adapter"] = result["review_adapter"]
@@ -2085,6 +2119,9 @@ def run(config, adapter=None):
                     if getattr(runtime, "watcher", None) is None:
                         state["watch_started"] = False
                         state["watch_start_error"] = str(exc) if isinstance(exc, gotd_collector.TgCliProtocolError) else type(exc).__name__
+                finally:
+                    if state.get("phase") != "idle":
+                        checkpoint("idle")
             if time.monotonic() >= next_health and hasattr(runtime, "monitor_health"):
                 next_health = time.monotonic() + POLL_SECONDS
                 state["analysis_pipelines"] = {
@@ -2109,7 +2146,7 @@ def run(config, adapter=None):
                     state.pop("health_monitor_error", None)
                 except Exception as exc:
                     state["health_monitor_error"] = type(exc).__name__
-                write_status(config, **state)
+                checkpoint("idle")
             timeout = min(1.0, max(0.01, next_poll - time.monotonic()))
             if chat_delay is not None:
                 timeout = min(timeout, max(0.01, chat_delay))
@@ -2122,6 +2159,7 @@ def run(config, adapter=None):
                     pass
             runtime.activity.clear()
             runtime.activity.wait(timeout)
+        checkpoint("stopping")
     finally:
         if getattr(runtime, "_upstream_thread", None) is not None:
             runtime._upstream_stop.set()
