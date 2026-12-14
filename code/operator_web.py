@@ -17,6 +17,7 @@ from pathlib import Path
 
 import operator_list as roster
 import operator_monitor
+import operator_statistics
 import upstream_pipeline as upstream
 import web_runtime as runtime
 from telegram_store import strip_credentials
@@ -268,6 +269,8 @@ class Panel:
                 del self.sessions[token]
                 return send(200, {}, cookie='')
         try:
+            if path == '/api/statistics' and method == 'GET':
+                return send(200, operator_statistics.snapshot(self.directory))
             if path == '/api/status' and method == 'GET':
                 with self.directory.lock:
                     return send(200, operator_monitor.snapshot(self.directory.config))

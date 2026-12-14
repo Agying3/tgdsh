@@ -64,6 +64,20 @@ class PanelTests(unittest.TestCase):
         with patch.object(web.time, 'monotonic', return_value=web.time.monotonic()+43201):
             self.request('people', 401)
 
+    def test_weekly_statistics(self):
+        self.request('statistics', 401)
+        self.login()
+        with self.data.pipeline.db as db:
+            db.execute('DELETE FROM jev_usage_requests')
+            db.execute("INSERT INTO jev_usage_requests VALUES('one','model',30,4,0.003,CURRENT_TIMESTAMP)")
+        result = self.request('statistics')
+        self.assertEqual(len(result['days']), 7)
+        self.assertEqual(result['days'][-1]['up'], 2)
+        self.assertEqual(result['days'][-1]['down'], 2)
+        self.assertEqual(result['total'], 3)
+        self.assertEqual(result['jev']['inputs'], 30)
+        self.assertNotIn('real_buyer', json.dumps(result))
+
     def test_attempt_limit_and_recovery(self):
         for _ in range(15):
             self.request('login', 401, b'wrong')
