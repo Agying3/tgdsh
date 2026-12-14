@@ -3,10 +3,70 @@
 tgdsh 用一个 Telegram 普通账号读取指定群，帮你找两类 CCmax 中转线索。**上游**包括直接供货方、转售代理和渠道引荐人。**下游**是可能购买中转的客户。机器人只向指定运营账号私聊汇报，由你决定是否联系对方。运行不需要 DSH。
 
 <p align="center">
-  <a href="docs/screenshots/inbox-desktop.png"><img src="docs/screenshots/inbox-desktop.png" width="72%" alt="电脑版线索收件箱，左侧筛选名单，右侧查看线索和群聊原话"></a>
-  <a href="docs/screenshots/inbox-mobile.png"><img src="docs/screenshots/inbox-mobile.png" width="25.76%" alt="手机版线索详情，可查看上下文、切换下一位或标为已联系"></a>
+  <a href="docs/screenshots/inbox-desktop.png"><img src="docs/screenshots/inbox-desktop.png" width="72%" alt="电脑版筛选名单、查看线索重点和群聊原话"></a>
+  <a href="docs/screenshots/inbox-mobile.png"><img src="docs/screenshots/inbox-mobile.png" width="25.76%" alt="手机版查看详情、切换下一位或标为已联系"></a>
 </p>
-<p align="center">电脑版与手机版 · 使用演示数据 · 点击截图查看原图</p>
+<p align="center">线索收件箱 · 左侧为电脑版，右侧为手机版。所有截图均使用演示数据，点击可查看原图。</p>
+
+<details>
+<summary>来源群聊 · 按群查看未联系人数</summary>
+
+<p align="center">
+  <a href="docs/screenshots/groups-desktop.png"><img src="docs/screenshots/groups-desktop.png" width="72%" alt="电脑版按未联系人数排列来源群"></a>
+  <a href="docs/screenshots/groups-mobile.png"><img src="docs/screenshots/groups-mobile.png" width="25.76%" alt="手机版选择来源群筛选名单"></a>
+</p>
+
+</details>
+
+<details>
+<summary>智能搜索 · 组合时间、现签和价格条件</summary>
+
+<p align="center">
+  <a href="docs/screenshots/search-desktop.png"><img src="docs/screenshots/search-desktop.png" width="72%" alt="电脑版输入查询并选择筛选条件"></a>
+  <a href="docs/screenshots/search-mobile.png"><img src="docs/screenshots/search-mobile.png" width="25.76%" alt="手机版点选标签组合多个条件"></a>
+</p>
+
+</details>
+
+<details>
+<summary>上游对比 · 核对报价、RPM 和供货原话</summary>
+
+<p align="center">
+  <a href="docs/screenshots/compare-desktop.png"><img src="docs/screenshots/compare-desktop.png" width="72%" alt="电脑版并排比较两家上游的供货条件"></a>
+  <a href="docs/screenshots/compare-mobile.png"><img src="docs/screenshots/compare-mobile.png" width="25.76%" alt="手机版点选价格查看原话和出处"></a>
+</p>
+
+</details>
+
+<details>
+<summary>数据统计 · 查看七天趋势和来源群排名</summary>
+
+<p align="center">
+  <a href="docs/screenshots/statistics-desktop.png"><img src="docs/screenshots/statistics-desktop.png" width="72%" alt="电脑版七天内新增上下游和联系进度"></a>
+  <a href="docs/screenshots/statistics-mobile.png"><img src="docs/screenshots/statistics-mobile.png" width="25.76%" alt="手机版每日新增线索柱状图和群排名"></a>
+</p>
+
+</details>
+
+<details>
+<summary>通知中心 · 设置汇总频率、查看已读记录</summary>
+
+<p align="center">
+  <a href="docs/screenshots/notifications-desktop.png"><img src="docs/screenshots/notifications-desktop.png" width="72%" alt="电脑版选择提醒方式并查看管理员已读记录"></a>
+  <a href="docs/screenshots/notifications-mobile.png"><img src="docs/screenshots/notifications-mobile.png" width="25.76%" alt="手机版勾选通知并批量标记已读"></a>
+</p>
+
+</details>
+
+<details>
+<summary>助手运行状态 · 检查心跳和筛选队列</summary>
+
+<p align="center">
+  <a href="docs/screenshots/status-desktop.png"><img src="docs/screenshots/status-desktop.png" width="72%" alt="电脑版群消息采集、上下游筛选和运营私聊的任务概览"></a>
+  <a href="docs/screenshots/status-mobile.png"><img src="docs/screenshots/status-mobile.png" width="25.76%" alt="手机版查看最近心跳和待处理消息数"></a>
+</p>
+
+</details>
 
 ## 网页联系名单
 
