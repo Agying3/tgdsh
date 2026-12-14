@@ -428,8 +428,8 @@ class Panel:
                     return send(403)
                 try:
                     code, result = operator_runtime_control.start(self.directory.config)
-                except (OSError, RuntimeError, subprocess.SubprocessError):
-                    return send(503, {'error': '启动失败，请检查本机运行配置和日志。'})
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    return send(503, {'error': clean(str(exc), 700) or '启动失败，请检查本机运行配置和日志。'})
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                     operator_audit.record(box.db, user['username'], 'runtime.start',
                                           'started' if result.get('started') else 'already_running')

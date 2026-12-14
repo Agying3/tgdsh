@@ -42,13 +42,36 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertIsNot(launched["kwargs"].get("shell"), True)
         self.assertTrue(launched["kwargs"].get("start_new_session") or launched["kwargs"].get("creationflags"))
 
-    def test_child_that_exits_immediately_is_reported_as_failure(self):
+    def test_child_that_exits_immediately_reports_diagnostic_without_secrets(self):
         class Child:
             def poll(self):
                 return 2
+
+        def popen(_args, **kwargs):
+            kwargs["stdout"].write("runtime error: missing local configuration: MODEL_REVIEW_API_KEY\n")
+            kwargs["stdout"].write("Authorization: Bearer sk-supersecret123\n")
+            return Child()
+
         with patch.object(control.operator_monitor, "snapshot", return_value={"running": False}):
-            with self.assertRaises(RuntimeError):
-                control.start(self.data.config, popen=lambda *a, **k: Child(), wait=lambda _: None)
+            with self.assertRaises(RuntimeError) as caught:
+                control.start(self.data.config, popen=popen, wait=lambda _: None)
+        self.assertIn("MODEL_REVIEW_API_KEY", str(caught.exception))
+        self.assertNotIn("sk-supersecret123", str(caught.exception))
+        self.assertTrue((self.data.config.data / "web-runtime-startup.log").is_file())
+
+    def test_child_inherits_current_user_environment(self):
+        class Child:
+            def poll(self):
+                return None
+
+        launched = {}
+        with patch.dict(control.os.environ, {"MODEL_REVIEW_API_KEY": "test-secret"}, clear=False):
+            def popen(_args, **kwargs):
+                launched.update(kwargs)
+                return Child()
+            with patch.object(control.operator_monitor, "snapshot", return_value={"running": False}):
+                control.start(self.data.config, popen=popen, wait=lambda _: None)
+        self.assertEqual(launched["env"]["MODEL_REVIEW_API_KEY"], "test-secret")
 
 
 if __name__ == "__main__":
