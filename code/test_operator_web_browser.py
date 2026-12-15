@@ -207,11 +207,56 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#scope')).to_have_text('最后一次运行记录')
             expect(page.locator('.metric')).to_have_count(4)
             expect(page.locator('#alerts')).to_contain_text('上游队列')
-            start_requests = []
-            page.route('**/api/runtime/control', lambda route: (
-                start_requests.append(route.request.method),
-                route.fulfill(status=200, content_type='application/json', body='{"message":"演示启动成功"}')))
-            page.select_option('#runtimeMode', 'upstream')
+            controls = []
+            running = False
+
+            def mock_status(route):
+                response = route.fetch()
+                status = response.json()
+                if running:
+                    status.update(running=True, state='healthy')
+                route.fulfill(response=response, json=status)
+
+            def mock_control(route):
+                nonlocal running
+                body = route.request.post_data_json
+                controls.append((route.request.method, body))
+                if body['action'] == 'mode':
+                    web.operator_runtime_control.set_mode(data.config, body['mode'])
+                else:
+                    running = body['action'] == 'start'
+                route.fulfill(json={'message': '演示启动成功' if running else '已应用'})
+
+            page.route('**/api/status', mock_status)
+            page.route('**/api/runtime/control', mock_control)
+            up = page.get_by_role('checkbox', name='找上游')
+            down = page.get_by_role('checkbox', name='找下游')
+            expect(up).to_be_checked()
+            expect(down).to_be_checked()
+            up.uncheck()
+            down.uncheck()
+            expect(page.locator('#directionHint')).to_contain_text('至少勾选一个方向')
+            expect(page.locator('#startBot')).to_be_disabled()
+            expect(page.locator('#applyMode')).to_be_disabled()
+            self.assertEqual(controls, [])
+            for mode in ('downstream', 'both', 'upstream'):
+                up.set_checked(mode != 'downstream')
+                down.set_checked(mode != 'upstream')
+                page.evaluate('updateStatus()')
+                self.assertEqual(up.is_checked(), mode != 'downstream')
+                self.assertEqual(down.is_checked(), mode != 'upstream')
+                with page.expect_response('**/api/status'):
+                    page.click('#applyMode')
+                expect(page.locator('#applyMode')).to_be_disabled()
+                self.assertEqual(controls[-1], ('POST', {'action': 'mode', 'mode': mode}))
+            if os.getenv('PANEL_PREVIEW'):
+                for width in [1090, 390]:
+                    page.set_viewport_size({'width': width, 'height': 820})
+                    for theme in ['light', 'night']:
+                        page.evaluate("night => document.body.classList.toggle('night', night)", theme == 'night')
+                        page.locator('.overview').screenshot(path=Path(os.environ['PANEL_PREVIEW']) / f'control-{theme}-{width}.png')
+                page.evaluate("document.body.classList.remove('night')")
+            controls.clear()
             page.click('#startBot')
             expect(page.locator('#dialog .confirmPanel')).to_be_visible()
             expect(page.locator('#dialog')).to_contain_text('只会向指定运营账号汇报')
@@ -221,15 +266,26 @@ class BrowserTests(unittest.TestCase):
                 self.assertIn('rgba(0, 0, 0, 0)', page.evaluate('getComputedStyle(document.querySelector("button")).webkitTapHighlightColor'))
                 self.assertTrue(page.locator('#dialog .confirmActions button').nth(0).is_visible())
             page.get_by_role('button', name='暂不启动').click()
-            self.assertEqual(start_requests, [])
+            self.assertEqual(controls, [])
             page.click('#startBot')
             page.locator('#content .confirmActions .primary').click()
             expect(page.locator('#toast')).to_contain_text('演示启动成功')
-            self.assertEqual(start_requests, ['POST'])
+            self.assertEqual(controls, [('POST', {'action': 'start', 'mode': 'upstream'})])
             page.set_viewport_size({'width': 1320, 'height': 900})
             for width in [1320, 768, 390, 320]:
                 page.set_viewport_size({'width': width, 'height': 900})
                 self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                self.assertTrue(page.eval_on_selector('#runtimeControls', 'el => el.scrollWidth <= el.clientWidth + 2'))
+            expect(page.locator('#condition')).to_have_text('运行正常')
+            up.uncheck()
+            expect(page.locator('#applyMode')).to_be_disabled()
+            page.click('#stopBot')
+            page.get_by_role('button', name='暂不停止').click()
+            self.assertEqual(len(controls), 1)
+            page.click('#stopBot')
+            page.locator('#content .confirmActions .primary').click()
+            expect(page.locator('#condition')).to_have_text('已按指令停止')
+            self.assertEqual(controls[-1], ('POST', {'action': 'stop'}))
             data.config.stop.unlink()
             page.click('#pet')
             expect(page.locator('#condition')).to_have_text('疑似异常退出')

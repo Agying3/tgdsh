@@ -74,9 +74,30 @@ const modes = {
   paused: ['筛选已暂停','机器人进程仍在，群消息筛选已暂停。','warn'],
   starting: ['正在启动','','quiet'], degraded: ['部分环节异常','','warn'], healthy: ['运行正常','','good']
 };
-let monitoring = null;
+let monitoring = null, savedMode = null, controlling = false;
+const upCheck = $('findUpstream'), downCheck = $('findDownstream');
+function directionMode(up, down) {
+  return up ? (down ? 'both' : 'upstream') : (down ? 'downstream' : '');
+}
+function chosenMode() { return directionMode(upCheck.checked, downCheck.checked); }
+function updateDirections() {
+  const mode = chosenMode(), pending = mode !== savedMode;
+  const locked = role !== 'admin' || controlling || startRequested;
+  upCheck.disabled = downCheck.disabled = locked;
+  $('startBot').disabled = locked || !mode;
+  $('applyMode').disabled = locked || !mode || !pending;
+  $('stopBot').disabled = controlling;
+  const hint = $('directionHint');
+  hint.classList.toggle('warning', !mode);
+  hint.textContent = !mode ? '请至少勾选一个方向。' : pending ?
+    ($('startBot').hidden ? '方向尚未应用，点击「应用方向」即时切换。' : '可先保存方向，也可以直接按所选方向启动。') :
+    ($('startBot').hidden ? '可同时勾选，应用后无需重启。' : '可同时勾选，启动时按所选方向筛选。');
+}
+upCheck.onchange = downCheck.onchange = updateDirections;
 function resetMonitor() {
-  monitoring = null;
+  monitoring = savedMode = null;
+  controlling = startRequested = false;
+  $('runtimeControls').hidden = true;
   for (const id of ['activity','heartbeat','checked','metrics','alerts','events','bot']) $(id).replaceChildren();
   $('condition').textContent = '正在读取…';
   $('readings').hidden = true;
@@ -92,13 +113,16 @@ function renderMonitor(s) {
   const startButton = $('startBot');
   const isStopped = ['stopped','offline','unexpected'].includes(s.state);
   startButton.hidden = role !== 'admin' || !(startRequested || isStopped);
-  startButton.disabled = startRequested;
   startButton.textContent = startRequested ? '正在启动…' : '启动机器人';
   $('runtimeControls').hidden = role !== 'admin';
   $('stopBot').hidden = !s.running || s.state === 'stopping';
-  const currentMode = s.upstream === false ? 'downstream' : s.downstream === false ? 'upstream' : 'both';
-  $('runtimeMode').value = currentMode;
-  $('applyMode').disabled = role !== 'admin';
+  // Preserve a local edit across the monitor's ten-second refresh.
+  if (savedMode === null || chosenMode() === savedMode) {
+    upCheck.checked = !!s.upstream;
+    downCheck.checked = !!s.downstream;
+  }
+  savedMode = directionMode(s.upstream, s.downstream);
+  updateDirections();
   $('pet').title = label + ' · 查看运行状态';
   $('groups').textContent = s.groups == null ? '群数未知' : `${historical ? '上次 ' : ''}${s.groups} 个群`;
   updatePet(['paused','offline','stopped','stopping'].includes(s.state) ? 'sleep' :
@@ -210,7 +234,7 @@ function confirmAction(title, heading, description, note, actionLabel) {
     const body = node('div','confirmCopy');
     body.append(node('h2','',heading),node('p','',description),node('small','',note));
     const actions = node('div','confirmActions');
-    const cancel = button('暂不启动',() => $('dialog').close('cancel'),'secondary');
+    const cancel = button(actionLabel === '停止机器人' ? '暂不停止' : '暂不启动',() => $('dialog').close('cancel'),'secondary');
     const confirm = button(actionLabel,() => $('dialog').close('confirm'),'primary');
     cancel.autofocus = true;
     actions.append(cancel,confirm);
@@ -222,25 +246,37 @@ function confirmAction(title, heading, description, note, actionLabel) {
     cancel.focus();
   });
 }
-async function controlRuntime(action, mode) {
+async function controlRuntime(action) {
+  const version = epoch, mode = action === 'stop' ? undefined : chosenMode();
+  if (role !== 'admin' || controlling || mode === '') return;
   const names = {both:'上下游同时筛选',upstream:'只找上游',downstream:'只找下游'};
   if (action === 'start' && !await confirmAction('启动机器人',`启动并${names[mode]}吗？`,
       '机器人会持续监听已配置的群聊；你可以随时停止或切换筛选方向。',
       '机器人只会向指定运营账号汇报，不会主动私聊群成员。','启动机器人')) return;
   if (action === 'stop' && !await confirmAction('停止机器人','要停止群消息监听和筛选吗？',
       '当前正在处理的任务结束后，机器人会退出。','网页控制面板仍可继续使用。','停止机器人')) return;
+  if (version !== epoch) return;
+  controlling = true;
+  updateDirections();
   try {
     const result = await api('runtime/control', JSON.stringify({action,mode}));
-    toast(result.message || '控制请求已完成'); updateStatus();
+    if (version !== epoch) return;
+    if (mode) savedMode = mode;
+    toast(result.message || '控制请求已完成');
     if (action === 'start') {
-      startRequested = true; $('startBot').disabled = true; $('startBot').textContent = '正在启动…';
-      setTimeout(() => { if (startRequested) { startRequested = false; updateStatus(); } }, 60000);
+      startRequested = true; $('startBot').textContent = '正在启动…';
+      setTimeout(() => { if (version === epoch && startRequested) { startRequested = false; updateStatus(); } }, 60000);
     }
-  } catch (error) { toast(error.message || '无法更新机器人状态'); }
+    updateStatus();
+  } catch (error) {
+    if (version === epoch) toast(error.message || '无法更新机器人状态');
+  } finally {
+    if (version === epoch) { controlling = false; updateDirections(); }
+  }
 }
-$('startBot').onclick = () => controlRuntime('start',$('runtimeMode').value);
+$('startBot').onclick = () => controlRuntime('start');
 $('stopBot').onclick = () => controlRuntime('stop');
-$('applyMode').onclick = () => controlRuntime('mode',$('runtimeMode').value);
+$('applyMode').onclick = () => controlRuntime('mode');
 $('contactsTab').onclick = () => { view(false); $('desk').classList.remove('reading'); };
 window.onhashchange = () => selectView(location.hash === '#status');
 $('min').onclick = () => { $('desk').hidden = true; $('restore').hidden = false; };

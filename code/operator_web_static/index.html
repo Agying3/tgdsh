@@ -35,8 +35,23 @@
 <div class="title"><span class="mail"></span><span id="caption">线索收件箱</span><small id="exe">/ inbox.exe</small><div class="spacer"></div>
 <button id="min" title="最小化" aria-label="最小化">−</button><button id="max" title="最大化" aria-label="最大化">□</button><button id="close" title="关闭并退出登录" aria-label="关闭并退出登录">×</button></div>
 <section id="monitor" aria-label="运行状态" hidden>
-<div class="overview"><div class="monitorHead"><i data-icon="pulse"></i><span>机器人状态</span><button id="startBot" class="primary" hidden>启动机器人</button><small id="checked"></small></div>
-<h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div><div class="runtimeControls" id="runtimeControls" hidden><label for="runtimeMode">筛选方向</label><select id="runtimeMode"><option value="both">上游 + 下游</option><option value="upstream">仅找上游</option><option value="downstream">仅找下游</option></select><button id="applyMode" class="secondary">应用方向</button><button id="stopBot" class="danger">停止机器人</button><small>方向切换立即生效；机器人启动后持续运行。</small></div></div>
+<div class="overview">
+  <div class="monitorHead"><i data-icon="pulse"></i><span>机器人状态</span><small id="checked"></small></div>
+  <h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div>
+  <div class="runtimeControls" id="runtimeControls" hidden>
+    <div class="directions" role="group" aria-labelledby="directionLabel" aria-describedby="directionHint">
+      <strong id="directionLabel"><i data-icon="filter"></i>筛选方向</strong>
+      <label><input id="findUpstream" type="checkbox">找上游</label>
+      <label><input id="findDownstream" type="checkbox">找下游</label>
+    </div>
+    <div class="runtimeActions">
+      <button id="applyMode">应用方向</button>
+      <button id="startBot" class="primary" hidden>启动机器人</button>
+      <button id="stopBot" hidden>停止机器人</button>
+    </div>
+    <small id="directionHint" role="status"></small>
+  </div>
+</div>
 <div id="readings"><div class="sectionHead"><h2 id="scope"></h2><span>每 10 秒刷新</span></div>
 <div id="metrics"></div><div id="alerts" hidden></div><div id="events"></div></div>
 </section>

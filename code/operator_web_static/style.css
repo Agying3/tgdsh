@@ -871,6 +871,70 @@ dialog::backdrop {
 .monitorHead small,.measure strong,.event time,.sectionHead span {
   margin-left: auto;
 }
+.runtimeControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--scroll);
+}
+.directions,.runtimeActions,.directions strong,.directions label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.directions strong { margin-right: 6px; }
+.directions label,.runtimeActions button {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--scroll);
+  border-radius: 4px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.directions label:hover { background: var(--wash); }
+.directions label:has(:checked) {
+  border-color: var(--edge);
+  background: var(--paper);
+  box-shadow: var(--recessed);
+}
+.directions input {
+  margin: 0;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+.directions input:focus-visible { outline-offset: 2px; }
+.runtimeActions {
+  margin-left: auto;
+  gap: 12px;
+}
+.runtimeActions button {
+  border-color: var(--edge);
+  box-shadow: var(--raised),2px 2px var(--hard);
+}
+#applyMode { background: var(--wash); }
+#stopBot { color: var(--pink); background: var(--blush); }
+.runtimeActions button:hover:not(:disabled) { filter: brightness(1.08); }
+.runtimeActions button:disabled { box-shadow: none; cursor: default; }
+#directionHint { flex-basis: 100%; }
+#directionHint.warning { color: var(--pink); font-weight: 600; }
+@media(max-width:740px) {
+  .directions,.runtimeActions { width: 100%; flex-wrap: wrap; }
+  .directions label,.runtimeActions button {
+    justify-content: center;
+    flex: 1;
+    min-height: 40px;
+    padding-inline: 6px;
+  }
+  .runtimeActions { order: 1; }
+}
+@media(max-width:420px) {
+  .directions strong { width: 100%; }
+}
 .sectionHead {
   margin: 18px 0 10px;
 }
@@ -1218,6 +1282,3 @@ dialog::backdrop {
     transition: none!important;
   }
 }
-
-.runtimeControls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:18px;padding:14px 16px;border:1px solid #e8d6f2;border-radius:12px;background:linear-gradient(110deg,#fff8fc,#f5f5ff);color:#563c68}.runtimeControls label{font-weight:700}.runtimeControls select{min-height:38px;padding:0 30px 0 12px;border:1px solid #c9b1db;border-radius:8px;background:#fff;color:#493454;font:inherit}.runtimeControls button{min-height:38px;padding:0 14px;border-radius:8px;font:inherit;cursor:pointer}.runtimeControls small{flex-basis:100%;color:#84768e}.runtimeControls .danger{border:1px solid #f0bed0;background:#fff1f5;color:#a73e69}.runtimeControls .danger:hover{background:#ffe2ed}
-@media(max-width:600px){.runtimeControls{align-items:stretch}.runtimeControls label{width:100%}.runtimeControls select,.runtimeControls button{flex:1}}
