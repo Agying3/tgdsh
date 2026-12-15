@@ -111,7 +111,7 @@ def start(config, *, mode=None, popen=subprocess.Popen, wait=time.sleep):
     # Derive the product root from the actual groups file. Packaged Codex installs
     # redirect LocalAppData, so relying on the shell's default root breaks gotd lookup.
     product_root = config.groups.resolve().parent.parent
-    settings = web_runtime.load_runtime_settings(config.data, config.groups)
+    settings = web_runtime.load_runtime_settings(product_root, config.groups)
     tg_config = Path(settings.get("tg_config") or product_root / "gotd-cli" / "gotd.cli.yaml").resolve()
     if not tg_config.is_file():
         raise RuntimeError("gotd 登录配置不存在：请检查本机 gotd-cli 配置目录。")

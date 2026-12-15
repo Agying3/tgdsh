@@ -857,83 +857,111 @@ dialog::backdrop {
   background: var(--paper);
 }
 .overview {
-  border-left: 5px solid var(--signal,var(--scroll));
-  background: var(--lilac);
-}
-.overview h1 {
-  margin: 8px 0;
-}
-.monitorHead,.sectionHead,.metricTitle,.measure,.event {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.monitorHead small,.measure strong,.event time,.sectionHead span {
-  margin-left: auto;
-}
-.runtimeControls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px dashed var(--scroll);
-}
-.directions,.runtimeActions,.directions strong,.directions label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.directions strong { margin-right: 6px; }
-.directions label,.runtimeActions button {
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--scroll);
+  border: 1.5px solid var(--edge);
+  box-shadow: 3px 3px var(--hard);
   border-radius: 4px;
-  font-weight: 600;
-  cursor: pointer;
+  padding: 0;
+  overflow: hidden;
 }
-.directions label:hover { background: var(--wash); }
-.directions label:has(:checked) {
-  border-color: var(--edge);
-  background: var(--paper);
-  box-shadow: var(--recessed);
+.monitorHead,.sectionHead,.metricTitle,.measure,.event,.machine,.telegramLink,.telegramLink b,
+.directions,.runtimeActions,.directions label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
+.monitorHead small,.measure strong,.event time,.sectionHead span { margin-left: auto; }
+.monitorHead {
+  padding: 7px 15px;
+  background: var(--bar);
+  box-shadow: var(--raised);
+  border-bottom: 1px solid var(--edge);
+}
+.monitorHead span,.monitorHead small { font: 600 12px var(--mono); color: var(--ink); }
+.monitorHead span { opacity: .65; letter-spacing: 1px; }
+.consoleBody,.runtimeControls {
+  padding: 18px 22px;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  justify-content: space-between;
+}
+.consoleBody {
+  background: radial-gradient(var(--dot) .8px,transparent 1px) 0 0/6px 6px,
+              linear-gradient(115deg,var(--blush),var(--paper) 48%,var(--lilac));
+}
+.machine { gap: 20px; }
+.terminal { width: 112px; height: auto; }
+#monitor[data-tone=quiet] .catEyes { transform: translateY(21px) scaleY(.38); }
+#monitor[data-tone=good] .catEyes { animation: blink 6s infinite; transform-origin: center; }
+.overview h1 { display: flex; gap: 10px; align-items: center; font-size: 24px; }
+#condition::before {
+  content: ''; width: 10px; height: 10px; border: 1px solid var(--edge);
+  background: var(--signal,var(--scroll)); box-shadow: inset 2px 2px var(--shine);
+}
+#activity { margin: 5px 0 3px; }
+.telegramLink {
+  min-width: 255px; padding: 14px; justify-content: space-between; gap: 16px;
+  background: var(--paper); border: 1px solid var(--scroll); box-shadow: var(--recessed);
+}
+.telegramLink b { font: bold 16px var(--mono); }
+.telegramLink b i { color: var(--accent); }
+.telegramLink small { display: block; margin-top: 5px; }
+.runtimeControls { flex-wrap: wrap; gap: 7px 14px; border-top: 1px dashed var(--scroll); padding-block: 15px; }
+.directions strong { margin-right: 6px; }
+.directions label,.runtimeActions button,#tgLogin,.qrActions button {
+  min-height: 38px; padding: 7px 14px; border: 1px solid var(--edge); border-radius: 3px;
+  font-weight: 600; cursor: pointer; box-shadow: var(--raised),2px 2px var(--hard);
+}
+.directions label { border-color: var(--scroll); box-shadow: none; background: var(--wash); }
+.directions label:hover { border-color: var(--accent); }
+.directions label:has(:checked) { border-color: var(--edge); background: var(--lilac); box-shadow: var(--recessed); }
+.directions label:last-child:has(:checked) { background: var(--blush); }
 .directions input {
-  margin: 0;
-  width: 17px;
-  height: 17px;
-  accent-color: var(--accent);
-  cursor: inherit;
+  appearance: none; margin: 0; width: 16px; height: 16px; border: 1px solid var(--edge);
+  background: var(--paper); box-shadow: var(--recessed); cursor: inherit;
 }
+.directions input:checked::after {
+  content: ''; display: block; margin: 2px; width: 10px; height: 10px; background: var(--accent);
+  clip-path: polygon(0 40%,20% 40%,20% 55%,40% 55%,40% 35%,60% 35%,60% 15%,80% 15%,80% 0,100% 0,100% 40%,80% 40%,80% 60%,60% 60%,60% 80%,40% 80%,40% 100%,20% 100%,20% 80%,0 80%);
+}
+.directions label:last-child input:checked::after { background: var(--pink); }
 .directions input:focus-visible { outline-offset: 2px; }
-.runtimeActions {
-  margin-left: auto;
-  gap: 12px;
-}
-.runtimeActions button {
-  border-color: var(--edge);
-  box-shadow: var(--raised),2px 2px var(--hard);
-}
+.runtimeActions { gap: 12px; }
 #applyMode { background: var(--wash); }
+#tgLogin { background: var(--lilac); }
 #stopBot { color: var(--pink); background: var(--blush); }
-.runtimeActions button:hover:not(:disabled) { filter: brightness(1.08); }
-.runtimeActions button:disabled { box-shadow: none; cursor: default; }
+#startBot::before,#stopBot::before { content: ''; width: 11px; height: 11px; background: currentColor; }
+#startBot::before { clip-path: polygon(0 0,100% 50%,0 100%); }
+.runtimeActions button:hover:not(:disabled),#tgLogin:hover:not(:disabled) { filter: brightness(1.06); }
+.runtimeActions button:disabled,#tgLogin:disabled { box-shadow: none; cursor: default; }
 #directionHint { flex-basis: 100%; }
 #directionHint.warning { color: var(--pink); font-weight: 600; }
+#dialog:has(.qrPanel) { width: min(386px,94vw); }
+#content:has(.qrPanel) { max-height: 82dvh; padding: 0; }
+.qrPanel { display: grid; justify-items: center; gap: 12px; padding: 22px 14px; text-align: center; background: linear-gradient(var(--blush),var(--paper)); }
+.qrPanel canvas { width: min(246px,72vw); height: auto; image-rendering: pixelated; background: white; outline: 1px solid var(--edge); box-shadow: 3px 3px var(--hard); }
+.qrPanel p { font-size: 13px; line-height: 1.8; }
+.qrActions { display: flex; gap: 12px; }
+@media(max-width:840px) {
+  .consoleBody { flex-direction: column; align-items: stretch; }
+  .telegramLink { min-width: 0; padding: 10px 12px; }
+  .terminal { width: 86px; }
+  .machine { gap: 12px; }
+}
 @media(max-width:740px) {
   .directions,.runtimeActions { width: 100%; flex-wrap: wrap; }
-  .directions label,.runtimeActions button {
-    justify-content: center;
-    flex: 1;
-    min-height: 40px;
-    padding-inline: 6px;
-  }
-  .runtimeActions { order: 1; }
+  .directions label,.runtimeActions button { justify-content: center; flex: 1; min-height: 40px; padding-inline: 6px; }
+  .runtimeActions { order: 1; margin-top: 6px; }
+  .consoleBody,.runtimeControls { padding: 14px; gap: 10px; }
+  .monitorHead span { display: none; }
 }
-@media(max-width:420px) {
-  .directions strong { width: 100%; }
+@media(max-width:470px) {
+  .terminal { width: 64px; }
+  #activity,#heartbeat { font-size: 12px; }
+  .monitorHead { padding: 7px 10px; }
+  .directions strong { margin: 0; font-size: 13px; }
+  .directions label { gap: 5px; }
+  #tgLogin { padding-inline: 10px; }
 }
 .sectionHead {
   margin: 18px 0 10px;
@@ -947,7 +975,9 @@ dialog::backdrop {
   grid-template-columns: repeat(4,1fr);
   gap: 12px;
 }
+.metric { border-radius: 3px; box-shadow: 2px 2px var(--line); padding: 14px; }
 .metricTitle {
+  color: var(--accent);
   font-weight: bold;
 }
 .metric b {
@@ -1226,11 +1256,9 @@ dialog::backdrop {
   .monitorHead {
     flex-wrap: wrap;
   }
-  .overview {
-    padding: 12px;
-  }
+
   .overview h1 {
-    font-size: 21px;
+    font-size: 20px;
   }
   .identity .link {
     font-size: 12px;

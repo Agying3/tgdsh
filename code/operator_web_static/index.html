@@ -36,13 +36,38 @@
 <button id="min" title="最小化" aria-label="最小化">−</button><button id="max" title="最大化" aria-label="最大化">□</button><button id="close" title="关闭并退出登录" aria-label="关闭并退出登录">×</button></div>
 <section id="monitor" aria-label="运行状态" hidden>
 <div class="overview">
-  <div class="monitorHead"><i data-icon="pulse"></i><span>机器人状态</span><small id="checked"></small></div>
-  <h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div>
+  <div class="monitorHead"><i data-icon="pulse"></i><b>机器人控制台</b><span>SYS.CONTROL</span><small id="checked"></small></div>
+  <div class="consoleBody">
+    <div class="machine">
+      <svg class="pixel terminal" viewBox="0 0 96 75" aria-hidden="true">
+        <path fill="#a990cb" d="M12 65h72v3h-4v2H18v-2h-6z"/>
+        <path fill="#54386f" d="M16 6h58v3h4v4h3v40h-3v4h-4v2H57v3h13v3h5v3H19v-3h5v-3h13v-3H16v-3h-3V9h3z"/>
+        <path fill="#b591dc" d="M17 9h55v3h4v3h2v37h-3v3H17zM40 58h14v5H40zM26 64h42v2H26z"/>
+        <path fill="#fff1fe" d="M16 10h54v44H16z"/><path fill="#ffc0e1" d="M17 47h53v7H17zM19 12h48v33H19z"/>
+        <path fill="#513867" d="M22 14h42v2h2v26h-2v2H22v-2h-2V16h2zM21 49h10v2H21zM58 49h7v3h-7z"/>
+        <path fill="#8c74c9" d="M24 16h38v2h2v22h-2v2H24v-2h-2V18h2z"/>
+        <path fill="#c0e6ff" d="M24 18h38v22H24z"/><path fill="#e6cfff" d="M24 28h38v12H24z"/>
+        <path fill="#ffdcf1" d="M24 35h38v5H24z"/>
+        <path fill="#53406c" d="M31 23h3v2h3v2h11v-2h3v-2h3v7h2v8H29v-8h2z"/>
+        <path fill="#fffaff" d="M33 26h2v2h15v-2h2v5h2v7H31v-7h2z"/>
+        <path fill="#ff8cc4" d="M32 34h4v2h-4zm17 0h4v2h-4z"/>
+        <path fill="#503665" class="catEyes" d="M35 31h3v3h-3zm12 0h3v3h-3zM41 34h3v2h-3z"/>
+        <path fill="var(--signal,var(--cta))" d="M59 50h5v1h-5z"/>
+        <path fill="#f285bd" d="M81 4h4v2h2V4h4v2h2v4h-2v2h-2v2h-2v2h-2v-2h-2v-2h-2v-2h-2V6h2z"/>
+        <path fill="#b58aeb" d="M6 18h2v4h4v2H8v4H6v-4H2v-2h4zm80 26h2v4h4v2h-4v4h-2v-4h-4v-2h4z"/>
+      </svg>
+      <div><h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div></div>
+    </div>
+    <div class="telegramLink" id="telegramLink" hidden>
+      <div><b><i data-icon="plane"></i>Telegram</b><small id="tgState" role="status">启动时检查登录</small></div>
+      <button id="tgLogin"><i data-icon="qr"></i>扫码登录</button>
+    </div>
+  </div>
   <div class="runtimeControls" id="runtimeControls" hidden>
     <div class="directions" role="group" aria-labelledby="directionLabel" aria-describedby="directionHint">
-      <strong id="directionLabel"><i data-icon="filter"></i>筛选方向</strong>
-      <label><input id="findUpstream" type="checkbox">找上游</label>
-      <label><input id="findDownstream" type="checkbox">找下游</label>
+      <strong id="directionLabel">筛选方向</strong>
+      <label><input id="findUpstream" type="checkbox"><span>找上游</span></label>
+      <label><input id="findDownstream" type="checkbox"><span>找下游</span></label>
     </div>
     <div class="runtimeActions">
       <button id="applyMode">应用方向</button>

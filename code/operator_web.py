@@ -23,6 +23,7 @@ import operator_monitor
 import operator_statistics
 import operator_notifications
 import operator_runtime_control
+import operator_telegram_login
 import upstream_pipeline as upstream
 from review_notify import NotificationOutbox
 import web_runtime as runtime
@@ -279,6 +280,7 @@ class Panel:
     def __init__(self, directory, credentials, cloudflare_host=None):
         self.cloudflare_host = cloudflare_host
         self.directory = directory
+        self.telegram = operator_telegram_login.TelegramLogin(directory.config)
         self.user_store = credentials if isinstance(credentials, operator_auth.UserStore) else None
         self.digest = None if self.user_store else hashlib.sha256(str(credentials).encode()).digest()
         self.sessions = {}
@@ -370,8 +372,24 @@ class Panel:
                 return send(403)
             if path == '/api/logout' and method == 'POST':
                 del self.sessions[token]
+                self.telegram.cancel(token)
                 return send(200, {}, cookie='')
         try:
+            if path in ('/api/telegram/begin', '/api/telegram/status', '/api/telegram/cancel'):
+                if method != 'POST' or user['role'] != 'admin':
+                    return send(403)
+                operation = path.rsplit('/', 1)[-1]
+                try:
+                    result = {'begin': self.telegram.begin, 'status': self.telegram.status,
+                              'cancel': self.telegram.cancel}[operation](token)
+                except RuntimeError as exc:
+                    return send(409, {'error': str(exc)})
+                except (OSError, subprocess.SubprocessError):
+                    return send(503, {'error': '本机登录服务暂不可用。'})
+                if operation != 'status':
+                    with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                        operator_audit.record(box.db, user['username'], 'telegram.' + operation, result['state'])
+                return send(200, result)
             if path == '/api/notifications':
                 action = ''
                 if method == 'POST':
@@ -436,12 +454,12 @@ class Panel:
                 if user['role'] != 'admin':
                     return send(403)
                 try:
-                    code, result = operator_runtime_control.start(self.directory.config)
+                    code, result = self.telegram.start(operator_runtime_control.start)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     return send(503, {'error': clean(str(exc), 700) or '启动失败，请检查本机运行配置和日志。'})
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                     operator_audit.record(box.db, user['username'], 'runtime.start',
-                                          'started' if result.get('started') else 'already_running')
+                                          'login_required' if result.get('loginRequired') else 'started' if result.get('started') else 'already_running')
                 return send(code, result)
             if path == '/api/runtime/control' and method == 'POST':
                 if user['role'] != 'admin':
@@ -468,12 +486,12 @@ class Panel:
                         lanes = operator_runtime_control.set_mode(self.directory.config, mode)
                         code, result = 200, {'mode': mode, 'analysis_pipelines': lanes, 'message': '筛选方向已即时更新。'}
                     else:
-                        code, result = operator_runtime_control.start(self.directory.config, mode=mode or 'both')
+                        code, result = self.telegram.start(operator_runtime_control.start, mode=mode or 'both')
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     return send(503, {'error': clean(str(exc), 700) or '无法更新机器人状态。'})
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                     operator_audit.record(box.db, user['username'], 'runtime.' + action,
-                                          str(mode or result.get('stopping') or result.get('started') or 'updated'))
+                                          'login_required' if result.get('loginRequired') else str(mode or result.get('stopping') or result.get('started') or 'updated'))
                 return send(code, result)
             if path == '/api/people' and method == 'GET':
                 return send(200, dict(self.directory.listing(user['role']), csrf=csrf, user=user))

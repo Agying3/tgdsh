@@ -17,6 +17,10 @@ class PanelTests(unittest.TestCase):
         self.directory = web.Directory(self.data.config)
         self.app = web.Panel(self.directory, 'test-code')
         self.cookie = self.csrf = ''
+        for name, value in [('command', ['fake-tg']), ('authorized', True)]:
+            stub = patch.object(web.operator_telegram_login, name, return_value=value)
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def request(self, path, status=200, body=None, **extra):
         response = {}
@@ -45,6 +49,30 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(result['running'])
         return result['people']
 
+    def test_qr_only_in_requesting_admin_session_and_no_start_without_login(self):
+        self.request('telegram/begin', 401, b'')
+        self.login()
+        self.request('telegram/begin', 403, b'', HTTP_X_CSRF='bad')
+        self.request('telegram/status', 403)
+        with patch.object(web.operator_telegram_login, 'authorized', return_value=False), \
+                patch.object(web.operator_runtime_control, 'start') as launch:
+            for path, body in [('runtime/start', b''), ('runtime/control', b'{"action":"start","mode":"both"}')]:
+                self.assertTrue(self.request(path, body=body)['loginRequired'])
+            launch.assert_not_called()
+        self.assertEqual(self.request('telegram/begin', body=b'')['state'], 'ready')
+        owner = self.cookie, self.csrf
+        flow = self.app.telegram
+        flow.owner = self.cookie.split('=', 1)[1]
+        flow.state, flow.matrix, flow.frame_time = 'scan', ['001'], web.time.monotonic()
+        self.assertEqual(self.request('telegram/status', body=b'')['matrix'], ['001'])
+        self.login()
+        self.assertEqual(self.request('telegram/status', body=b''), {'state':'idle'})
+        self.request('telegram/cancel', body=b'')
+        self.assertIsNotNone(flow.matrix)
+        self.cookie, self.csrf = owner
+        self.request('logout', body=b'')
+        self.assertIsNone(flow.matrix)
+
     def test_admin_can_request_bot_start_and_readonly_cannot(self):
         self.login()
         with patch.object(web.operator_runtime_control, 'start', return_value=(202, {
@@ -61,6 +89,8 @@ class PanelTests(unittest.TestCase):
         self.csrf = self.request('people')['csrf']
         with patch.object(web.operator_runtime_control, 'start') as start:
             self.request('runtime/start', 403, b'')
+        for name in ('begin', 'status', 'cancel'):
+            self.request('telegram/' + name, 403, b'')
         start.assert_not_called()
 
     def test_runtime_control_supports_admin_modes_and_rejects_readonly(self):

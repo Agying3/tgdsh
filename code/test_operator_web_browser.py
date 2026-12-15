@@ -209,6 +209,39 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#alerts')).to_contain_text('上游队列')
             controls = []
             running = False
+            login_state = 'scan'
+            qr_calls = []
+            # The preview contains no real Telegram authorization data.
+            def bit(x, y):
+                if not (4 <= x < 37 and 4 <= y < 37):
+                    return '0'
+                for cx, cy in [(7, 7), (33, 7), (7, 33)]:
+                    distance = max(abs(cx-x), abs(cy-y))
+                    if distance < 5:
+                        return str(int(distance in (0,1,3)))
+                return str(int((x*y + y*y + x**3) % 17 < 8))
+            matrix = [''.join(bit(x, y) for x in range(41)) for y in range(41)]
+
+            def mock_login(route):
+                qr_calls.append(route.request.url.rsplit('/', 1)[1])
+                route.fulfill(json={'state':login_state, 'matrix':matrix, 'remaining':103})
+
+            page.route('**/api/telegram/*', mock_login)
+            page.click('#tgLogin')
+            expect(page.locator('.qrPanel canvas')).to_be_visible()
+            self.assertEqual(page.eval_on_selector('.qrPanel canvas', 'el => el.width'), 246)
+            check_popup('telegram-demo')
+            with page.expect_response('**/api/telegram/cancel'):
+                page.keyboard.press('Escape')
+            expect(page.locator('.qrPanel canvas')).to_have_count(0)
+            self.assertEqual(qr_calls[-1], 'cancel')
+            login_state = 'expired'
+            page.click('#tgLogin')
+            expect(page.locator('.qrPanel canvas')).to_be_hidden()
+            login_state = 'ready'
+            page.get_by_role('button', name='重新获取').click()
+            expect(page.locator('#tgState')).to_have_text('已登录')
+            self.assertEqual(controls, [])
 
             def mock_status(route):
                 response = route.fetch()
@@ -220,6 +253,9 @@ class BrowserTests(unittest.TestCase):
             def mock_control(route):
                 nonlocal running
                 body = route.request.post_data_json
+                if body['action'] == 'start' and login_state != 'ready':
+                    route.fulfill(json={'loginRequired': True})
+                    return
                 controls.append((route.request.method, body))
                 if body['action'] == 'mode':
                     web.operator_runtime_control.set_mode(data.config, body['mode'])
@@ -250,10 +286,12 @@ class BrowserTests(unittest.TestCase):
                 expect(page.locator('#applyMode')).to_be_disabled()
                 self.assertEqual(controls[-1], ('POST', {'action': 'mode', 'mode': mode}))
             if os.getenv('PANEL_PREVIEW'):
+                page.evaluate("document.getElementById('toast').hidden=true")
                 for width in [1090, 390]:
                     page.set_viewport_size({'width': width, 'height': 820})
                     for theme in ['light', 'night']:
                         page.evaluate("night => document.body.classList.toggle('night', night)", theme == 'night')
+                        page.screenshot(path=Path(os.environ['PANEL_PREVIEW']) / f'desk-{theme}-{width}.png')
                         page.locator('.overview').screenshot(path=Path(os.environ['PANEL_PREVIEW']) / f'control-{theme}-{width}.png')
                 page.evaluate("document.body.classList.remove('night')")
             controls.clear()
@@ -267,8 +305,12 @@ class BrowserTests(unittest.TestCase):
                 self.assertTrue(page.locator('#dialog .confirmActions button').nth(0).is_visible())
             page.get_by_role('button', name='暂不启动').click()
             self.assertEqual(controls, [])
+            login_state = 'scan'
             page.click('#startBot')
             page.locator('#content .confirmActions .primary').click()
+            expect(page.locator('.qrPanel canvas')).to_be_visible()
+            self.assertEqual(controls, [])
+            login_state = 'ready'
             expect(page.locator('#toast')).to_contain_text('演示启动成功')
             self.assertEqual(controls, [('POST', {'action': 'start', 'mode': 'upstream'})])
             page.set_viewport_size({'width': 1320, 'height': 900})

@@ -7,6 +7,8 @@ function node(tag, cls = '', text = '') {
   return el;
 }
 const paths = {
+  plane:'M2 10 22 3l-4 18-8-6-4 3 1-5 11-7-9 8z',
+  qr:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4v4h-3m-4-3v3m7-7v1',
   pulse: 'M2 12h5l3-9 4 18 3-9h5', up:'M12 20V4m-7 7 7-7 7 7',
   inbox:'M3 4h18v16H3zM3 14h5l2 3h4l2-3h5', chat:'M3 4h18v13H9l-6 4V4ZM7 9h10m-10 4h6',
   sail: 'M11 3 3 16h8V3Zm3 4v9h6L14 7ZM2 19l3 2h14l3-2H2Z',
@@ -84,6 +86,7 @@ function updateDirections() {
   const mode = chosenMode(), pending = mode !== savedMode;
   const locked = role !== 'admin' || controlling || startRequested;
   upCheck.disabled = downCheck.disabled = locked;
+  $('tgLogin').disabled = locked;
   $('startBot').disabled = locked || !mode;
   $('applyMode').disabled = locked || !mode || !pending;
   $('stopBot').disabled = controlling;
@@ -97,7 +100,8 @@ upCheck.onchange = downCheck.onchange = updateDirections;
 function resetMonitor() {
   monitoring = savedMode = null;
   controlling = startRequested = false;
-  $('runtimeControls').hidden = true;
+  $('runtimeControls').hidden = $('telegramLink').hidden = true;
+  $('tgState').textContent = '启动时检查登录';
   for (const id of ['activity','heartbeat','checked','metrics','alerts','events','bot']) $(id).replaceChildren();
   $('condition').textContent = '正在读取…';
   $('readings').hidden = true;
@@ -114,7 +118,10 @@ function renderMonitor(s) {
   const isStopped = ['stopped','offline','unexpected'].includes(s.state);
   startButton.hidden = role !== 'admin' || !(startRequested || isStopped);
   startButton.textContent = startRequested ? '正在启动…' : '启动机器人';
-  $('runtimeControls').hidden = role !== 'admin';
+  $('runtimeControls').hidden = $('telegramLink').hidden = role !== 'admin';
+  $('tgLogin').hidden = !!s.running;
+  if (s.running) $('tgState').textContent = s.state === 'healthy' ? '监听中' : '由运行器管理';
+  else if (['监听中','由运行器管理'].includes($('tgState').textContent)) $('tgState').textContent = '启动时检查登录';
   $('stopBot').hidden = !s.running || s.state === 'stopping';
   // Preserve a local edit across the monitor's ten-second refresh.
   if (savedMode === null || chosenMode() === savedMode) {
@@ -176,7 +183,7 @@ async function updateStatus() {
     updatePet('error'); $('groups').textContent = '群数未知'; $('pet').title = '状态不可用';
     $('activity').textContent = '无法连接状态服务，稍后自动重试。';
     $('heartbeat').textContent = $('checked').textContent = '';
-    $('readings').hidden = true;
+    $('readings').hidden = $('runtimeControls').hidden = $('telegramLink').hidden = true;
   } finally { if (monitoring === version) monitoring = null; }
 }
 setInterval(() => { if (!document.hidden) updateStatus(); }, 10000);
@@ -242,34 +249,116 @@ function confirmAction(title, heading, description, note, actionLabel) {
     popup(title,card);
     const dialog = $('dialog');
     const finish = () => resolve(dialog.returnValue === 'confirm');
+    dialog.returnValue = '';
     dialog.addEventListener('close',finish,{once:true});
     cancel.focus();
   });
 }
-async function controlRuntime(action) {
-  const version = epoch, mode = action === 'stop' ? undefined : chosenMode();
+function telegramLogin(resumeMode) {
+  if (role !== 'admin' || $('dialog').open) return;
+  const version = epoch, dialog = $('dialog'), card = node('section','qrPanel');
+  const heading = node('h2','','正在检查 Telegram…'), canvas = node('canvas');
+  const progress = node('small'), instructions = node('p','','打开手机 Telegram → 设置 → 设备 → 连接桌面设备');
+  const actions = node('div','qrActions');
+  const cancel = button('取消', () => dialog.close(), 'secondary');
+  const retry = button('重新获取', () => request('begin'), 'primary');
+  const note = node('small','',resumeMode ? '授权成功后将按已确认的方向启动机器人。' : '只登录此账号，不会启动机器人。');
+  heading.setAttribute('role','status');
+  canvas.setAttribute('aria-label','使用 Telegram 扫描登录二维码');
+  canvas.hidden = retry.hidden = true;
+  actions.append(cancel,retry); card.append(heading,canvas,instructions,progress,note,actions);
+  let poll, finished = false, closed = false;
+  function clearFrame() { canvas.width = 0; canvas.hidden = true; }
+  function draw(rows) {
+    if (!Array.isArray(rows) || rows.length < 29 || rows.length > 185 ||
+        rows.some(row => typeof row !== 'string' || row.length !== rows.length || /[^01]/.test(row)))
+      throw Error('二维码不完整，请重新获取。');
+    canvas.width = canvas.height = rows.length * 6;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = '#000';
+    rows.forEach((row,y) => [...row].forEach((bit,x) => { if (bit === '1') ctx.fillRect(x*6,y*6,6,6); }));
+    canvas.hidden = false;
+  }
+  async function request(operation) {
+    if (closed || version !== epoch) return;
+    retry.hidden = true;
+    if (operation === 'begin') {
+      heading.textContent = '正在检查 Telegram…'; progress.textContent = '请稍候';
+      $('tgState').textContent = '正在连接…';
+    }
+    try {
+      const data = await api('telegram/' + operation, '');
+      if (closed || version !== epoch || !dialog.open) return;
+      if (data.state === 'ready') {
+        finished = true; dialog.close('ready'); return;
+      }
+      if (data.state === 'scan') {
+        draw(data.matrix); heading.textContent = '扫码登录 Telegram'; $('tgState').textContent = '等待扫码';
+      } else {
+        clearFrame();
+        if (!['connecting','verifying'].includes(data.state)) throw Error(data.message || '登录已结束，请重新获取二维码。');
+        heading.textContent = data.state === 'verifying' ? '正在核验登录…' : '正在获取二维码…';
+      }
+      progress.textContent = `本次登录剩余 ${data.remaining} 秒 · 二维码自动更新`;
+      poll = setTimeout(() => request('status'), 1500);
+    } catch (error) {
+      if (closed || version !== epoch) return;
+      clearFrame(); retry.hidden = false; heading.textContent = '登录未完成';
+      progress.textContent = error.message; $('tgState').textContent = '请重新连接';
+    }
+  }
+  popup('Telegram 登录 / link.exe', card);
+  dialog.addEventListener('close', () => {
+    closed = true; clearTimeout(poll); clearFrame(); card.remove();
+    if (version !== epoch) return;
+    if (finished) {
+      $('tgState').textContent = '已登录';
+      if (resumeMode) controlRuntime('start', resumeMode);
+      else toast('Telegram 已登录，可以启动机器人了。');
+    } else {
+      $('tgState').textContent = '启动时检查登录';
+      api('telegram/cancel', '').catch(() => {});
+    }
+  }, {once:true});
+  request('begin');
+}
+$('tgLogin').onclick = () => telegramLogin();
+async function controlRuntime(action, confirmedMode) {
+  const version = epoch, mode = action === 'stop' ? undefined : confirmedMode || chosenMode();
   if (role !== 'admin' || controlling || mode === '') return;
   const names = {both:'上下游同时筛选',upstream:'只找上游',downstream:'只找下游'};
-  if (action === 'start' && !await confirmAction('启动机器人',`启动并${names[mode]}吗？`,
+  if (action === 'start' && !confirmedMode && !await confirmAction('启动机器人',`启动并${names[mode]}吗？`,
       '机器人会持续监听已配置的群聊；你可以随时停止或切换筛选方向。',
       '机器人只会向指定运营账号汇报，不会主动私聊群成员。','启动机器人')) return;
   if (action === 'stop' && !await confirmAction('停止机器人','要停止群消息监听和筛选吗？',
       '当前正在处理的任务结束后，机器人会退出。','网页控制面板仍可继续使用。','停止机器人')) return;
   if (version !== epoch) return;
   controlling = true;
+  if (action === 'start') $('tgState').textContent = '正在核验登录…';
   updateDirections();
   try {
     const result = await api('runtime/control', JSON.stringify({action,mode}));
     if (version !== epoch) return;
+    if (result.loginRequired) {
+      $('tgState').textContent = '需要登录';
+      if (confirmedMode) toast('Telegram 登录已失效，请重新扫码。');
+      else telegramLogin(mode);
+      return;
+    }
     if (mode) savedMode = mode;
     toast(result.message || '控制请求已完成');
     if (action === 'start') {
+      $('tgState').textContent = '已登录';
       startRequested = true; $('startBot').textContent = '正在启动…';
       setTimeout(() => { if (version === epoch && startRequested) { startRequested = false; updateStatus(); } }, 60000);
     }
     updateStatus();
   } catch (error) {
-    if (version === epoch) toast(error.message || '无法更新机器人状态');
+    if (version === epoch) {
+      if (action === 'start') $('tgState').textContent = '启动未完成';
+      toast(error.message || '无法更新机器人状态');
+    }
   } finally {
     if (version === epoch) { controlling = false; updateDirections(); }
   }
