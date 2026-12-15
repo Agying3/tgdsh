@@ -39,6 +39,11 @@ def _runtime_environment(settings, product_data):
                         env[name] = winreg.ExpandEnvironmentStrings(value) if kind == winreg.REG_EXPAND_SZ else value
         except OSError:
             pass
+    # Apply web-entered credentials last so a rotated key wins over inherited
+    # shell or HKCU values without mutating the panel process itself.
+    for name, value in web_runtime.load_runtime_secrets(product_data).items():
+        if name in names and value.strip():
+            env[name] = value
     return env
 
 

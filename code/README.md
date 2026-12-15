@@ -45,6 +45,10 @@ The operator chat is fixed to the verified account `@Agying3` (peer `7378507277`
 
 The old Telethon setup below is retained as reference material for the earlier prototype. It is not used by the current Windows gotd runtime.
 
+### Web model configuration
+
+An administrator can open **Model configuration** near the runtime controls in the Web workbench and set the JEV and review API endpoints, model names, and keys. Endpoints and model names are saved to %LOCALAPPDATA%\DSHTargetBot\gotd-cli\runtime.json; keys are stored separately in %LOCALAPPDATA%\DSHTargetBot\runtime-secrets.json. The API never returns full keys, only whether each key is configured and its last four characters. Only administrators can read or change these settings. Restart the bot after saving. Leaving a key field blank keeps its current value; the clear option removes both saved keys. A key saved in the Web workbench takes precedence over inherited environment variables when the bot starts.
+
 ## Components
 
 - `telethon_collector.py`: resolves configured public usernames, verifies peer IDs, reads the newest messages, and prints the existing JSONL protocol.

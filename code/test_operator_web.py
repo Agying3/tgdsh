@@ -73,6 +73,32 @@ class PanelTests(unittest.TestCase):
         self.request('logout', body=b'')
         self.assertIsNone(flow.matrix)
 
+    def test_admin_can_read_and_update_model_configuration_without_returning_keys(self):
+        self.login()
+        payload = {
+            'jev_endpoint': 'https://jev.example/v1/systemone', 'jev_model': 'jev-next',
+            'jev_api_key': 'apikey-test-1234', 'model_review_endpoint': 'https://review.example/v1',
+            'model_review_model': 'deepseek-test', 'model_review_api_key': 'sk-review-5678'}
+        secret_file = web.runtime.runtime_secrets_path(self.data.config.data.parent)
+        self.addCleanup(lambda: secret_file.unlink(missing_ok=True))
+        secret_file = web.runtime.runtime_secrets_path(self.data.config.data.parent)
+        self.addCleanup(lambda: secret_file.unlink(missing_ok=True))
+        result = self.request('runtime/config', body=json.dumps(payload).encode())
+        self.assertTrue(result['restartRequired'])
+        self.assertEqual(result['secrets']['jev_api_key']['tail'], '1234')
+        self.assertNotIn('apikey-test-1234', json.dumps(result))
+        self.assertNotIn('sk-review-5678', json.dumps(result))
+        saved_settings = web.runtime.load_runtime_settings(self.data.config.data, self.data.config.groups)
+        self.assertEqual(saved_settings['jev_endpoint'], payload['jev_endpoint'])
+        self.assertEqual(saved_settings['model_review_model'], payload['model_review_model'])
+        saved_settings = web.runtime.load_runtime_settings(self.data.config.data, self.data.config.groups)
+        self.assertEqual(saved_settings['jev_endpoint'], payload['jev_endpoint'])
+        self.assertEqual(saved_settings['model_review_model'], payload['model_review_model'])
+        saved = web.runtime.load_runtime_secrets(self.data.config.data.parent)
+        self.assertEqual(saved['TYPESAFE_API_KEY'], 'apikey-test-1234')
+        self.assertEqual(saved['MODEL_REVIEW_API_KEY'], 'sk-review-5678')
+        self.request('runtime/config', 403, body=json.dumps(payload).encode(), HTTP_X_CSRF='bad')
+
     def test_runtime_policy_is_readonly_and_redacts_credentials(self):
         self.login()
         settings = {'threshold': 0.63, 'context': 12, 'jev_model': 'jev-current',

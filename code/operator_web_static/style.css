@@ -1331,3 +1331,10 @@ dialog::backdrop {
 .policyCard strong { font-size:12px; color:var(--accent); }
 #policyRelay { margin:10px 0 0; }
 @media(max-width:700px) { #policyCards { grid-template-columns:1fr; } .policyHead small { margin-left:0; width:100%; } }
+
+.runtime-config-form{display:grid;gap:14px;min-width:min(520px,80vw)}
+.config-field{display:grid;gap:6px;color:var(--ink);font-weight:700}
+.config-field input{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--paper);color:var(--ink);font:inherit}
+.config-field small{font-weight:400}
+.config-check{display:flex;align-items:center;gap:8px;font-size:.9rem}
+.config-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:4px}

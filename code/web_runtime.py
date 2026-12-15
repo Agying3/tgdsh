@@ -219,22 +219,79 @@ def product_data_dir() -> Path:
     return (local / "DSHTargetBot").resolve()
 
 
+_RUNTIME_SETTING_KEYS = (
+    "interval", "threshold", "context", "target_profile", "scroll", "message_limit",
+    "tg_executable", "tg_config", "tg_proxy", "conversation_context_chars",
+    "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint",
+    "model_review_model", "model_review_target_profile", "model_review_api_key_env",
+)
+
+
+def runtime_settings_path(data: Path, groups: Path) -> Path:
+    """Return the private settings file used by the gotd/runtime installation."""
+    candidates = (groups.parent / "runtime.json", data / "runtime.json", data.parent / "runtime.json")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
+
+
 def load_runtime_settings(data: Path, groups: Path) -> dict:
     """Read optional local settings without copying or contacting Telegram."""
     values = {}
-    for path in (data / "gotd-cli" / "runtime.json", data / "runtime.json", data.parent / "gotd-cli" / "runtime.json", groups):
+    for path in (groups.parent / "runtime.json", data / "gotd-cli" / "runtime.json", data / "runtime.json", data.parent / "gotd-cli" / "runtime.json", groups):
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
-            values.update({k: raw[k] for k in (
-                "interval", "threshold", "context", "target_profile", "scroll", "message_limit",
-                "tg_executable", "tg_config", "tg_proxy", "conversation_context_chars",
-                "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint",
-                "model_review_model", "model_review_target_profile", "model_review_api_key_env",
-            ) if k in raw})
+            values.update({k: raw[k] for k in _RUNTIME_SETTING_KEYS if k in raw})
     return values
+
+
+def runtime_secrets_path(product_data: Path) -> Path:
+    """Private file for API credentials; it is never returned by the web API."""
+    return Path(product_data).expanduser().resolve() / "runtime-secrets.json"
+
+
+def load_runtime_secrets(product_data: Path) -> dict[str, str]:
+    try:
+        raw = json.loads(runtime_secrets_path(product_data).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+
+
+def save_runtime_settings(data: Path, groups: Path, updates: dict) -> Path:
+    """Atomically merge allowed settings into the private runtime.json."""
+    path = runtime_settings_path(data, groups)
+    current = load_runtime_settings(data, groups)
+    current.update({k: updates[k] for k in _RUNTIME_SETTING_KEYS if k in updates})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+    return path
+
+
+def save_runtime_secrets(product_data: Path, updates: dict[str, str]) -> Path:
+    """Atomically save private credentials with restrictive permissions where supported."""
+    path = runtime_secrets_path(product_data)
+    current = load_runtime_secrets(product_data)
+    for key, value in updates.items():
+        if value:
+            current[key] = value
+        elif key in current:
+            del current[key]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(temporary, 0o600)
+    except OSError:
+        pass
+    os.replace(temporary, path)
+    return path
 
 
 def resolve_gotd_paths(data: Path, settings: dict) -> tuple[Path, Path]:

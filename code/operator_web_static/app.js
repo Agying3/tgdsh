@@ -106,7 +106,7 @@ function resetMonitor() {
   for (const id of ['policyVersion','policyCards','policyRelay','runtimeSync']) $(id).replaceChildren();
   upCheck.checked = downCheck.checked = false;
   controlling = startRequested = false;
-  $('runtimeControls').hidden = $('telegramLink').hidden = true;
+  $('runtimeControls').hidden = $('telegramLink').hidden = $('runtimeConfig').hidden = true;
   $('tgState').textContent = '启动时检查登录';
   for (const id of ['activity','heartbeat','checked','metrics','alerts','events','bot']) $(id).replaceChildren();
   $('condition').textContent = '正在读取…';
@@ -152,6 +152,7 @@ function renderMonitor(s) {
   startButton.hidden = role !== 'admin' || !(startRequested || isStopped);
   startButton.textContent = startRequested ? '正在启动…' : '启动机器人';
   $('runtimeControls').hidden = $('telegramLink').hidden = role !== 'admin';
+  $('runtimeConfig').hidden = role !== 'admin';
   $('tgLogin').hidden = !!s.running;
   if (s.running) $('tgState').textContent = s.state === 'healthy' ? '监听中' : '由运行器管理';
   else if (['监听中','由运行器管理'].includes($('tgState').textContent)) $('tgState').textContent = '启动时检查登录';
@@ -285,6 +286,7 @@ async function updateStatus(force = false) {
       $('runtimeControls').hidden = $('startBot').hidden = $('stopBot').hidden = false;
       $('telegramLink').hidden = false;
       $('tgLogin').hidden = false;
+      $('runtimeConfig').hidden = role !== 'admin';
       updateDirections();
     }
   } finally {
@@ -563,6 +565,37 @@ function popup(title, ...children) {
 }
 $('dismiss').onclick = () => $('dialog').close();
 for (const key of ['night','compact']) document.body.classList.toggle(key, localStorage.getItem(key) === '1');
+async function showRuntimeConfig() {
+  if (role !== 'admin') return;
+  let data;
+  try { data = await api('runtime/config'); } catch (error) { toast(error.message || '无法读取模型配置'); return; }
+  const form = document.createElement('form'); form.className = 'runtime-config-form';
+  const field = (label, name, value, type='text', help='') => {
+    const wrap = node('label','config-field'); wrap.append(node('span','',label));
+    const input = document.createElement('input'); input.name = name; input.type = type; input.value = value || ''; input.autocomplete = type === 'password' ? 'new-password' : 'off';
+    wrap.append(input); if (help) wrap.append(node('small','muted',help)); return wrap;
+  };
+  form.append(node('p','muted','密钥只写入运行机器的私有配置文件，网页不会再次显示完整密钥。保存后请停止并重新启动机器人。'));
+  form.append(field('JEV API 地址','jev_endpoint',data.settings.jev_endpoint || 'https://api.typesafe.ai/v1/systemone'));
+  form.append(field('JEV 模型','jev_model',data.settings.jev_model || 'jev-latest'));
+  form.append(field('JEV API Key（留空表示不修改）','jev_api_key','', 'password',data.secrets.jev_api_key?.configured ? '已配置 · 末四位 '+data.secrets.jev_api_key.tail : '尚未配置'));
+  form.append(field('复核模型 API 地址','model_review_endpoint',data.settings.model_review_endpoint || 'https://api.tccxy.top/v1'));
+  form.append(field('复核模型名称','model_review_model',data.settings.model_review_model || ''));
+  form.append(field('复核模型 API Key（留空表示不修改）','model_review_api_key','', 'password',data.secrets.model_review_api_key?.configured ? '已配置 · 末四位 '+data.secrets.model_review_api_key.tail : '尚未配置'));
+  const clear = node('label','config-check'); const checkbox = document.createElement('input'); checkbox.type='checkbox'; checkbox.name='clear'; clear.append(checkbox,node('span','', '清除已保存的密钥')); form.append(clear);
+  const actions = node('div','config-actions'); const save = button('保存配置', null, 'primary'); save.type='submit'; actions.append(save, button('取消', () => $('dialog').close(), 'link')); form.append(actions);
+  form.onsubmit = async event => { event.preventDefault(); save.disabled=true;
+    const values = Object.fromEntries(new FormData(form).entries()); const payload = {};
+    for (const key of ['jev_endpoint','jev_model','model_review_endpoint','model_review_model']) payload[key] = values[key] || '';
+    if (values.jev_api_key) payload.jev_api_key = values.jev_api_key;
+    if (values.model_review_api_key) payload.model_review_api_key = values.model_review_api_key;
+    if (checkbox.checked) { payload.clear_jev_key = true; payload.clear_model_review_key = true; }
+    try { await api('runtime/config', JSON.stringify(payload)); $('dialog').close(); toast('模型配置已保存；请重启机器人后生效。'); updateStatus(true); }
+    catch (error) { toast(error.message || '保存失败'); save.disabled=false; }
+  };
+  popup('JEV 与复核模型配置', form);
+}
+$('runtimeConfig').onclick = showRuntimeConfig;
 $('settingsTab').onclick = () => {
   function setting(label, key) {
     const row = node('label','setting',label), input = node('input'); input.type = 'checkbox';

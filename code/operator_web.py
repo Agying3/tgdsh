@@ -14,6 +14,7 @@ from collections import deque
 from contextlib import closing
 from http.cookies import SimpleCookie, CookieError
 from http import HTTPStatus
+from urllib.parse import urlsplit
 from pathlib import Path
 
 import operator_list as roster
@@ -53,6 +54,73 @@ def model_label(value):
 def body(value, limit=16384):
     text = redact(value)
     return text if len(text) <= limit else text[:limit] + '\n…（仅展示前 %d 字）' % limit
+
+
+_MODEL_CONFIG_FIELDS = {
+    'jev_endpoint': 'JEV 地址', 'jev_model': 'JEV 模型',
+    'model_review_endpoint': '复核模型地址', 'model_review_model': '复核模型',
+}
+_SECRET_FIELDS = {'jev_api_key': 'TYPESAFE_API_KEY', 'model_review_api_key': 'MODEL_REVIEW_API_KEY'}
+
+
+def _valid_endpoint(value, label):
+    if not isinstance(value, str) or not value.strip() or len(value) > 300:
+        raise ValueError(label + '不能为空')
+    parsed = urlsplit(value.strip())
+    local = parsed.scheme == 'http' and parsed.hostname in {'localhost', '127.0.0.1', '::1'}
+    if (parsed.scheme != 'https' and not local) or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(label + '必须使用 HTTPS（本机调试可用回环 HTTP）')
+    return value.strip().rstrip('/')
+
+
+def _config_secret_view(value):
+    if not value:
+        return {'configured': False, 'tail': ''}
+    return {'configured': True, 'tail': value[-4:]}
+
+
+def runtime_config_view(directory):
+    settings = runtime.load_runtime_settings(directory.config.data, directory.config.groups)
+    secrets = runtime.load_runtime_secrets(directory.config.data.parent)
+    return {
+        'settings': {key: settings.get(key, '') for key in _MODEL_CONFIG_FIELDS},
+        'secrets': {key: _config_secret_view(secrets.get(env_name, '')) for key, env_name in _SECRET_FIELDS.items()},
+        'restartRequired': False,
+    }
+
+
+def save_runtime_config(directory, payload):
+    if not isinstance(payload, dict):
+        raise ValueError('配置格式无效')
+    allowed = set(_MODEL_CONFIG_FIELDS) | set(_SECRET_FIELDS) | {'clear_jev_key', 'clear_model_review_key'}
+    if any(key not in allowed for key in payload):
+        raise ValueError('包含不支持的配置字段')
+    settings = {}
+    for key, label in _MODEL_CONFIG_FIELDS.items():
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > 300:
+                raise ValueError(label + '不能为空')
+            settings[key] = _valid_endpoint(value, label) if key.endswith('endpoint') else value.strip()
+            if not key.endswith('endpoint') and ('\n' in settings[key] or '\r' in settings[key]):
+                raise ValueError(label + '不能包含换行')
+    if settings:
+        runtime.save_runtime_settings(directory.config.data, directory.config.groups, settings)
+    secrets = {}
+    for field, env_name in _SECRET_FIELDS.items():
+        value = payload.get(field)
+        if value is not None:
+            if not isinstance(value, str) or len(value) > 1000 or '\n' in value or '\r' in value:
+                raise ValueError('密钥格式无效')
+            if value.strip():
+                secrets[env_name] = value.strip()
+    if payload.get('clear_jev_key'):
+        secrets['TYPESAFE_API_KEY'] = ''
+    if payload.get('clear_model_review_key'):
+        secrets['MODEL_REVIEW_API_KEY'] = ''
+    if secrets:
+        runtime.save_runtime_secrets(directory.config.data.parent, secrets)
+    return runtime_config_view(directory) | {'restartRequired': bool(settings or secrets)}
 
 
 def attribution(kind):
@@ -467,6 +535,22 @@ class Panel:
             if path == '/api/statistics' and method == 'GET':
                 result = operator_statistics.snapshot(self.directory)
                 return send(200, readonly_groups(result) if user['role'] == 'readonly' else result)
+            if path == '/api/runtime/config':
+                if user['role'] != 'admin':
+                    return send(403)
+                if method == 'GET':
+                    return send(200, runtime_config_view(self.directory))
+                try:
+                    size = int(env.get('CONTENT_LENGTH') or 0)
+                    if not 0 < size <= 8192:
+                        return send(400)
+                    payload = json.loads(env['wsgi.input'].read(size).decode('utf-8'))
+                    result = save_runtime_config(self.directory, payload)
+                except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as exc:
+                    return send(400, {'error': clean(str(exc), 200) or '配置格式无效'})
+                with closing(NotificationOutbox(self.directory.config.outbox)) as box:
+                    operator_audit.record(box.db, user['username'], 'runtime.config.update', 'secrets redacted')
+                return send(200, result)
             if path == '/api/runtime/policy' and method == 'GET':
                 settings = runtime.load_runtime_settings(self.directory.config.data, self.directory.config.groups)
                 threshold = self.directory.config.threshold
