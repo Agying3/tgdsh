@@ -1145,6 +1145,45 @@ class WebRuntimeTests(unittest.TestCase):
         db.close()
         self.assertLessEqual(runtime.batch_delay(), 0)
 
+    def test_redirected_product_root_recovers_legacy_localappdata_gotd_paths(self):
+        gotd = self.root / "gotd-cli"
+        gotd.mkdir()
+        exe = gotd / "tg.exe"
+        cfg = gotd / "gotd.cli.yaml"
+        exe.write_bytes(b"fake")
+        cfg.write_text("account: fake\n", encoding="utf-8")
+        legacy = Path("C:/Users/old-user/AppData/Local/DSHTargetBot/gotd-cli")
+        resolved_exe, resolved_cfg = wr.resolve_gotd_paths(self.root, {
+            "tg_executable": str(legacy / "tg.exe"),
+            "tg_config": str(legacy / "gotd.cli.yaml"),
+        })
+        self.assertEqual(resolved_exe, exe.resolve())
+        self.assertEqual(resolved_cfg, cfg.resolve())
+
+    def test_existing_custom_gotd_paths_take_precedence(self):
+        custom = self.root / "custom"
+        custom.mkdir()
+        exe, cfg = custom / "telegram.exe", custom / "telegram.yaml"
+        exe.write_bytes(b"fake")
+        cfg.write_text("account: custom\n", encoding="utf-8")
+        gotd = self.root / "gotd-cli"
+        gotd.mkdir()
+        (gotd / "tg.exe").write_bytes(b"default")
+        (gotd / "gotd.cli.yaml").write_text("account: default\n", encoding="utf-8")
+        self.assertEqual(wr.resolve_gotd_paths(self.root, {
+            "tg_executable": str(exe), "tg_config": str(cfg),
+        }), (exe.resolve(), cfg.resolve()))
+
+    def test_missing_custom_gotd_path_is_not_silently_replaced(self):
+        gotd = self.root / "gotd-cli"
+        gotd.mkdir()
+        (gotd / "tg.exe").write_bytes(b"default")
+        (gotd / "gotd.cli.yaml").write_text("account: default\n", encoding="utf-8")
+        missing = self.root / "custom" / "telegram.yaml"
+        exe, cfg = wr.resolve_gotd_paths(self.root, {"tg_config": str(missing)})
+        self.assertEqual(exe, (gotd / "tg.exe").resolve())
+        self.assertEqual(cfg, missing.resolve())
+
     def test_runtime_settings_load_gotd_paths_and_proxy(self):
         settings_dir = self.root / "gotd-cli"
         settings_dir.mkdir()

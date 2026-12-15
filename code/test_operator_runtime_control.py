@@ -16,6 +16,7 @@ class RuntimeControlTests(unittest.TestCase):
         self.data.config.groups = gotd / "groups.json"
         self.data.config.groups.write_text('{"groups": []}', encoding="utf-8")
         (gotd / "gotd.cli.yaml").write_text("config: test\n", encoding="utf-8")
+        (gotd / "tg.exe").write_bytes(b"fake executable")
 
     def test_existing_runtime_is_not_started_again(self):
         with patch.object(control.operator_monitor, "snapshot", return_value={"running": True}):

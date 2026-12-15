@@ -235,6 +235,32 @@ def load_runtime_settings(data: Path, groups: Path) -> dict:
     return values
 
 
+def resolve_gotd_paths(data: Path, settings: dict) -> tuple[Path, Path]:
+    """Resolve the same gotd files for login, startup checks, and the worker.
+
+    Windows packaged apps can keep LocalAppData files in a redirected package
+    directory while older settings still name the shell's ordinary LocalAppData
+    path. Only that known DSHTargetBot layout is remapped; valid custom paths win.
+    """
+    product_root = Path(data).expanduser().resolve()
+    gotd_root = product_root / "gotd-cli"
+
+    def resolve(name: str, default_name: str) -> Path:
+        configured = settings.get(name)
+        candidate = Path(configured).expanduser() if configured else gotd_root / default_name
+        candidate = candidate.resolve()
+        if candidate.is_file():
+            return candidate
+        expected_parent = ("dshtargetbot", "gotd-cli")
+        if (candidate.name.casefold() == default_name.casefold()
+                and tuple(part.casefold() for part in candidate.parts[-3:-1]) == expected_parent
+                and (gotd_root / default_name).is_file()):
+            return (gotd_root / default_name).resolve()
+        return candidate
+
+    return resolve("tg_executable", "tg.exe"), resolve("tg_config", "gotd.cli.yaml")
+
+
 class InstanceLock:
     """OS-held file lock survives stale lock files and is released by a process crash."""
     def __init__(self, path):
@@ -2213,8 +2239,7 @@ def main():
     if (interval < 1 or interval > SCAN_SECONDS or threshold < 0.50 or threshold >= 1
             or context < 0 or message_limit < 1 or not 100000 <= conversation_context_chars <= 3_000_000):
         ap.error("interval must be in [1,1020], threshold in [0.50,1), context non-negative, conversation context in [100000,3000000]")
-    tg_executable = Path(settings.get("tg_executable") or default_tg_executable()).resolve()
-    tg_config = Path(settings.get("tg_config") or (product_data / "gotd-cli" / "gotd.cli.yaml")).resolve()
+    tg_executable, tg_config = resolve_gotd_paths(product_data, settings)
     tg_proxy = str(settings.get("tg_proxy") or "").strip()
     config = Config(data_dir, args.groups.resolve(), args.cdp, args.scroll, interval, threshold,
                     context, target_profile, message_limit, tg_executable, tg_config, tg_proxy,

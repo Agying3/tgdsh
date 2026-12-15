@@ -112,9 +112,12 @@ def start(config, *, mode=None, popen=subprocess.Popen, wait=time.sleep):
     # redirect LocalAppData, so relying on the shell's default root breaks gotd lookup.
     product_root = config.groups.resolve().parent.parent
     settings = web_runtime.load_runtime_settings(product_root, config.groups)
-    tg_config = Path(settings.get("tg_config") or product_root / "gotd-cli" / "gotd.cli.yaml").resolve()
+    tg_executable, tg_config = web_runtime.resolve_gotd_paths(product_root, settings)
+    if not tg_executable.is_file():
+        raise RuntimeError("gotd 登录程序不存在：请检查本机客户端文件。")
     if not tg_config.is_file():
-        raise RuntimeError("gotd 登录配置不存在：请检查本机 gotd-cli 配置目录。")
+        raise RuntimeError("gotd 登录配置不存在：请检查本机 gotd-cli 配置文件。")
+    settings["tg_executable"] = str(tg_executable)
     settings.setdefault("tg_config", str(tg_config))
     command = [sys.executable, str(_RUNTIME), "run", "--data-dir", str(config.data),
                "--groups", str(config.groups), "--cdp", config.cdp]

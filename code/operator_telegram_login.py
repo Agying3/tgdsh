@@ -15,11 +15,11 @@ _FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 def command(config):
     root = config.groups.resolve().parent.parent
     settings = web_runtime.load_runtime_settings(root, config.groups)
-    directory = root / 'gotd-cli'
-    exe = Path(settings.get('tg_executable') or directory / 'tg.exe').resolve()
-    cfg = Path(settings.get('tg_config') or directory / 'gotd.cli.yaml').resolve()
-    if not exe.is_file() or not cfg.is_file():
-        raise RuntimeError('找不到本机 Telegram 客户端或登录配置。')
+    exe, cfg = web_runtime.resolve_gotd_paths(root, settings)
+    if not exe.is_file():
+        raise RuntimeError('本机 Telegram 登录程序缺失，请检查 gotd-cli 客户端文件。')
+    if not cfg.is_file():
+        raise RuntimeError('本机 Telegram 登录配置缺失，请检查 gotd-cli 配置文件。')
     proxy = str(settings.get('tg_proxy') or '').strip()
     return [str(exe), '--config', str(cfg)] + (['--proxy', proxy] if proxy else [])
 
