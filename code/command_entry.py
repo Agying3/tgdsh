@@ -1444,10 +1444,13 @@ def queue_reply(store: CommandStore, message_id: str, reply: str, outbox: str = 
         box.close()
 
 
-def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: bool = True) -> list[dict]:
+def flush_replies(cdp: str, outbox: str = OUTBOX, send: bool = False, dry_run: bool = True,
+                  db: str = DB) -> list[dict]:
     """Send queued replies to the verified peer only. Never retries `unknown`."""
     import asyncio
+    import relay_review
 
+    relay_review.suppress_pending_outbox(db, outbox)
     box = NotificationOutbox(outbox)
     out = []
     try:
@@ -1613,7 +1616,7 @@ def main() -> int:
         if args.send and not entry_enabled():
             print("refused: entry not enabled; run `command_entry.py enable` first", file=sys.stderr)
             return 5
-        print(json.dumps(flush_replies(args.cdp, args.outbox, args.send, not args.send), ensure_ascii=False, indent=1))
+        print(json.dumps(flush_replies(args.cdp, args.outbox, args.send, not args.send, args.db), ensure_ascii=False, indent=1))
         return 0
 
     if args.mode == "audit":

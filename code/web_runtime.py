@@ -29,6 +29,7 @@ import gotd_collector
 import jev_classify
 import upstream_pipeline
 import operator_list
+import relay_review
 import operator_notifications
 from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
 from review_notify import NotificationOutbox
@@ -1729,6 +1730,7 @@ class WebRuntime:
     def flush_operator(self):
         if not self.operator_enabled or not self.operator_verified:
             return []
+        relay_review.suppress_pending_outbox(self.config.database, self.config.outbox)
         if self.flush is not None:
             return self.flush(self.config.cdp, str(self.config.outbox), send=True, dry_run=False)
         operator_list.recover_replies(self.config)

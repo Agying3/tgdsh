@@ -92,9 +92,9 @@ def inbox(directory, action='', username='operator', role='admin', admin_users=(
         prepare(db)
         with directory.lock:
             numbers = {p['peer']: p['number'] for p in directory.load().values()}
-            hidden = json.dumps(list(directory.hidden_peers))
-        # Filter before LIMIT and unread counts. A historical event without a profile stays visible.
-        visible = 'peer NOT IN (SELECT value FROM json_each(?))'
+            hidden = json.dumps(list(directory.hidden_upstream_peers))
+        # Filter upstream relay events before LIMIT and unread counts. Downstream events for the same account stay visible.
+        visible = "(lane<>'up' OR peer NOT IN (SELECT value FROM json_each(?)))"
         if action:
             with db:
                 db.execute('BEGIN IMMEDIATE')
