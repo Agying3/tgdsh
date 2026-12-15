@@ -207,12 +207,13 @@ $('noticeTab').onclick = () => {
       if (target) { openPerson(target); return; }
       const controls = node('div','delivery');
       if (role === 'admin') {
-        const mode = node('select'); mode.setAttribute('aria-label','Telegram 线索提醒');
-        for (const [value,text] of Object.entries({instant:'逐条提醒',priority:'仅重点提醒',hourly:'每小时整点汇总',daily:'每天 09:00 汇总',web:'仅网页显示'})) {
-          mode.add(new Option(text,value,false,result.mode === value));
-        }
-        const save = button('保存',()=>load(mode.value),'primary'); save.disabled = true;
-        mode.onchange = () => save.disabled = mode.value === result.mode;
+        const modes = Object.entries({instant:'逐条提醒',priority:'仅重点提醒',hourly:'每小时整点汇总',daily:'每天 09:00 汇总',web:'仅网页显示'});
+        let pending = result.mode;
+        const save = button('保存',()=>load(pending),'primary'); save.disabled = true;
+        const mode = choicePicker('Telegram 线索提醒',modes,pending,value => {
+          pending = value;
+          save.disabled = pending === result.mode;
+        });
         controls.append(mode,save);
       } else controls.append(node('small','muted','只读账号不能修改提醒设置'));
       const head = node('div','noticeHead'); head.append(node('b','',result.unread+' 条未读'));

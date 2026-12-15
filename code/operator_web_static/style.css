@@ -368,11 +368,12 @@ main {
 }
 .identity-picker summary::-webkit-details-marker {display:none}
 .identity-picker[open] summary {background:var(--lilac);box-shadow:inset 0 -2px var(--accent)}
-.identity-picker .chevron {
+.identity-picker .chevron,.choiceTrigger .chevron {
+  flex:none;
   width: 7px;height: 7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;
   transform:translateY(-2px) rotate(45deg);transition:transform .15s;
 }
-.identity-picker[open] .chevron {transform:translateY(2px) rotate(225deg)}
+.identity-picker[open] .chevron,.choiceTrigger[aria-expanded=true] .chevron {transform:translateY(2px) rotate(225deg)}
 .identity-menu {
   position:absolute;z-index:20;top:calc(100% + 5px);right:0;min-width:126px;padding:4px;
   display:grid;gap:2px;background:var(--paper);border:1px solid var(--edge);border-radius:4px;
@@ -678,12 +679,28 @@ body[data-role="readonly"] .personMain {grid-column:1/3}
   gap: 12px;
   white-space: nowrap;
 }
-.picker {
-  flex: 1;
-  border: 1px solid var(--line);
-  background: var(--paper);
-  border-radius: 4px;
-  padding: 4px;
+.picker { flex:1; min-width:0; }
+.choiceTrigger {
+  justify-content:space-between; width:100%; padding:7px 12px; min-height:38px;
+  background:var(--paper); color:var(--accent); border:1px solid var(--edge);
+  box-shadow:var(--recessed); border-radius:3px;
+}
+.choiceTrigger span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.choiceTrigger:hover,.choiceTrigger[aria-expanded=true] {
+  background:var(--lilac); box-shadow:inset 0 -2px var(--accent);
+}
+.choiceMenu {
+  position:fixed; inset:auto; margin:0; min-width:0; grid-template-columns:minmax(0,1fr);
+  overflow:auto; overscroll-behavior:contain; color:var(--ink); white-space:normal;
+}
+.choiceMenu:not(:popover-open) {display:none}
+.choiceMenu .choiceOption {
+  overflow-wrap:anywhere; min-height:38px; font-size:13px; line-height:1.5;
+  padding:8px 10px; text-align:left;
+}
+.choiceOption:focus-visible { background:var(--wash); }
+@media(pointer:coarse) {
+  .choiceTrigger,.choiceMenu .choiceOption {min-height:44px}
 }
 .actions {
   padding: 15px clamp(20px,3.3vw,52px) 18px;
@@ -1144,7 +1161,7 @@ dialog::backdrop {
   #selectionCount {font-size:11px}
   #bulkAction {font-size:11px;padding-inline:6px}
   #relayNote {font-size:10px}
- .identity-picker summary {min-width:68px;padding-left:6px;padding-right:4px;font-size:11px}.identity-menu {min-width:116px}
+ .identity-picker summary {min-width:68px;padding-left:6px;padding-right:4px;font-size:11px}#identityPicker .identity-menu {min-width:116px}
   .title {
     padding: 0 9px;
     font-size: 14px;
@@ -1234,9 +1251,7 @@ dialog::backdrop {
   .other {
     flex-wrap: wrap;
   }
-  .picker {
-    max-width: 100%;
-  }
+  .other .picker { flex-basis:100%; }
 }
 @media(max-width:470px) {
   #metrics {
@@ -1332,9 +1347,48 @@ dialog::backdrop {
 #policyRelay { margin:10px 0 0; }
 @media(max-width:700px) { #policyCards { grid-template-columns:1fr; } .policyHead small { margin-left:0; width:100%; } }
 
-.runtime-config-form{display:grid;gap:14px;min-width:min(520px,80vw)}
-.config-field{display:grid;gap:6px;color:var(--ink);font-weight:700}
-.config-field input{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--paper);color:var(--ink);font:inherit}
-.config-field small{font-weight:400}
-.config-check{display:flex;align-items:center;gap:8px;font-size:.9rem}
-.config-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:4px}
+#dialog:has(.runtime-config-form) {width:min(540px,94vw)}
+#content:has(.runtime-config-form) {max-height:none;padding:0}
+.runtime-config-form {
+  --inset:clamp(12px,4vw,20px); display:flex; flex-direction:column;
+  max-height:min(82dvh,calc(100dvh - 84px));
+}
+.config-fields {overflow:auto; padding:var(--inset); overscroll-behavior:contain}
+.config-fields,.config-field,.config-group {
+  display:grid; grid-template-columns:minmax(0,1fr); min-width:0; gap:12px;
+}
+.config-fields > p {font-size:13px;line-height:1.65}
+.runtime-config-form [role=alert] {padding:8px var(--inset); color:var(--pink)}
+.config-field input:disabled,.config-check:has(:disabled) {opacity:.55;cursor:not-allowed}
+.config-group {border:1px solid var(--line);padding:12px; margin:0; background:var(--wash); gap:9px}
+.config-group legend {font-weight:700;color:var(--accent);padding:0 6px}
+.config-field {gap:4px;font-size:13px;font-weight:600}
+.config-field input {
+  width:100%; border:1px solid var(--edge); border-radius:3px; padding:8px 10px;
+  background:var(--paper); box-shadow:var(--recessed); font:14px/1.5 var(--mono);
+}
+.config-field input:focus {outline:2px solid var(--accent);outline-offset:1px}
+.config-field small {font-size:12px;font-weight:400}
+.config-check {display:flex;align-items:center;gap:9px;font-size:13px;cursor:pointer;min-height:36px}
+.config-check input {
+  appearance:none; margin:0; width:18px; height:18px; flex:none; cursor:pointer;
+  border:1px solid var(--edge); border-radius:2px; box-shadow:var(--recessed); background:var(--paper);
+}
+.config-check input:checked {background:var(--cta)}
+.config-check input:checked::after {
+  content:'';display:block;margin:1px 5px;width:5px;height:10px;
+  border:solid var(--ink);border-width:0 2px 2px 0;transform:rotate(45deg);
+}
+.config-check input:focus-visible {outline-offset:2px}
+.config-actions {
+  display:flex;gap:12px;justify-content:flex-end;flex-wrap:wrap; padding:10px var(--inset) 13px;
+  border-top:1px solid var(--line);background:var(--wash);
+}
+.config-actions button {min-height:40px}
+.config-actions .secondary {background:var(--paper)}
+.config-actions .secondary:hover {background:var(--lilac)}
+@media(max-width:540px) {
+  .config-field input {font-size:16px}
+  .config-actions button {flex:1;padding-inline:6px;min-height:44px}
+  .config-check {min-height:44px}
+}

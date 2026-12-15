@@ -38,6 +38,92 @@ function button(text, action, cls = 'link') {
   el.onclick = action;
   return el;
 }
+// 菜单放在浏览器顶层，避免被详情滚动区和通知弹窗裁掉。
+function choicePicker(label, entries, value, onChange) {
+  const picker = node('div','picker');
+  const trigger = button('', null, 'choiceTrigger');
+  const caption = node('span'), arrow = node('i','chevron');
+  arrow.setAttribute('aria-hidden','true');
+  trigger.append(caption,arrow);
+  const menu = node('div','identity-menu choiceMenu');
+  menu.popover = 'auto';
+  menu.id = 'choices-' + (++choiceId);
+  menu.setAttribute('role','listbox');
+  menu.setAttribute('aria-label',label);
+  trigger.setAttribute('aria-haspopup','listbox');
+  trigger.setAttribute('aria-controls',menu.id);
+  trigger.setAttribute('aria-expanded','false');
+  picker.append(trigger,menu);
+  let current = Math.max(0, entries.findIndex(([key]) => key === value));
+  function select(index) {
+    current = index;
+    caption.textContent = trigger.title = entries[index][1];
+    trigger.setAttribute('aria-label',label + '，' + trigger.title);
+    options.forEach((item,i) => item.setAttribute('aria-selected',String(i === index)));
+  }
+  const options = entries.map(([key,text],index) => {
+    const item = button(text, () => {
+      select(index);
+      menu.hidePopover();
+      trigger.focus({preventScroll:true});
+      onChange(key);
+    }, 'choiceOption');
+    item.setAttribute('role','option');
+    item.tabIndex = -1;
+    menu.append(item);
+    return item;
+  });
+  select(current);
+  function position() {
+    const rect = trigger.getBoundingClientRect();
+    const below = innerHeight - rect.bottom - 14, above = rect.top - 14;
+    const up = above > below && below < 280;
+    menu.style.width = rect.width + 'px';
+    menu.style.left = rect.left + 'px';
+    menu.style.maxHeight = Math.min(280,Math.max(above,below)) + 'px';
+    menu.style.top = (up ? rect.top - menu.offsetHeight - 5 : rect.bottom + 5) + 'px';
+  }
+  function focusOption(index) {
+    options[index].focus({preventScroll:true});
+    options[index].scrollIntoView({block:'nearest'});
+  }
+  function open() {
+    menu.showPopover({source:trigger});
+    position();
+    focusOption(current);
+  }
+  trigger.popoverTargetElement = menu;
+  trigger.onclick = event => {
+    event.preventDefault();
+    if (menu.matches(':popover-open')) menu.hidePopover(); else open();
+  };
+  menu.onbeforetoggle = event => trigger.setAttribute('aria-expanded',String(event.newState === 'open'));
+  picker.onkeydown = event => {
+    const index = options.indexOf(event.target);
+    if (event.key === 'Escape' && menu.matches(':popover-open')) {
+      event.preventDefault();
+      menu.hidePopover();
+      trigger.focus({preventScroll:true});
+    } else if (['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
+      event.preventDefault();
+      if (index < 0) open();
+      else if (event.key === 'Home') focusOption(0);
+      else if (event.key === 'End') focusOption(options.length - 1);
+      else focusOption((index + (event.key === 'ArrowUp' ? -1 : 1) + options.length) % options.length);
+    } else if (event.key === 'Tab' && index >= 0) {
+      menu.hidePopover();
+      trigger.focus({preventScroll:true});
+    }
+  };
+  return picker;
+}
+let choiceId = 0;
+function dismissChoices(event) {
+  const menu = document.querySelector('.choiceMenu:popover-open');
+  if (menu && !menu.contains(event.target instanceof Node ? event.target : null)) menu.hidePopover();
+}
+window.addEventListener('resize',dismissChoices);
+document.addEventListener('scroll',dismissChoices,true);
 function toast(message, undo) {
   clearTimeout(timer);
   $('toast').textContent = message;
@@ -575,15 +661,33 @@ async function showRuntimeConfig() {
     const input = document.createElement('input'); input.name = name; input.type = type; input.value = value || ''; input.autocomplete = type === 'password' ? 'new-password' : 'off';
     wrap.append(input); if (help) wrap.append(node('small','muted',help)); return wrap;
   };
-  form.append(node('p','muted','密钥只写入运行机器的私有配置文件，网页不会再次显示完整密钥。保存后请停止并重新启动机器人。'));
-  form.append(field('JEV API 地址','jev_endpoint',data.settings.jev_endpoint || 'https://api.typesafe.ai/v1/systemone'));
-  form.append(field('JEV 模型','jev_model',data.settings.jev_model || 'jev-latest'));
-  form.append(field('JEV API Key（留空表示不修改）','jev_api_key','', 'password',data.secrets.jev_api_key?.configured ? '已配置 · 末四位 '+data.secrets.jev_api_key.tail : '尚未配置'));
-  form.append(field('复核模型 API 地址','model_review_endpoint',data.settings.model_review_endpoint || 'https://api.tccxy.top/v1'));
-  form.append(field('复核模型名称','model_review_model',data.settings.model_review_model || ''));
-  form.append(field('复核模型 API Key（留空表示不修改）','model_review_api_key','', 'password',data.secrets.model_review_api_key?.configured ? '已配置 · 末四位 '+data.secrets.model_review_api_key.tail : '尚未配置'));
-  const clear = node('label','config-check'); const checkbox = document.createElement('input'); checkbox.type='checkbox'; checkbox.name='clear'; clear.append(checkbox,node('span','', '清除已保存的密钥')); form.append(clear);
-  const actions = node('div','config-actions'); const save = button('保存配置', null, 'primary'); save.type='submit'; actions.append(save, button('取消', () => $('dialog').close(), 'link')); form.append(actions);
+  const fields = node('div','config-fields');
+  fields.append(node('p','muted','密钥仅保存在运行机器上，留空可保留原密钥。保存后请重启机器人。'));
+  function group(title, prefix, endpoint, model) {
+    const section = node('fieldset','config-group');
+    const secret = data.secrets[prefix + '_api_key'];
+    section.append(node('legend','',title),
+      field('API 地址',prefix + '_endpoint',data.settings[prefix + '_endpoint'] || endpoint),
+      field('模型名称',prefix + '_model',data.settings[prefix + '_model'] || model),
+      field('API Key',prefix + '_api_key','','password',secret?.configured ? '已配置 · 末四位 ' + secret.tail : '尚未配置'));
+    fields.append(section);
+  }
+  group('JEV 初筛','jev','https://api.typesafe.ai/v1/systemone','jev-latest');
+  group('机器人复核与聊天','model_review','https://api.tccxy.top/v1','');
+  const clear = node('label','config-check');
+  const checkbox = node('input'); checkbox.type='checkbox'; checkbox.name='clear';
+  clear.append(checkbox,node('span','', '清除已保存的两项密钥'));
+  const actions = node('div','config-actions');
+  const save = button('保存配置', null, 'primary'); save.type='submit';
+  actions.append(button('取消', () => $('dialog').close(), 'primary secondary'),save);
+  const feedback = node('p',''); feedback.setAttribute('role','alert'); feedback.hidden = true;
+  fields.append(clear);
+  form.append(fields,feedback,actions);
+  const keys = fields.querySelectorAll('input[type=password]');
+  checkbox.onchange = () => {
+    for (const input of keys) input.disabled = checkbox.checked;
+  };
+  fields.oninput = () => { checkbox.disabled = Array.from(keys).some(input => input.value); };
   form.onsubmit = async event => { event.preventDefault(); save.disabled=true;
     const values = Object.fromEntries(new FormData(form).entries()); const payload = {};
     for (const key of ['jev_endpoint','jev_model','model_review_endpoint','model_review_model']) payload[key] = values[key] || '';
@@ -591,7 +695,7 @@ async function showRuntimeConfig() {
     if (values.model_review_api_key) payload.model_review_api_key = values.model_review_api_key;
     if (checkbox.checked) { payload.clear_jev_key = true; payload.clear_model_review_key = true; }
     try { await api('runtime/config', JSON.stringify(payload)); $('dialog').close(); toast('模型配置已保存；请重启机器人后生效。'); updateStatus(true); }
-    catch (error) { toast(error.message || '保存失败'); save.disabled=false; }
+    catch (error) { feedback.textContent = error.message || '保存失败'; feedback.hidden = false; save.disabled=false; }
   };
   popup('JEV 与复核模型配置', form);
 }
@@ -818,13 +922,11 @@ function renderDetail(p, data) {
     const down = label === '下游客户';
     head.append(node('span','tag' + (down ? ' down' : ''),down ? '下游' : label === '潜在上游' ? label : '上游'));
   }
-  const sourcePicker = node('select','picker'); sourcePicker.setAttribute('aria-label','切换线索来源');
   const sources = data.sources;
   const query = $('query').value.trim().toLowerCase();
   const wanted = lane === 'down' ? '下游' : lane === 'up' ? '上游' : '';
   const candidates = sources.filter(s => !wanted || wanted === s.lane);
   const first = candidates.find(s => query && s.group.toLowerCase().includes(query)) || candidates.find(s => s.quote) || candidates[0] || sources[0];
-  sources.forEach((s,i) => sourcePicker.add(new Option(`${s.lane} · ${s.group || s.kind} · ${stamp(s.time,true)}`,i)));
   const pane = node('article','letter');
   function display(item) {
     const who = copyRow('账号',data.username && '@'+data.username,role === 'readonly' ? '只读隐藏' : '无公开用户名');
@@ -865,11 +967,14 @@ function renderDetail(p, data) {
       pane.append(facts);
     }
   }
-  if (first) sourcePicker.value = sources.indexOf(first);
-  sourcePicker.onchange = () => display(sources[sourcePicker.value]);
   display(first);
   const sheet = node('div','sheet'); sheet.append(head,pane);
-  if (sources.length > 1) { const other = node('label','other',`全部来源 (${sources.length})`); other.append(sourcePicker); sheet.append(other); }
+  if (sources.length > 1) {
+    const other = node('div','other',`全部来源 (${sources.length})`);
+    const entries = sources.map((s,i) => [i,`${s.lane} · ${s.group || s.kind} · ${stamp(s.time,true)}`]);
+    other.append(choicePicker('切换线索来源',entries,sources.indexOf(first),i => display(sources[i])));
+    sheet.append(other);
+  }
   $('detail').replaceChildren(sheet);
 }
 window.addEventListener('DOMContentLoaded', () => refresh());

@@ -23,6 +23,138 @@ class Quiet(WSGIRequestHandler):
 
 @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
 class BrowserTests(unittest.TestCase):
+    def test_choice_menus_and_model_config(self):
+        from playwright.sync_api import sync_playwright, expect
+        static = Path(__file__).parent / 'operator_web_static'
+        writes, errors = [], []
+        account = {'username': 'tester', 'role': 'admin'}
+        alerts = {'events': [], 'mode': 'instant', 'unread': 0}
+
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/people':
+                return route.fulfill(json={'csrf': 'demo', 'user': account, 'people': []})
+            if path == 'api/notifications':
+                if route.request.method == 'POST':
+                    alerts['mode'] = route.request.post_data
+                    writes.append(alerts['mode'])
+                return route.fulfill(json=alerts)
+            if path == 'api/runtime/config':
+                if route.request.method == 'POST':
+                    writes.append(route.request.post_data_json)
+                    return route.fulfill(json={'restartRequired': True})
+                return route.fulfill(json={'settings': {'model_review_model': 'demo-model'},
+                    'secrets': {'jev_api_key': {'configured': True, 'tail': 'TEST'}}})
+            if path.startswith('api/'):
+                return route.fulfill(status=503, json={})
+            return route.fulfill(path=static / (path or 'index.html'))
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            for width in (1280, 390, 320):
+                page = browser.new_page(viewport={'width': width, 'height': 780},
+                                        has_touch=width < 500, reduced_motion='reduce')
+                page.set_default_timeout(4000)
+                page.on('pageerror', lambda error: errors.append(str(error)))
+                page.route('**/*', serve)
+                press = page.tap if width < 500 else page.click
+
+                def check_layout(selector, name):
+                    self.assertTrue(page.locator(selector).evaluate('''el => {
+                        const rect = el.getBoundingClientRect();
+                        return rect.left >= 0 && rect.right <= innerWidth + 1 &&
+                            rect.top >= 0 && rect.bottom <= innerHeight + 1 &&
+                            el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
+                    }'''), (width, theme, selector))
+                    if os.getenv('PANEL_PREVIEW'):
+                        page.screenshot(path=Path(os.environ['PANEL_PREVIEW']) / f'{name}-{width}-{theme}.png')
+
+                for theme in ('day', 'night'):
+                    alerts['mode'] = 'instant'
+                    writes.clear()
+                    page.goto('http://panel.test/')
+                    page.wait_for_selector('#noticeTab')
+                    page.evaluate("night => document.body.classList.toggle('night',night)", theme == 'night')
+                    press('#noticeTab')
+                    trigger = '.delivery .choiceTrigger'
+                    press(trigger)
+                    menu = page.locator('.delivery .choiceMenu')
+                    expect(menu).to_be_visible()
+                    check_layout('.delivery .choiceMenu', 'delivery')
+                    page.keyboard.press('Escape')
+                    expect(menu).to_be_hidden()
+                    expect(page.locator(trigger)).to_be_focused()
+                    press(trigger)
+                    press('.inboxCenter h2')
+                    expect(menu).to_be_hidden()
+                    page.press(trigger, 'ArrowDown')
+                    page.keyboard.press('ArrowDown')
+                    page.keyboard.press('Enter')
+                    expect(page.locator(trigger)).to_have_text('仅重点提醒')
+                    press('#dismiss')
+                    self.assertFalse(writes)
+                    press('#noticeTab')
+                    expect(page.locator(trigger)).to_have_text('逐条提醒')
+                    press(trigger)
+                    press('.delivery .choiceOption:last-child')
+                    self.assertFalse(writes)
+                    press('.delivery .primary')
+                    expect(page.locator('.saved')).to_be_visible()
+                    self.assertEqual(writes, ['web'])
+                    press('#dismiss')
+                    page.evaluate("""() => {
+                        const sources = Array.from({length:30}, (_,i) => ({lane:'上游',kind:'群聊',
+                            group:'测试群' + i + 'LongName'.repeat(8), time:'2026-01-01',
+                            quote:'原话' + i, link:'https://t.me/demo/' + (i+1)}));
+                        renderDetail({name:'模拟线索'}, {notes:[['上游','模拟说明']], sources, fields:[]});
+                        $('desk').classList.add('reading');
+                    }""")
+                    press('.other .choiceTrigger')
+                    expect(page.locator('.other .choiceMenu')).to_be_visible()
+                    check_layout('.other .choiceMenu', 'sources')
+                    page.keyboard.press('End')
+                    expect(page.locator('.other .choiceOption').last).to_be_in_viewport()
+                    page.keyboard.press('Enter')
+                    expect(page.locator('.quote p')).to_have_text('原话29')
+                    expect(page.locator('.links a')).to_have_attribute('href','https://t.me/demo/30')
+                    press('.other .choiceTrigger')
+                    expect(page.locator('.other .choiceOption').last).to_have_attribute('aria-selected', 'true')
+                    page.keyboard.press('Home')
+                    press('.other .choiceOption:first-child')
+                    expect(page.locator('.quote p')).to_have_text('原话0')
+                    press('#statusTab')
+                    press('#runtimeConfig')
+                    check_layout('.config-fields', 'config')
+                    expect(page.locator('.config-actions')).to_be_in_viewport(ratio=1)
+                    self.assertTrue(page.eval_on_selector_all('.config-field input,.config-actions button',
+                        '''items => items.length === 8 && items.every(el => {
+                            const box = el.getBoundingClientRect(), form = el.form.getBoundingClientRect();
+                            return box.left >= form.left && box.right <= form.right + 1;
+                        })'''))
+                    press('.config-check input')
+                    expect(page.locator('[name=jev_api_key]')).to_be_disabled()
+                    press('.config-actions .secondary')
+                    self.assertEqual(writes, ['web'])
+                    press('#runtimeConfig')
+                    page.fill('[name=jev_api_key]', 'test-only')
+                    expect(page.locator('.config-check input')).to_be_disabled()
+                    page.fill('[name=jev_api_key]', '')
+                    page.fill('[name=model_review_model]', 'updated-model')
+                    press('.config-actions [type=submit]')
+                    expect(page.locator('#dialog')).to_be_hidden()
+                    self.assertEqual(writes[1]['model_review_model'], 'updated-model')
+                    self.assertFalse(any('key' in key for key in writes[1]))
+                page.close()
+            account['role'] = 'readonly'
+            page = browser.new_page()
+            page.route('**/*', serve)
+            page.goto('http://panel.test/')
+            page.click('#noticeTab')
+            expect(page.locator('.delivery')).to_contain_text('只读账号不能修改提醒设置')
+            expect(page.locator('.delivery button')).to_have_count(0)
+            self.assertFalse(errors)
+            browser.close()
+
     def test_contact_workflow(self):
         from playwright.sync_api import sync_playwright, expect
         data = fixtures.OperatorListTests()
@@ -166,8 +298,9 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('.noticeItem.unread')).to_have_count(unread_before - 2)
             expect(page.locator('.readBy').first).to_contain_text('admin')
             check_popup('notifications')
-            page.select_option('.delivery select','web')
-            page.click('.delivery button')
+            page.click('.delivery .choiceTrigger')
+            page.get_by_role('option', name='仅网页显示').click()
+            page.click('.delivery .primary')
             expect(page.locator('.saved')).to_be_visible()
             page.get_by_role('button', name='全部已读').click()
             expect(page.locator('.noticeHead')).to_contain_text('0 条未读')
@@ -378,8 +511,9 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('.person')).to_have_count(1)
             page.locator('.person').first.click()
             expect(page.locator('.tag')).to_have_count(2)
-            expect(page.locator('.picker option:checked')).to_contain_text('下游')
-            page.select_option('.picker', '0')
+            expect(page.locator('.other .choiceTrigger')).to_contain_text('下游')
+            page.click('.other .choiceTrigger')
+            page.locator('.other .choiceOption').first.click()
             expect(page.locator('.links a')).to_have_attribute('href','https://t.me/resgroup/1')
             page.click('#groupsTab')
             page.locator('.group').filter(has_text='AI 资源交流群').click()

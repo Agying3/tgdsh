@@ -51,7 +51,6 @@
 #badge {position:absolute;top:1px;right:0;line-height:15px;min-width:15px;padding:0 2px;border-radius:9px;background:#ad3369;color:white;font:700 11px/15px var(--mono)}
 .delivery,.noticeHead,.noticeItem {display:flex;align-items:center;justify-content:space-between;gap:10px}
 .delivery {margin:10px 0}
-.delivery select {flex:1;min-width:0;box-shadow:var(--recessed);padding:8px;background:var(--paper);color:inherit;border:1px solid var(--edge);border-radius:4px}
 .noticeHead {margin-top:18px;background:var(--lilac);padding:7px 10px;flex-wrap:wrap}
 .noticeHead button {padding:5px 7px;border:1px solid var(--line);border-radius:4px;font-size:12px}
 .noticeHead button:disabled {opacity:.5}
