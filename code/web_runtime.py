@@ -223,7 +223,7 @@ _RUNTIME_SETTING_KEYS = (
     "interval", "threshold", "context", "target_profile", "scroll", "message_limit",
     "tg_executable", "tg_config", "tg_proxy", "conversation_context_chars",
     "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint",
-    "model_review_model", "model_review_target_profile", "model_review_api_key_env",
+    "model_review_model", "model_review_fallback_model", "model_review_target_profile", "model_review_api_key_env",
 )
 
 
@@ -2348,6 +2348,7 @@ def main():
             review_model = factory(
                 endpoint=str(settings["model_review_endpoint"]),
                 model=str(settings["model_review_model"]),
+                fallback_model=str(settings.get("model_review_fallback_model") or ""),
                 target_profile=str(settings.get("model_review_target_profile") or target_profile),
                 api_key_env=str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY"))
         except Exception as exc:

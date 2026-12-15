@@ -8,7 +8,7 @@ from model_review_adapter import (ModelReviewAdapter, ModelReviewConfig,
 
 
 class ModelReviewAdapterTests(unittest.TestCase):
-    def make(self, response, *, retries=0, sleeper=lambda _: None):
+    def make(self, response, *, retries=0, sleeper=lambda _: None, fallback=""):
         calls = []
         def transport(url, payload, timeout):
             calls.append((url, payload, timeout))
@@ -18,7 +18,7 @@ class ModelReviewAdapterTests(unittest.TestCase):
                     raise value
                 return value
             return response
-        config = ModelReviewConfig("https://api.example/v1", "deepseekv4flash", "CCmax API buyers", retries=retries)
+        config = ModelReviewConfig("https://api.example/v1", "deepseekv4flash", "CCmax API buyers", retries=retries, fallback_model=fallback)
         return ModelReviewAdapter(config, api_key="local-test-key", transport=transport, sleeper=sleeper), calls
 
     @staticmethod
@@ -75,6 +75,36 @@ class ModelReviewAdapterTests(unittest.TestCase):
         result = adapter.review({"text": "buy it today"})
         self.assertEqual(result["decision"], "lead")
         self.assertEqual(len(calls), 2)
+
+    def test_fallback_shared_between_review_and_chat_and_recovery(self):
+        ok = self.response({"decision":"lead", "target_fit":"yes", "reason":"purchase", "evidence":"buy"})
+        reply = {"choices":[{"message":{"content":"hello"}}]}
+        adapter, calls = self.make([TimeoutError(), TimeoutError(), ok, reply, TimeoutError(), reply, reply],
+                                   retries=1, fallback="spare")
+        now = 1
+        adapter.transport.clock = lambda: now
+        self.assertEqual(adapter.review({"text":"buy"})["decision"], "lead")
+        for now in (600, 601, 1201):
+            self.assertEqual(adapter.converse("hi", history=[], facts={}), "hello")
+        main = adapter.config.model
+        self.assertEqual([p['model'] for _,p,_ in calls], [main,main,'spare','spare',main,'spare',main])
+        self.assertEqual(calls[1][1]['messages'], calls[2][1]['messages'])
+
+    def test_fallback_does_not_loop_or_bypass_evidence(self):
+        bad = self.response({"decision":"lead", "target_fit":"yes", "reason":"purchase", "evidence":"fabricated"})
+        adapter, calls = self.make([{}, {}, OSError(), bad], fallback="spare")
+        for error in (ReviewValidationError, DSHUnavailable, ReviewValidationError):
+            with self.assertRaises(error):
+                adapter.review({"text":"buy"})
+        self.assertEqual([p['model'] for _,p,_ in calls][-2:], ['spare','spare'])
+
+    def test_shared_key_auth_error_does_not_trigger_fallback(self):
+        errors = [urllib.error.HTTPError('url', 401, 'unauthorized', {}, None) for _ in range(3)]
+        adapter, calls = self.make(errors, fallback="spare")
+        for _ in range(3):
+            with self.assertRaises(DSHUnavailable):
+                adapter.review({"text":"buy"})
+        self.assertEqual([p['model'] for _,p,_ in calls], [adapter.config.model]*3)
 
     def test_nonretryable_http_error_does_not_retry(self):
         err = urllib.error.HTTPError("url", 401, "unauthorized", {}, None)

@@ -79,10 +79,9 @@ class PanelTests(unittest.TestCase):
             'jev_endpoint': 'https://jev.example/v1/systemone', 'jev_model': 'jev-next',
             'jev_api_key': 'apikey-test-1234', 'model_review_endpoint': 'https://review.example/v1',
             'model_review_model': 'deepseek-test', 'model_review_api_key': 'sk-review-5678'}
-        secret_file = web.runtime.runtime_secrets_path(self.data.config.data.parent)
-        self.addCleanup(lambda: secret_file.unlink(missing_ok=True))
-        secret_file = web.runtime.runtime_secrets_path(self.data.config.data.parent)
-        self.addCleanup(lambda: secret_file.unlink(missing_ok=True))
+        secret_path = patch.object(web.runtime, 'runtime_secrets_path', return_value=self.data.config.data / 'test-secrets.json')
+        secret_path.start()
+        self.addCleanup(secret_path.stop)
         result = self.request('runtime/config', body=json.dumps(payload).encode())
         self.assertTrue(result['restartRequired'])
         self.assertEqual(result['secrets']['jev_api_key']['tail'], '1234')
@@ -91,13 +90,37 @@ class PanelTests(unittest.TestCase):
         saved_settings = web.runtime.load_runtime_settings(self.data.config.data, self.data.config.groups)
         self.assertEqual(saved_settings['jev_endpoint'], payload['jev_endpoint'])
         self.assertEqual(saved_settings['model_review_model'], payload['model_review_model'])
-        saved_settings = web.runtime.load_runtime_settings(self.data.config.data, self.data.config.groups)
-        self.assertEqual(saved_settings['jev_endpoint'], payload['jev_endpoint'])
-        self.assertEqual(saved_settings['model_review_model'], payload['model_review_model'])
         saved = web.runtime.load_runtime_secrets(self.data.config.data.parent)
         self.assertEqual(saved['TYPESAFE_API_KEY'], 'apikey-test-1234')
         self.assertEqual(saved['MODEL_REVIEW_API_KEY'], 'sk-review-5678')
         self.request('runtime/config', 403, body=json.dumps(payload).encode(), HTTP_X_CSRF='bad')
+
+    def test_admin_model_listing_and_fallback_configuration(self):
+        self.login()
+        endpoint = 'https://review.example/v1/chat/completions'
+        payload = json.dumps({'endpoint':endpoint}).encode()
+        self.request('runtime/models', 403, body=payload, HTTP_X_CSRF='bad')
+        self.request('runtime/models', 400, body=payload)
+        settings = {'model_review_endpoint':endpoint, 'model_review_model':'primary', 'model_review_fallback_model':'spare'}
+        with patch.object(web.runtime, 'runtime_secrets_path', return_value=self.data.config.data / 'secrets.json'):
+            self.request('runtime/config', body=json.dumps(settings | {'model_review_api_key':'demo-secret'}).encode())
+            self.assertEqual(self.request('runtime/config')['settings']['model_review_fallback_model'], 'spare')
+            self.request('runtime/config', 400, body=b'{"model_review_model":"spare"}')
+            self.request('runtime/config', 400, body=b'{"model_review_endpoint":"https://new.example"}')
+            with patch.object(web.urllib.request, 'build_opener') as build:
+                self.request('runtime/models', 400, body=b'{"endpoint":"https://new.example"}')
+                build.assert_not_called()
+                opener = build.return_value.open
+                opener.return_value.__enter__.return_value.read.return_value = b'{"data":[{"id":"z"},{"id":"a"},{"id":"z"},{"id":"demo-secret"}]}'
+                self.assertEqual(self.request('runtime/models', body=payload), {'models':['a','z']})
+                request = opener.call_args.args[0]
+                self.assertEqual(request.full_url, 'https://review.example/v1/models')
+                self.assertEqual(request.get_header('Authorization'), 'Bearer demo-secret')
+                opener.side_effect = OSError('demo-secret')
+                failed = self.request('runtime/models', 400, body=payload)
+                self.assertNotIn('demo-secret', str(failed))
+            self.request('runtime/config', body=b'{"model_review_fallback_model":""}')
+            self.assertEqual(self.request('runtime/config')['settings']['model_review_fallback_model'], '')
 
     def test_runtime_policy_is_readonly_and_redacts_credentials(self):
         self.login()
@@ -347,6 +370,29 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(result['total'], 3)
         self.assertEqual(result['jev']['inputs'], 30)
         self.assertNotIn('real_buyer', json.dumps(result))
+
+    def test_statistics_ranges_and_distinct_people(self):
+        self.login()
+        with self.data.pipeline.db as db:
+            db.execute('DELETE FROM jev_usage_requests')
+            for age in (0, 29, 30, 100):
+                db.execute("INSERT INTO jev_usage_requests VALUES(?, 'm', 4, 1, .002, datetime('now', ?))",
+                           (str(age), f'-{age} days'))
+            db.execute("UPDATE upstream_reviews SET reviewed_at=datetime('now','-10 days') WHERE sender_peer='56'")
+        week = self.request('statistics')
+        month = self.request('statistics/30')
+        all_time = self.request('statistics/all')
+        self.assertEqual([r['jev']['requests'] for r in (week, month, all_time)], [1,2,4])
+        self.assertEqual([r['newPeople'] for r in (week, month, all_time)], [2,3,3])
+        self.assertEqual(len(month['days']), 30)
+        self.assertEqual(month['days'][-11]['up'], 1)
+        self.assertEqual(month['reviewCounts']['up'], 2)
+        self.assertTrue(all_time['monthly'])
+        self.assertGreaterEqual(len(all_time['days']), 4)
+        self.assertEqual(all_time['days'][1]['up'], 0)
+        self.assertEqual(sum(d['down'] for d in all_time['days']), 2)
+        self.assertEqual(all_time['days'][0]['day'], all_time['start'][:7])
+        self.assertEqual(all_time['days'][-1]['day'], all_time['end'][:7])
 
     def test_attempt_limit_and_recovery(self):
         for _ in range(15):

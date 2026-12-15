@@ -668,12 +668,14 @@ async function showRuntimeConfig() {
     const secret = data.secrets[prefix + '_api_key'];
     section.append(node('legend','',title),
       field('API 地址',prefix + '_endpoint',data.settings[prefix + '_endpoint'] || endpoint),
-      field('模型名称',prefix + '_model',data.settings[prefix + '_model'] || model),
+      field(prefix === 'model_review' ? '主模型' : '模型名称',prefix + '_model',data.settings[prefix + '_model'] || model),
       field('API Key',prefix + '_api_key','','password',secret?.configured ? '已配置 · 末四位 ' + secret.tail : '尚未配置'));
-    fields.append(section);
+    fields.append(section); return section;
   }
   group('JEV 初筛','jev','https://api.typesafe.ai/v1/systemone','jev-latest');
-  group('机器人复核与聊天','model_review','https://api.tccxy.top/v1','');
+  const review = group('机器人复核与聊天','model_review','https://api.tccxy.top/v1','');
+  review.append(field('兜底模型（可选）','model_review_fallback_model',data.settings.model_review_fallback_model,
+    'text','共用上面的地址和密钥。主模型连续失败 2 次后切换，10 分钟后重试主模型。留空关闭。'));
   const clear = node('label','config-check');
   const checkbox = node('input'); checkbox.type='checkbox'; checkbox.name='clear';
   clear.append(checkbox,node('span','', '清除已保存的两项密钥'));
@@ -684,13 +686,71 @@ async function showRuntimeConfig() {
   fields.append(clear);
   form.append(fields,feedback,actions);
   const keys = fields.querySelectorAll('input[type=password]');
+  const {model_review_endpoint: endpoint, model_review_api_key: key,
+    model_review_model: primary, model_review_fallback_model: fallback} = form.elements;
+  const modelStatus = node('small','muted'), results = node('div','model-results');
+  modelStatus.setAttribute('role','status');
+  let requestId = 0;
+  function showModels(models) {
+    const filter = node('input'), search = node('label','config-field'), list = node('div','model-list');
+    filter.type = 'search'; filter.placeholder = '搜索模型名称'; filter.setAttribute('aria-label',filter.placeholder);
+    filter.onkeydown = e => { if (e.key === 'Enter') e.preventDefault(); };
+    search.append(filter); results.replaceChildren(search,list);
+    function render() {
+      const query = filter.value.trim().toLowerCase();
+      const matches = models.filter(m => m.toLowerCase().includes(query));
+      modelStatus.textContent = `匹配 ${matches.length} / ${models.length} 个模型`;
+      list.replaceChildren();
+      for (const model of matches.slice(0,100)) {
+        const row = node('div','model-row'); row.append(node('code','',model));
+        for (const [label,input] of [['主用',primary],['兜底',fallback]]) {
+          const pick = button(label, () => {
+            input.value = model;
+            markSelection();
+            modelStatus.textContent = `已选${label} · ${model}`;
+          },'model-pick');
+          pick.setAttribute('aria-label',`${model} 设为${label}`); row.append(pick);
+        }
+        list.append(row);
+      }
+      if (matches.length > 100) list.append(node('small','muted','仅显示前 100 项，输入名称可继续筛选。'));
+      markSelection(); list.scrollTop = 0;
+    }
+    function markSelection() {
+      for (const row of list.querySelectorAll('.model-row')) {
+        const [name,main,other] = row.children;
+        main.setAttribute('aria-pressed',primary.value === name.textContent);
+        other.setAttribute('aria-pressed',fallback.value === name.textContent);
+      }
+    }
+    primary.oninput = fallback.oninput = markSelection;
+    filter.oninput = render; render();
+    results.scrollIntoView({block:'nearest'});
+  }
+  const fetchModels = button('拉取模型',async () => {
+    const current = ++requestId;
+    fetchModels.disabled = true; results.replaceChildren(); modelStatus.textContent = '正在获取模型列表…';
+    try {
+      const result = await api('runtime/models', JSON.stringify({endpoint:endpoint.value, api_key:key.value}));
+      if (current === requestId && form.isConnected) showModels(result.models);
+    } catch (e) {
+      if (current === requestId) modelStatus.textContent = e.message;
+    } finally { if (current === requestId) fetchModels.disabled = false; }
+  },'model-fetch');
+  const bar = node('div','model-bar'); bar.append(fetchModels,modelStatus); review.append(bar,results);
+  function invalidateModels() {
+    requestId++; results.replaceChildren(); modelStatus.textContent = '';
+    primary.oninput = fallback.oninput = null; fetchModels.disabled = checkbox.checked;
+  }
+  endpoint.oninput = key.oninput = invalidateModels;
   checkbox.onchange = () => {
+    invalidateModels();
     for (const input of keys) input.disabled = checkbox.checked;
   };
   fields.oninput = () => { checkbox.disabled = Array.from(keys).some(input => input.value); };
   form.onsubmit = async event => { event.preventDefault(); save.disabled=true;
     const values = Object.fromEntries(new FormData(form).entries()); const payload = {};
-    for (const key of ['jev_endpoint','jev_model','model_review_endpoint','model_review_model']) payload[key] = values[key] || '';
+    for (const key of ['jev_endpoint','jev_model','model_review_endpoint','model_review_model','model_review_fallback_model']) payload[key] = values[key] || '';
     if (values.jev_api_key) payload.jev_api_key = values.jev_api_key;
     if (values.model_review_api_key) payload.model_review_api_key = values.model_review_api_key;
     if (checkbox.checked) { payload.clear_jev_key = true; payload.clear_model_review_key = true; }

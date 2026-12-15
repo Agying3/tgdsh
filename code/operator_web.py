@@ -10,6 +10,9 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+import http.client
 from collections import deque
 from contextlib import closing
 from http.cookies import SimpleCookie, CookieError
@@ -59,6 +62,7 @@ def body(value, limit=16384):
 _MODEL_CONFIG_FIELDS = {
     'jev_endpoint': 'JEV 地址', 'jev_model': 'JEV 模型',
     'model_review_endpoint': '复核模型地址', 'model_review_model': '复核模型',
+    'model_review_fallback_model': '兜底模型',
 }
 _SECRET_FIELDS = {'jev_api_key': 'TYPESAFE_API_KEY', 'model_review_api_key': 'MODEL_REVIEW_API_KEY'}
 
@@ -70,7 +74,53 @@ def _valid_endpoint(value, label):
     local = parsed.scheme == 'http' and parsed.hostname in {'localhost', '127.0.0.1', '::1'}
     if (parsed.scheme != 'https' and not local) or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError(label + '必须使用 HTTPS（本机调试可用回环 HTTP）')
+    if parsed.query or parsed.fragment or '\\' in value or any(c.isspace() for c in value.strip()):
+        raise ValueError(label + '不能包含查询参数、片段或空白字符')
     return value.strip().rstrip('/')
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def available_models(directory, payload):
+    if not isinstance(payload, dict) or set(payload) - {'endpoint', 'api_key'}:
+        raise ValueError('模型列表请求格式无效')
+    endpoint = _valid_endpoint(payload.get('endpoint'), '复核模型地址')
+    key = payload.get('api_key', '')
+    if not isinstance(key, str) or len(key) > 1000:
+        raise ValueError('密钥格式无效')
+    key = key.strip()
+    if not key:
+        config = directory.config
+        settings = runtime.load_runtime_settings(config.data, config.groups)
+        # 未保存的地址不能借用原地址的密钥，模型服务也不能重定向带凭据的请求。
+        if endpoint != str(settings.get('model_review_endpoint') or '').rstrip('/'):
+            raise ValueError('使用新地址拉取时，请填写对应的 API Key')
+        env = operator_runtime_control._runtime_environment(settings, config.data.parent)
+        key = env.get(str(settings.get('model_review_api_key_env') or 'MODEL_REVIEW_API_KEY'), '').strip()
+    if not key or not key.isascii() or not key.isprintable():
+        raise ValueError('请填写有效的复核模型 API Key')
+    url = endpoint.removesuffix('/chat/completions').rstrip('/') + '/models'
+    try:
+        request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + key, 'Accept': 'application/json'})
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=10) as response:
+            raw = response.read(2097153)
+        if len(raw) > 2097152:
+            raise ValueError()
+        data = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f'拉取失败（HTTP {exc.code}），请检查地址、密钥和模型列表权限') from None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        raise ValueError('模型列表不可用，请检查地址或手动填写模型名') from None
+    rows = data.get('data') if isinstance(data, dict) else data
+    ids = {item.get('id') for item in rows if isinstance(item, dict) and isinstance(item.get('id'), str)} if isinstance(rows, list) else set()
+    names = sorted((name for name in ids if 0 < len(name) <= 300 and name.isprintable()
+                    and name == name.strip() and key not in name and redact(name) == name), key=str.casefold)
+    if not names:
+        raise ValueError('服务未返回可用模型，请手动填写模型名')
+    return {'models': names}
 
 
 def _config_secret_view(value):
@@ -99,13 +149,18 @@ def save_runtime_config(directory, payload):
     for key, label in _MODEL_CONFIG_FIELDS.items():
         if key in payload:
             value = payload[key]
+            if key == 'model_review_fallback_model' and isinstance(value, str) and not value.strip():
+                settings[key] = ''
+                continue
             if not isinstance(value, str) or not value.strip() or len(value.strip()) > 300:
                 raise ValueError(label + '不能为空')
             settings[key] = _valid_endpoint(value, label) if key.endswith('endpoint') else value.strip()
             if not key.endswith('endpoint') and ('\n' in settings[key] or '\r' in settings[key]):
                 raise ValueError(label + '不能包含换行')
-    if settings:
-        runtime.save_runtime_settings(directory.config.data, directory.config.groups, settings)
+    current = runtime.load_runtime_settings(directory.config.data, directory.config.groups)
+    merged = current | settings
+    if merged.get('model_review_model') and merged.get('model_review_model') == merged.get('model_review_fallback_model'):
+        raise ValueError('兜底模型必须与主模型不同')
     secrets = {}
     for field, env_name in _SECRET_FIELDS.items():
         value = payload.get(field)
@@ -118,6 +173,12 @@ def save_runtime_config(directory, payload):
         secrets['TYPESAFE_API_KEY'] = ''
     if payload.get('clear_model_review_key'):
         secrets['MODEL_REVIEW_API_KEY'] = ''
+    if settings:
+        for prefix, name in [('model_review', 'MODEL_REVIEW_API_KEY'), ('jev', 'TYPESAFE_API_KEY')]:
+            field = prefix + '_endpoint'
+            if field in settings and current.get(field) and settings[field] != current[field].rstrip('/') and not secrets.get(name):
+                raise ValueError('更换 API 地址时请同时填写该服务的密钥')
+        runtime.save_runtime_settings(directory.config.data, directory.config.groups, settings)
     if secrets:
         runtime.save_runtime_secrets(directory.config.data.parent, secrets)
     return runtime_config_view(directory) | {'restartRequired': bool(settings or secrets)}
@@ -532,10 +593,13 @@ class Panel:
                 numbers = list(dict.fromkeys(payload['numbers']))
                 result = self.directory.bulk_contact(numbers, payload['action'])
                 return send(404 if result is None else 200, result)
-            if path == '/api/statistics' and method == 'GET':
-                result = operator_statistics.snapshot(self.directory)
+            if path in ('/api/statistics', '/api/statistics/30', '/api/statistics/all') and method == 'GET':
+                period = {'/api/statistics': '7', '/api/statistics/30': '30', '/api/statistics/all': 'all'}[path]
+                result = operator_statistics.snapshot(self.directory, period)
                 return send(200, readonly_groups(result) if user['role'] == 'readonly' else result)
-            if path == '/api/runtime/config':
+            if path in ('/api/runtime/config', '/api/runtime/models'):
+                if path.endswith('/models') and method != 'POST':
+                    return send(405)
                 if user['role'] != 'admin':
                     return send(403)
                 if method == 'GET':
@@ -545,7 +609,10 @@ class Panel:
                     if not 0 < size <= 8192:
                         return send(400)
                     payload = json.loads(env['wsgi.input'].read(size).decode('utf-8'))
-                    result = save_runtime_config(self.directory, payload)
+                    if path.endswith('/models'):
+                        return send(200, available_models(self.directory, payload))
+                    with self.directory.lock:
+                        result = save_runtime_config(self.directory, payload)
                 except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as exc:
                     return send(400, {'error': clean(str(exc), 200) or '配置格式无效'})
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:

@@ -142,19 +142,34 @@ $('smart').onclick = () => {
   popup('智能搜索 / find.exe',box); input.focus();
 };
 
-$('statsTab').onclick = async () => {
-  const box = node('section','statistics','正在汇总最近七天…'); popup('数据统计 / stats.exe',box);
-  try {
-    const result = await api('statistics');
-    if (!box.isConnected) return;
-    const {days,groups,jev,reviews,total,contacted} = result;
+$('statsTab').onclick = () => {
+  const box = node('section','statistics'), periods = node('div','stat-periods'), content = node('div','stat-content');
+  box.append(periods,content); popup('数据统计 / stats.exe',box);
+  let version = 0;
+  for (const [label, suffix] of [['近 7 天',''],['近 30 天','/30'],['全部','/all']]) {
+    const choice = button(label,async () => {
+      const current = ++version;
+      for (const b of periods.children) b.setAttribute('aria-pressed',b === choice);
+      content.textContent = '正在汇总…';
+      try {
+        const result = await api('statistics'+suffix);
+        if (current === version && box.isConnected) render(result);
+      } catch (e) { if (current === version) content.textContent = e.message; }
+    },'period');
+    periods.append(choice);
+  }
+  periods.firstChild.click();
+  function render(result) {
+    const {days,groups,jev,reviews,total,contacted,newPeople,newContacted,newWithUsername,monthly} = result;
     const cards = node('div','totals'), chart = node('div','trend'), legend = node('p','legend');
     const sum = key => days.reduce((n,d) => n+d[key],0);
-    for (const [label,value] of [['今日入库',days.at(-1).messages],['新增上游',sum('up')],['新增下游',sum('down')],['累计已联系',contacted+' / '+total]]) {
-      const card = node('div','',label); card.append(node('strong','',value)); cards.append(card);
+    for (const [label,value] of [['入库消息',sum('messages')],['新增上游',sum('up')],['新增下游',sum('down')],
+        ['新增人数 · 去重',newPeople],['其中已联系',newContacted],['其中未联系',newPeople-newContacted],
+        ['其中有用户名',newWithUsername],['命中群数',result.groupCount]]) {
+      const card = node('div','',label); card.append(node('strong','',value.toLocaleString())); cards.append(card);
     }
     const peak = Math.max(1,...days.flatMap(d => [d.up,d.down]));
-    function inspect(d) {legend.textContent = d.day.slice(5)+'　入库 '+d.messages+' 条　上游 +'+d.up+'　下游 +'+d.down;}
+    function inspect(d) {legend.textContent = d.day+'　入库 '+d.messages+' 条　上游 +'+d.up+'　下游 +'+d.down;}
     for (const d of days) {
       const cell = button('',() => inspect(d),'trendDay'); cell.onfocus = cell.onmouseenter = () => inspect(d);
       cell.setAttribute('aria-label',d.day+' 上游新增 '+d.up+' 下游新增 '+d.down);
@@ -165,19 +180,26 @@ $('statsTab').onclick = async () => {
         for (const [k,v] of Object.entries({x,y:76-h,width:16,height:h,rx:2,class:key})) rect.setAttribute(k,v);
         svg.append(rect);
       }
-      cell.append(svg,node('small','',d.day.slice(5).replace('-','/'))); chart.append(cell);
+      cell.append(svg,node('small','',(monthly ? d.day.slice(2) : d.day.slice(5)).replace('-','/'))); chart.append(cell);
     }
     inspect(days.at(-1));
     const ranking = node('div','ranking');
     for (const [i,g] of groups.entries()) {
-      const line = node('p',''); line.append(node('b','',String(i+1).padStart(2,'0')),node('span','',g.name),node('strong','',g.count+' 人')); ranking.append(line);
+      const line = node('p',''), label = node('span','',g.name);
+      label.append(node('small','muted',`上游 ${g.up} · 下游 ${g.down}`));
+      line.append(node('b','',String(i+1).padStart(2,'0')),label,node('strong','',g.count+' 人')); ranking.append(line);
     }
-    if (!groups.length) ranking.textContent = '这七天还没有群线索';
-    const usage = jev ? 'JEV 已记录 '+jev.requests+' 次 · 输入 '+jev.inputs+' / 输出 '+jev.outputs+' tokens · 估算 $'+jev.usd.toFixed(5) : 'JEV 暂无用量记录';
-    box.replaceChildren(node('h2','','近七天 · 含今天'),cards,node('b','chartKey','■ 上游（含待判断）'),node('b','chartKey buyer','■ 下游'),chart,legend,
-      node('small','','按保留记录首次命中的日期计数，同一人可分别计入上下游。'),node('h2','','来源群 · 按命中人数排名'),ranking,
-      node('small','','每个群内同一人只计一次，含老线索的新命中。'),node('h2','','模型用量'),node('p','',usage),node('p','','复核结果 '+reviews+' 条 · 复核费用未记录'));
-  } catch (e) {box.textContent=e.message;}
+    if (!groups.length) ranking.textContent = '这段时间还没有群线索';
+    const usage = jev ? `JEV ${jev.requests} 次 · 输入 ${jev.inputs} / 输出 ${jev.outputs} tokens · 估算 $${jev.usd.toFixed(5)}` : 'JEV 暂无用量记录';
+    content.replaceChildren(node('small','muted',`${result.start} 至 ${result.end} · 按${monthly ? '月' : '日'}显示`),cards,
+      node('p','stat-progress',`全部名单已联系 ${contacted} / ${total} 人`),
+      node('h2','','新增趋势'),node('b','chartKey','■ 上游（含待判断）'),node('b','chartKey buyer','■ 下游'),chart,legend,
+      node('small','','按本机留存记录的首次命中时间统计。同一人可分别计入上下游，新增人数只计一次。'),
+      node('h2','','来源群 · 按命中人数排名'),ranking,
+      node('small','','展示前 10 个群。每个群内同一人只计一次，含老线索的新命中。'),
+      node('h2','','模型用量'),node('p','',usage),node('p','',`复核结果 ${reviews} 条 · 上游 ${result.reviewCounts.up} / 下游 ${result.reviewCounts.down}`));
+    chart.scrollLeft = chart.scrollWidth;
+  }
 };
 
 let noticeVersion = 0;

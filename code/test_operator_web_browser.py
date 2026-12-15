@@ -39,6 +39,9 @@ class BrowserTests(unittest.TestCase):
                     alerts['mode'] = route.request.post_data
                     writes.append(alerts['mode'])
                 return route.fulfill(json=alerts)
+            if path == 'api/runtime/models':
+                self.assertEqual(route.request.post_data_json, {'endpoint':'https://api.tccxy.top/v1', 'api_key':''})
+                return route.fulfill(json={'models':['updated-model','spare-model','x'*160]})
             if path == 'api/runtime/config':
                 if route.request.method == 'POST':
                     writes.append(route.request.post_data_json)
@@ -127,22 +130,35 @@ class BrowserTests(unittest.TestCase):
                     check_layout('.config-fields', 'config')
                     expect(page.locator('.config-actions')).to_be_in_viewport(ratio=1)
                     self.assertTrue(page.eval_on_selector_all('.config-field input,.config-actions button',
-                        '''items => items.length === 8 && items.every(el => {
+                        '''items => items.length === 9 && items.every(el => {
                             const box = el.getBoundingClientRect(), form = el.form.getBoundingClientRect();
                             return box.left >= form.left && box.right <= form.right + 1;
                         })'''))
                     press('.config-check input')
                     expect(page.locator('[name=jev_api_key]')).to_be_disabled()
+                    expect(page.locator('.model-fetch')).to_be_disabled()
                     press('.config-actions .secondary')
                     self.assertEqual(writes, ['web'])
                     press('#runtimeConfig')
                     page.fill('[name=jev_api_key]', 'test-only')
                     expect(page.locator('.config-check input')).to_be_disabled()
                     page.fill('[name=jev_api_key]', '')
-                    page.fill('[name=model_review_model]', 'updated-model')
+                    press('.model-fetch')
+                    expect(page.locator('.model-row')).to_have_count(3)
+                    check_layout('.config-fields', 'models')
+                    press('.model-row:first-child .model-pick:first-of-type')
+                    page.fill('.model-results input','SPARE')
+                    expect(page.locator('.model-row')).to_have_count(1)
+                    page.press('.model-results input','Enter')
+                    press('.model-row .model-pick:last-child')
+                    expect(page.locator('[name=model_review_fallback_model]')).to_have_value('spare-model')
+                    page.fill('[name=model_review_api_key]', 'new-test-key')
+                    expect(page.locator('.model-row')).to_have_count(0)
+                    page.fill('[name=model_review_api_key]', '')
                     press('.config-actions [type=submit]')
                     expect(page.locator('#dialog')).to_be_hidden()
                     self.assertEqual(writes[1]['model_review_model'], 'updated-model')
+                    self.assertEqual(writes[1]['model_review_fallback_model'], 'spare-model')
                     self.assertFalse(any('key' in key for key in writes[1]))
                 page.close()
             account['role'] = 'readonly'
@@ -312,6 +328,13 @@ class BrowserTests(unittest.TestCase):
             check_popup('statistics')
             page.locator('.trendDay').first.click()
             expect(page.locator('.legend')).to_contain_text('入库')
+            page.click('.stat-periods button:nth-child(2)')
+            expect(page.locator('.trendDay')).to_have_count(30)
+            check_popup('statistics-month')
+            page.click('.stat-periods button:last-child')
+            expect(page.locator('.stat-content')).to_contain_text('新增人数')
+            expect(page.locator('.stat-periods button:last-child')).to_have_attribute('aria-pressed','true')
+            check_popup('statistics-all')
             page.click('#dismiss')
             page.click('#compareTab')
             page.locator('.pick').filter(has_text='晴川云').click()

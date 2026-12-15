@@ -1392,3 +1392,14 @@ dialog::backdrop {
   .config-actions button {flex:1;padding-inline:6px;min-height:44px}
   .config-check {min-height:44px}
 }
+
+.model-bar,.model-row {display:flex;align-items:center;gap:8px;min-width:0}
+.model-bar small,.model-row code {overflow-wrap:anywhere;min-width:0;font-size:12px}
+.model-row code {flex:1;font-family:var(--mono)}
+.model-fetch,.model-pick,.stat-periods button {flex:none;min-height:34px;padding:5px 10px;border:1px solid var(--edge);border-radius:5px;background:var(--paper);box-shadow:var(--raised),2px 2px var(--hard);font-size:13px}
+.model-pick[aria-pressed=true],.stat-periods [aria-pressed=true] {background:var(--lilac);box-shadow:var(--recessed);color:var(--accent);font-weight:700}
+.model-fetch:hover,.model-pick:hover,.stat-periods button:hover {background:var(--blush)}
+.model-results:empty {display:none}
+.model-list {max-height:210px;overflow:auto;margin-top:6px;scrollbar-gutter:stable}
+.model-row {padding:7px 4px;border-bottom:1px dashed var(--line)}
+@media(max-width:480px){.model-row {flex-wrap:wrap}.model-row code {flex-basis:100%}.model-pick {flex:1;min-height:38px}}

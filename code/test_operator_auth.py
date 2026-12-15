@@ -87,6 +87,11 @@ class PanelRoleTests(unittest.TestCase):
         self.request("people/bulk", json.dumps({"numbers": [number], "action": "contact"}).encode(), cookie, csrf, 403)
         self.request("audit", cookie=cookie, status=403)
         self.request("notifications", b"daily", cookie, csrf, 403)
+        self.request("runtime/models", b"{}", cookie, csrf, 403)
+        for path in ("statistics/30", "statistics/all"):
+            stats, _ = self.request(path, cookie=cookie)
+            self.assertTrue(stats['groups'])
+            self.assertEqual({g['name'] for g in stats['groups']}, {'群名已隐藏'})
 
     def test_notification_reads_are_per_admin_and_audited(self):
         with closing(NotificationOutbox(self.data.config.outbox)) as box:

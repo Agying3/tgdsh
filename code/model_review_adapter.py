@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import threading
+import http.client
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -29,6 +31,7 @@ class ModelReviewConfig:
     target_profile: str
     timeout_seconds: float = 60.0
     retries: int = 2
+    fallback_model: str = ""
 
     def validate(self) -> None:
         endpoint = urlsplit(self.endpoint)
@@ -37,6 +40,8 @@ class ModelReviewConfig:
             raise ValueError("review endpoint must use HTTPS or loopback HTTP")
         if not self.model.strip() or not self.target_profile.strip():
             raise ValueError("review model and target profile are required")
+        if self.fallback_model and self.fallback_model.strip() == self.model.strip():
+            raise ValueError("fallback must differ from the primary model")
         if self.timeout_seconds <= 0 or self.retries < 0:
             raise ValueError("invalid review timeout or retries")
 
@@ -63,6 +68,71 @@ def validate_verdict(value: Any, source_text: str) -> dict[str, str]:
             "reason": reason.strip()[:1000], "evidence": evidence.strip()}
 
 
+class ModelRoute:
+    """One shared failure counter for review, chat and auxiliary model calls."""
+    def __init__(self, config, transport, clock=time.monotonic):
+        self.config, self.transport, self.clock = config, transport, clock
+        self.lock = threading.Lock()
+        self.failures = 0
+        self.resume_at = 0.0
+        self.generation = 0
+        self.probing = False
+
+    def _call(self, endpoint, payload, timeout, model):
+        result = self.transport(endpoint, dict(payload, model=model), timeout)
+        try:
+            content = result['choices'][0]['message']['content']
+            if isinstance(content, list):
+                content = ''.join(str(p.get('text', '')) for p in content if isinstance(p, dict))
+            if 'response_format' in payload:
+                parsed = json.loads(content) if isinstance(content, str) else content
+                if not isinstance(parsed, dict):
+                    raise ValueError('expected JSON object')
+            elif not isinstance(content, str) or not content.strip():
+                raise ValueError('empty completion')
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise ReviewValidationError('invalid completion') from None
+        return result
+
+    def __call__(self, endpoint, payload, timeout):
+        with self.lock:
+            generation = self.generation
+            backup = self.probing or self.clock() < self.resume_at
+            probe = bool(self.resume_at) and not backup
+            if probe:
+                self.probing = True
+        if not backup:
+            try:
+                result = self._call(endpoint, payload, timeout, self.config.model)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                # 两个模型共用密钥，鉴权失败时不向同一服务重复提交。
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
+                    with self.lock:
+                        if generation == self.generation:
+                            self.failures = 0
+                            self.resume_at = 0.0
+                    raise
+                with self.lock:
+                    if generation == self.generation:
+                        self.failures += 1
+                        if not probe and self.failures < 2:
+                            raise
+                        self.generation += 1
+                        self.resume_at = self.clock() + 600
+                # 触发切换的原请求也交给兜底，避免丢掉当前任务。
+            else:
+                with self.lock:
+                    if generation == self.generation:
+                        self.failures = 0
+                        self.resume_at = 0.0
+                return result
+            finally:
+                if probe:
+                    with self.lock:
+                        self.probing = False
+        return self._call(endpoint, payload, timeout, self.config.fallback_model)
+
+
 class ModelReviewAdapter(DSHSessionAdapter):
     """Direct OpenAI-compatible API; no DSH runtime/session is created."""
     name = "direct-model-api"
@@ -76,6 +146,8 @@ class ModelReviewAdapter(DSHSessionAdapter):
             raise ValueError("review API key is required")
         self.config, self.api_key = config, api_key
         self.transport = transport or self._post
+        if config.fallback_model:
+            self.transport = ModelRoute(config, self.transport)
         self.sleeper = sleeper
 
     @property
@@ -121,7 +193,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
                 retryable = exc.code == 429 or 500 <= exc.code < 600
                 if not retryable or attempt >= self.config.retries:
                     raise DSHUnavailable(f"review HTTP failure {exc.code}") from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 if attempt >= self.config.retries:
                     raise DSHUnavailable(f"review transport failure {type(exc).__name__}") from None
             except DSHUnavailable:
@@ -169,7 +241,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
             except urllib.error.HTTPError as exc:
                 if (exc.code != 429 and not 500 <= exc.code < 600) or attempt >= self.config.retries:
                     raise DSHUnavailable(f"review HTTP failure {exc.code}") from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 if attempt >= self.config.retries:
                     raise DSHUnavailable(f"review transport failure {type(exc).__name__}") from None
             except (KeyError, IndexError, TypeError, ValueError) as exc:
@@ -221,7 +293,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
             return content.strip()
         except urllib.error.HTTPError as exc:
             raise DSHUnavailable(f"operator chat HTTP failure {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise DSHUnavailable(f"operator chat transport failure {type(exc).__name__}") from None
         except DSHUnavailable:
             raise
@@ -287,7 +359,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
             return content.strip()
         except urllib.error.HTTPError as exc:
             raise DSHUnavailable(f"operator chat HTTP failure {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise DSHUnavailable(f"operator chat transport failure {type(exc).__name__}") from None
         except DSHUnavailable:
             raise
@@ -337,7 +409,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
             return result
         except urllib.error.HTTPError as exc:
             raise DSHUnavailable(f"memory proposal HTTP failure {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise DSHUnavailable(f"memory proposal transport failure {type(exc).__name__}") from None
         except DSHUnavailable:
             raise
@@ -368,9 +440,11 @@ class ModelReviewAdapter(DSHSessionAdapter):
                 raise ReviewValidationError("conversation summary is empty")
             from telegram_store import strip_credentials
             return strip_credentials(content.strip())[:30000]
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise ReviewValidationError('invalid conversation summary') from None
         except urllib.error.HTTPError as exc:
             raise DSHUnavailable(f"conversation summary HTTP failure {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise DSHUnavailable(f"conversation summary transport failure {type(exc).__name__}") from None
 
     def propose_proactive_chat(self, *, history: list[dict[str, str]],
@@ -407,7 +481,7 @@ class ModelReviewAdapter(DSHSessionAdapter):
             return strip_credentials(message.strip())[:3000]
         except urllib.error.HTTPError as exc:
             raise DSHUnavailable(f"proactive chat HTTP failure {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise DSHUnavailable(f"proactive chat transport failure {type(exc).__name__}") from None
         except DSHUnavailable:
             raise
@@ -436,18 +510,20 @@ class ModelReviewAdapter(DSHSessionAdapter):
                 content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
             from telegram_store import strip_credentials
             return strip_credentials(str(content or "").strip())[:3000]
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise ReviewValidationError('invalid proactive summary') from None
         except urllib.error.HTTPError as exc:
             raise DSHUnavailable(f"proactive summary HTTP failure {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise DSHUnavailable(f"proactive summary transport failure {type(exc).__name__}") from None
 
 
 def create_configured_adapter(*, endpoint: str, model: str, target_profile: str,
-                              api_key_env: str = "MODEL_REVIEW_API_KEY",
+                              api_key_env: str = "MODEL_REVIEW_API_KEY", fallback_model: str = "",
                               env: Mapping[str, str] | None = None) -> ModelReviewAdapter | None:
     settings = os.environ if env is None else env
     key = settings.get(api_key_env, "")
     if not endpoint.strip() or not model.strip() or not target_profile.strip() or not key.strip():
         return None
-    config = ModelReviewConfig(endpoint, model, target_profile)
+    config = ModelReviewConfig(endpoint, model, target_profile, fallback_model=fallback_model.strip())
     return ModelReviewAdapter(config, api_key=key)

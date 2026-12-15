@@ -30,11 +30,16 @@
 .chip {padding:6px 10px;background:var(--wash);border:1px solid var(--line);border-radius:6px;box-shadow:var(--raised)}
 
 #dialog:has(.statistics){width:min(600px,94%)}
+.stat-periods {display:flex;gap:8px;margin:2px 2px 14px}
+.stat-periods button {flex:1;padding-inline:2px;min-height:38px}
+.stat-progress {color:var(--accent);font-weight:600}
+.stat-content,.ranking span {overflow-wrap:anywhere;min-width:0}
+.ranking small {display:block;margin-top:3px}
 .statistics h2:not(:first-child){margin:20px 0 8px}
 .totals,.trend {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}
 .totals div {font-size:12px;background:var(--wash);padding:10px;border:1px solid var(--line);border-radius:5px}
 .totals strong {display:block;color:var(--accent);font:700 19px var(--mono);margin-top:5px}
-.trend {grid-template-columns:repeat(7,minmax(0,1fr));gap:2px;background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
+.trend {grid-template-columns:none;grid-auto-flow:column;grid-auto-columns:minmax(42px,1fr);overflow-x:auto;overscroll-behavior-x:contain;padding-bottom:4px;gap:2px;background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
 .trendDay {display:grid;padding:0;gap:0;justify-items:center;grid-template-columns:minmax(0,1fr)}
 .trendDay svg {width:100%;height:102px}
 .trendDay small {font:11px var(--mono);background:var(--paper);padding-top:4px}
