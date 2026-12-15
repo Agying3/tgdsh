@@ -56,13 +56,14 @@
         <path fill="#f285bd" d="M81 4h4v2h2V4h4v2h2v4h-2v2h-2v2h-2v2h-2v-2h-2v-2h-2v-2h-2V6h2z"/>
         <path fill="#b58aeb" d="M6 18h2v4h4v2H8v4H6v-4H2v-2h4zm80 26h2v4h4v2h-4v4h-2v-4h-4v-2h4z"/>
       </svg>
-      <div><h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div></div>
+      <div><h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div><button id="reconnect" hidden>重新连接</button></div>
     </div>
     <div class="telegramLink" id="telegramLink" hidden>
       <div><b><i data-icon="plane"></i>Telegram</b><small id="tgState" role="status">启动时检查登录</small></div>
       <button id="tgLogin"><i data-icon="qr"></i>扫码登录</button>
     </div>
   </div>
+  <div id="runtimeSync" role="status" hidden></div>
   <div class="runtimeControls" id="runtimeControls" hidden>
     <div class="directions" role="group" aria-labelledby="directionLabel" aria-describedby="directionHint">
       <strong id="directionLabel">筛选方向</strong>
@@ -77,12 +78,12 @@
     <small id="directionHint" role="status"></small>
   </div>
   <section id="policyPanel" class="policyPanel" aria-label="当前筛选策略" hidden>
-    <div class="policyHead"><b>当前生效筛选策略</b><span id="policyVersion"></span><small>只读 · 启动控制附近</small></div>
+    <div class="policyHead"><b>筛选策略</b><span id="policyVersion"></span><small>只读 · 按配置展示</small></div>
     <div id="policyCards"></div>
     <p id="policyRelay"></p>
   </section>
 </div>
-<div id="readings"><div class="sectionHead"><h2 id="scope"></h2><span>每 10 秒刷新</span></div>
+<div id="readings" hidden><div class="sectionHead"><h2 id="scope"></h2><span>每 10 秒刷新</span></div>
 <div id="metrics"></div><div id="alerts" hidden></div><div id="events"></div></div>
 </section>
 <div id="contacts">

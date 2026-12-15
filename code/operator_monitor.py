@@ -1,6 +1,8 @@
 """Read-only, bounded projection of the bot's last checkpoint for the operator panel."""
 import json
 import time
+import sqlite3
+from contextlib import closing
 
 import web_runtime as runtime
 
@@ -23,6 +25,19 @@ def flag(value):
 
 def mapping(value):
     return value if isinstance(value, dict) else {}
+
+
+def recent_jev_expiry(config):
+    # 只返回近期的故障类别。历史重试仍在队列中，恢复初筛后不能继续报密钥过期。
+    try:
+        with closing(sqlite3.connect(config.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+            failed, success = db.execute("""SELECT
+                MAX(CASE WHEN status='pending' AND score IS NULL AND updated_at>=datetime('now','-30 minutes')
+                    AND last_error LIKE '%401%key%expired%' THEN updated_at END), MAX(screened_at)
+                FROM upstream_review_queue""").fetchone()
+            return bool(failed and (not success or failed > success))
+    except (sqlite3.Error, OSError):
+        return False
 
 
 def snapshot(config):
@@ -66,7 +81,10 @@ def snapshot(config):
         issue(review.get('review_error') or s.get('review_adapter') not in (None, 'available', 'disabled'), '下游模型复核未就绪或返回异常')
     if lanes.get('upstream') is not False:
         issue(s.get('upstream_loaded') is False or up.get('error'), '上游工作线程停止或处理异常')
-        issue(up.get('failed'), '上游队列有处理失败的消息')
+        if running and number(up.get('failed')) and recent_jev_expiry(config):
+            issues.append('JEV 初筛密钥已过期（401），请更新密钥并重启机器人。待处理消息已保留。')
+        else:
+            issue(up.get('failed'), '上游队列有处理失败的消息')
     health = mapping(s.get('health')).get('state')
     if health in ('degraded', 'unhealthy') and not issues:
         issues.append('上次运行检查发现异常，筛选结果可能不完整')
@@ -88,6 +106,8 @@ def snapshot(config):
         state = 'starting'
     phase = PHASES.get(str(s.get('phase')), '等待运行记录更新')
     return dict(state=state, running=running, checked=int(now), heartbeat=beat, started=timestamp('started_at'),
+                policyVersion=runtime.POLICY_VERSION if s.get('policy_version') == runtime.POLICY_VERSION else None,
+                reportedMode={'upstream': flag(lanes.get('upstream')), 'downstream': flag(lanes.get('downstream'))},
                 phase=phase, phaseSince=timestamp('phase_since'), issues=issues,
                 lastGroup=timestamp('last_group_at'), lastBatch=timestamp('last_batch_at'),
                 lastUpstream=timestamp('last_upstream_at'), lastHistory=timestamp('last_history_at'),

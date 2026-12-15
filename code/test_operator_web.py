@@ -83,9 +83,41 @@ class PanelTests(unittest.TestCase):
         self.assertIn('CCmax', ' '.join(payload['upstream']['include']))
         self.assertEqual(payload['upstream']['threshold'], 0.63)
         self.assertEqual(payload['downstream']['contextMessages'], 12)
+        self.assertEqual(payload['upstream']['contextMessages'], 20)
+        self.assertIn('upstream_intent_score > 0.63', payload['upstream']['review'])
+        self.assertIn('purchase_intent_score > 0.63', payload['downstream']['review'])
         self.assertEqual(payload['models'], {'jev': 'jev-current', 'review': 'review-current'})
         self.assertNotIn('must-not-leak', json.dumps(payload))
         self.assertNotIn('api-key', json.dumps(payload).lower())
+
+    def test_policy_never_displays_profile_or_secret_as_model(self):
+        self.login()
+        settings = {'model_review_target_profile': 'private-notes', 'jev_model': 'sk-not-a-real-secret'}
+        with patch.object(web.runtime, 'load_runtime_settings', return_value=settings):
+            payload = self.request('runtime/policy')
+        self.assertEqual(payload['models'], {'jev': '未提供', 'review': '未提供'})
+
+    def test_status_distinguishes_saved_settings_from_worker_and_reports_jev_recovery(self):
+        self.login()
+        cfg = self.data.config
+        lock = web.runtime.InstanceLock(cfg.lock)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        web.runtime.write_status(cfg, analysis_pipelines={'upstream':True, 'downstream':False},
+                                 upstream={'failed':1}, policy_version=web.runtime.POLICY_VERSION)
+        web.operator_runtime_control.set_mode(cfg, 'both')
+        with self.data.pipeline.db as db:
+            db.execute("""UPDATE upstream_review_queue SET score=NULL, status='pending', screened_at=NULL,
+                         last_error='HTTP 401 API key expired confidential', updated_at=CURRENT_TIMESTAMP""")
+        result = self.request('status')
+        self.assertEqual(result['policyVersion'], web.runtime.POLICY_VERSION)
+        self.assertTrue(result['analysis_pipelines']['downstream'])
+        self.assertFalse(result['reportedMode']['downstream'])
+        self.assertIn('401', str(result['issues']))
+        self.assertNotIn('confidential', str(result))
+        with self.data.pipeline.db as db:
+            db.execute("UPDATE upstream_review_queue SET screened_at=CURRENT_TIMESTAMP WHERE sender_peer='55'")
+        self.assertNotIn('401', str(self.request('status')['issues']))
 
     def test_admin_can_request_bot_start_and_readonly_cannot(self):
         self.login()

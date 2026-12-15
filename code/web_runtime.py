@@ -37,6 +37,7 @@ from telegram_store import TelegramStore
 
 SCAN_SECONDS = 17 * 60
 POLL_SECONDS = 17
+POLICY_VERSION = "ccmax-evidence-v2"
 RECOVERY_SECONDS = 300
 OPERATOR_RECOVERY_SECONDS = 30
 WATCH_RETRY_SECONDS = 30
@@ -2074,6 +2075,7 @@ def run(config, adapter=None):
         next_review = time.monotonic()
         next_health = time.monotonic()
         state = {"pid": os.getpid(), "recovered": recovered, "started_at": started,
+                 "policy_version": POLICY_VERSION,
                  "review_adapter": "available" if getattr(getattr(runtime, "adapter", None), "available", False)
                  else "unavailable_unconfigured_or_unverified"}
         state["operator_enabled"] = bool(getattr(runtime, "operator_enabled", False))

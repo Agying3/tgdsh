@@ -65,13 +65,34 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertNotIn("sk-supersecret123", str(caught.exception))
         self.assertTrue((self.data.config.data / "web-runtime-startup.log").is_file())
 
+    @staticmethod
+    def fake_registry(values):
+        from unittest.mock import MagicMock
+        registry = MagicMock()
+        def lookup(_key, name):
+            if name not in values:
+                raise FileNotFoundError(name)
+            return values[name], registry.REG_SZ
+        registry.QueryValueEx.side_effect = lookup
+        return registry
+
+    @unittest.skipUnless(control.os.name == 'nt', 'Windows user environment')
+    def test_start_reads_rotated_key_even_when_panel_inherited_old_value(self):
+        registry = self.fake_registry({'TYPESAFE_API_KEY': 'new-test-value'})
+        with patch.dict('sys.modules', {'winreg': registry}), \
+             patch.dict(control.os.environ, {'TYPESAFE_API_KEY': 'old-test-value'}):
+            child = control._runtime_environment({}, self.data.config.data.parent)
+            self.assertEqual(child['TYPESAFE_API_KEY'], 'new-test-value')
+            self.assertEqual(control.os.environ['TYPESAFE_API_KEY'], 'old-test-value')
+
     def test_child_inherits_current_user_environment(self):
         class Child:
             def poll(self):
                 return None
 
         launched = {}
-        with patch.dict(control.os.environ, {"MODEL_REVIEW_API_KEY": "test-secret"}, clear=False):
+        with patch.dict(control.os.environ, {"MODEL_REVIEW_API_KEY": "test-secret"}, clear=False), \
+             patch.dict('sys.modules', {'winreg': self.fake_registry({})}):
             def popen(_args, **kwargs):
                 launched.update(kwargs)
                 return Child()

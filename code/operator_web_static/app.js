@@ -77,6 +77,8 @@ const modes = {
   starting: ['正在启动','','quiet'], degraded: ['部分环节异常','','warn'], healthy: ['运行正常','','good']
 };
 let monitoring = null, savedMode = null, controlling = false;
+let policyRequest = null, lastStatus = null, awaitingControl = null, syncTimer;
+const modeNames = {both:'上下游同时筛选',upstream:'只找上游',downstream:'只找下游'};
 const upCheck = $('findUpstream'), downCheck = $('findDownstream');
 function directionMode(up, down) {
   return up ? (down ? 'both' : 'upstream') : (down ? 'downstream' : '');
@@ -98,7 +100,11 @@ function updateDirections() {
 }
 upCheck.onchange = downCheck.onchange = updateDirections;
 function resetMonitor() {
-  monitoring = savedMode = null;
+  monitoring = savedMode = policyRequest = lastStatus = awaitingControl = null;
+  clearTimeout(syncTimer);
+  $('runtimeSync').hidden = $('reconnect').hidden = $('policyPanel').hidden = true;
+  for (const id of ['policyVersion','policyCards','policyRelay','runtimeSync']) $(id).replaceChildren();
+  upCheck.checked = downCheck.checked = false;
   controlling = startRequested = false;
   $('runtimeControls').hidden = $('telegramLink').hidden = true;
   $('tgState').textContent = '启动时检查登录';
@@ -111,15 +117,15 @@ function formatTime(value) {
 }
 function renderPolicy(p) {
   const panel = $('policyPanel');
-  if (!p || !p.version) { panel.hidden = true; return; }
+  if (!p?.version || !p.upstream || !p.downstream) throw Error('策略数据不完整');
   panel.hidden = false;
-  $('policyVersion').textContent = `规则 ${p.version}`;
+  $('policyVersion').textContent = `配置版本 ${p.version}`;
   const cards = [];
   for (const [key, title] of [['upstream','上游供货'],['downstream','下游采购']]) {
     const item = p[key]; if (!item) continue;
     const card = node('article','policyCard');
     card.append(node('h3','',`${title} · ${p.effective?.[key] ? '已启用' : '已关闭'}`));
-    card.append(node('p','policyMeta',`JEV 分数 > ${(Number(item.threshold) * 100).toFixed(0)}% · 上下文 ${item.contextMessages} 条`));
+    card.append(node('p','policyMeta',`JEV 分数 > ${Number((Number(item.threshold) * 100).toFixed(6))}% · 前后各最多 ${item.contextMessages} 条`));
     card.append(node('strong','', '纳入'));
     const include = node('ul');
     include.replaceChildren(...(item.include || []).map(x => node('li','',x)));
@@ -137,6 +143,7 @@ function renderPolicy(p) {
 
 function renderMonitor(s) {
   const [label, reason, tone] = modes[s.state];
+  $('reconnect').hidden = true;
   const historical = ['unexpected','stopped','offline','stale','unknown'].includes(s.state);
   $('bot').textContent = $('condition').textContent = label;
   if (s.running) startRequested = false;
@@ -150,7 +157,7 @@ function renderMonitor(s) {
   else if (['监听中','由运行器管理'].includes($('tgState').textContent)) $('tgState').textContent = '启动时检查登录';
   $('stopBot').hidden = !s.running || s.state === 'stopping';
   // Preserve a local edit across the monitor's ten-second refresh.
-  if (savedMode === null || chosenMode() === savedMode) {
+  if ((savedMode === null && !chosenMode()) || chosenMode() === savedMode) {
     upCheck.checked = !!s.upstream;
     downCheck.checked = !!s.downstream;
   }
@@ -168,6 +175,7 @@ function renderMonitor(s) {
   if (!s.heartbeat) return;
   $('scope').textContent = historical ? '最后一次运行记录' : '任务概览';
   const count = n => n == null ? '—' : n.toLocaleString('zh-CN');
+  const actual = s.reportedMode || s;
   const enabled = val => val == null ? '未知' : val ? '已启用' : '已关闭';
   function tile(symbol, title, value, name, lines) {
     const el = node('div','metric'), head = node('div','metricTitle',title);
@@ -181,8 +189,8 @@ function renderMonitor(s) {
   }
   $('metrics').replaceChildren(
     tile('inbox','群消息采集',s.groups,'个群',[['监听异常',count(s.failedGroups)],['最近补读消息',count(s.stored)]]),
-    tile('up','上游筛选',s.upPending,'条待处理',[['筛选开关',enabled(s.upstream)],['其中处理失败',count(s.upFailed)],['此前 24 小时复核',count(s.upReviewed)]]),
-    tile('down','下游筛选',s.jevPending,'条待初筛',[['筛选开关',enabled(s.downstream)],['待模型复核',count(s.reviewPending)],['最近一批消息',count(s.batch)]]),
+    tile('up','上游筛选',s.upPending,'条待处理',[['筛选开关',enabled(actual.upstream)],['其中处理失败',count(s.upFailed)],['此前 24 小时复核',count(s.upReviewed)]]),
+    tile('down','下游筛选',s.jevPending,'条待初筛',[['筛选开关',enabled(actual.downstream)],['待模型复核',count(s.reviewPending)],['最近一批消息',count(s.batch)]]),
     tile('chat','运营私聊',s.chatPending,'条待回复',[['私聊入口',enabled(s.operator)],['上批新增下游通知',count(s.leads)]])
   );
   $('alerts').hidden = !s.issues.length;
@@ -195,23 +203,98 @@ function renderMonitor(s) {
     const row = node('div','event',desc);row.append(node('time','',formatTime(when)));return row;
   }));
 }
-async function updateStatus() {
-  const version = epoch;
-  if (!csrf || monitoring === version) return;
-  monitoring = version;
+// 策略是独立的说明面板。旧版服务缺少此路由时，控制和心跳仍要可用。
+async function updatePolicy(force) {
+  if (policyRequest && !force) return;
+  const ticket = policyRequest = {};
   try {
-    const [data, policy] = await Promise.all([api('status'), api('runtime/policy')]);
-    if (version === epoch) { renderMonitor(data); renderPolicy(policy); }
-  } catch (e) {
-    if (version !== epoch) return;
-    $('bot').textContent = $('condition').textContent = '状态不可用';
-    $('monitor').dataset.tone = $('bot').dataset.tone = 'warn';
-    updatePet('error'); $('groups').textContent = '群数未知'; $('pet').title = '状态不可用';
-    $('activity').textContent = '无法连接状态服务，稍后自动重试。';
-    $('heartbeat').textContent = $('checked').textContent = '';
-    $('readings').hidden = $('runtimeControls').hidden = $('telegramLink').hidden = true;
-  } finally { if (monitoring === version) monitoring = null; }
+    const policy = await api('runtime/policy');
+    if (ticket === policyRequest) renderPolicy(policy);
+  } catch {
+    if (ticket !== policyRequest) return;
+    $('policyPanel').hidden = false;
+    $('policyVersion').textContent = '说明暂不可用';
+    $('policyCards').replaceChildren();
+    $('policyRelay').textContent = '未能读取筛选策略，稍后自动重试。';
+  } finally { if (ticket === policyRequest) policyRequest = null; }
 }
+function renderSync(s) {
+  const actual = s.reportedMode;
+  const fresh = s.running && s.heartbeat && !['stale','unknown','stopping'].includes(s.state);
+  const reported = fresh && typeof actual?.upstream === 'boolean' && typeof actual?.downstream === 'boolean'
+    ? directionMode(actual.upstream, actual.downstream) : null;
+  let message = reported === null ? (s.running ? '等待机器人回报筛选方向' : '机器人已离线') :
+    `机器人回报：${modeNames[reported] || '上下游均已关闭'}`;
+  if (s.state === 'stopping') message = '正在等待机器人结束当前任务';
+  const pending = awaitingControl;
+  if (pending) {
+    const confirmed = pending.action === 'stop' ? !s.running : pending.mode === savedMode &&
+      ((pending.action === 'mode' && !s.running) || (reported === pending.mode && s.heartbeat >= pending.after));
+    if (confirmed) {
+      awaitingControl = null;
+      if (pending.action === 'stop') message = '已确认机器人停止';
+      else if (!s.running) message = '方向已保存，下次启动时使用';
+      else message = `机器人已确认：${modeNames[reported]}`;
+    } else if (Date.now() >= pending.deadline) {
+      message = '暂未收到操作确认，请核对运行状态 · ' + message;
+    } else {
+      message = ({start:'启动请求已发送',mode:'方向已保存',stop:'停止请求已发送'})[pending.action] + '，等待机器人确认';
+    }
+  } else if (reported !== null && reported !== savedMode) {
+    message += ` · 已保存：${modeNames[savedMode] || '均关闭'}，等待同步`;
+  }
+  if (s.running && !s.policyVersion) message += ' · 运行版本未回报';
+  if (s.running && s.policyVersion) message += ` · 运行版本 ${s.policyVersion}`;
+  $('runtimeSync').hidden = false;
+  $('runtimeSync').dataset.warn = String(!!awaitingControl || (reported !== null && reported !== savedMode));
+  $('runtimeSync').textContent = message;
+}
+function releaseStartLock() {
+  if (startRequested && awaitingControl && Date.now() >= awaitingControl.deadline) {
+    startRequested = false;
+    $('startBot').textContent = '启动机器人';
+    updateDirections();
+  }
+}
+async function updateStatus(force = false) {
+  if (!csrf || (monitoring && !force)) return;
+  clearTimeout(syncTimer);
+  const ticket = monitoring = {};
+  releaseStartLock();
+  if (!$('monitor').hidden && (!awaitingControl || force || Date.now() >= awaitingControl.deadline)) updatePolicy(force);
+  try {
+    const data = await api('status');
+    if (ticket !== monitoring) return;
+    releaseStartLock();
+    renderMonitor(data);
+    renderSync(data);
+    lastStatus = data;
+  } catch {
+    if (ticket !== monitoring) return;
+    $('bot').textContent = $('condition').textContent = '状态连接中断';
+    $('monitor').dataset.tone = $('bot').dataset.tone = 'warn';
+    updatePet('error'); $('pet').title = '状态连接中断';
+    $('activity').textContent = lastStatus ? '下方是上次记录，当前运行状态待核实。' : '正在自动重试，暂时无法确认机器人是否运行。';
+    $('groups').textContent = lastStatus?.groups == null ? '群数未知' : `上次 ${lastStatus.groups} 个群`;
+    $('scope').textContent = '上次记录 · 暂未同步';
+    $('runtimeSync').hidden = true;
+    $('reconnect').hidden = false;
+    releaseStartLock();
+    if (!lastStatus && role === 'admin') {
+      // 首次读取失败时不猜测运行方向。启停接口会独立检查进程锁。
+      $('runtimeControls').hidden = $('startBot').hidden = $('stopBot').hidden = false;
+      $('telegramLink').hidden = false;
+      $('tgLogin').hidden = false;
+      updateDirections();
+    }
+  } finally {
+    if (ticket === monitoring) {
+      monitoring = null;
+      if (awaitingControl && Date.now() < awaitingControl.deadline) syncTimer = setTimeout(() => updateStatus(), 2000);
+    }
+  }
+}
+$('reconnect').onclick = () => updateStatus(true);
 setInterval(() => { if (!document.hidden) updateStatus(); }, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) updateStatus(); });
 const lanes = [...$('lanes').children], tabs = [...$('states').children];
@@ -256,7 +339,7 @@ function selectView(status) {
 }
 function view(status) {
   location.hash = status ? 'status' : 'contacts'; selectView(status);
-  if (status) updateStatus();
+  if (status) updateStatus(true);
 }
 $('statusTab').onclick = $('pet').onclick = $('bot').onclick = () => view(true);
 function confirmAction(title, heading, description, note, actionLabel) {
@@ -353,8 +436,7 @@ $('tgLogin').onclick = () => telegramLogin();
 async function controlRuntime(action, confirmedMode) {
   const version = epoch, mode = action === 'stop' ? undefined : confirmedMode || chosenMode();
   if (role !== 'admin' || controlling || mode === '') return;
-  const names = {both:'上下游同时筛选',upstream:'只找上游',downstream:'只找下游'};
-  if (action === 'start' && !confirmedMode && !await confirmAction('启动机器人',`启动并${names[mode]}吗？`,
+  if (action === 'start' && !confirmedMode && !await confirmAction('启动机器人',`启动并${modeNames[mode]}吗？`,
       '机器人会持续监听已配置的群聊；你可以随时停止或切换筛选方向。',
       '机器人只会向指定运营账号汇报，不会主动私聊群成员。','启动机器人')) return;
   if (action === 'stop' && !await confirmAction('停止机器人','要停止群消息监听和筛选吗？',
@@ -373,13 +455,13 @@ async function controlRuntime(action, confirmedMode) {
       return;
     }
     if (mode) savedMode = mode;
+    awaitingControl = {action, mode, after:(lastStatus?.heartbeat || 0) + 1, deadline:Date.now() + 60000};
     toast(result.message || '控制请求已完成');
     if (action === 'start') {
       $('tgState').textContent = '已登录';
       startRequested = true; $('startBot').textContent = '正在启动…';
-      setTimeout(() => { if (version === epoch && startRequested) { startRequested = false; updateStatus(); } }, 60000);
     }
-    updateStatus();
+    updateStatus(true);
   } catch (error) {
     if (version === epoch) {
       if (action === 'start') $('tgState').textContent = '启动未完成';
@@ -393,7 +475,12 @@ $('startBot').onclick = () => controlRuntime('start');
 $('stopBot').onclick = () => controlRuntime('stop');
 $('applyMode').onclick = () => controlRuntime('mode');
 $('contactsTab').onclick = () => { view(false); $('desk').classList.remove('reading'); };
-window.onhashchange = () => selectView(location.hash === '#status');
+window.onhashchange = () => {
+  const status = location.hash === '#status';
+  const entering = status && $('monitor').hidden;
+  selectView(status);
+  if (entering) updateStatus(true);
+};
 $('min').onclick = () => { $('desk').hidden = true; $('restore').hidden = false; };
 $('restore').onclick = () => selectView(location.hash === '#status');
 $('max').onclick = () => {

@@ -84,6 +84,31 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#policyCards')).to_contain_text('上游供货 · 已启用')
             expect(page.locator('#policyCards ul').first).to_contain_text('CCmax')
             expect(page.locator('#policyCards ul').first).not_to_contain_text('[object HTMLLIElement]')
+            for code in (404, 500):
+                page.route('**/api/runtime/policy', lambda route: route.fulfill(status=code, json={}))
+                page.evaluate('updateStatus(true)')
+                expect(page.locator('#policyVersion')).to_have_text('说明暂不可用')
+                expect(page.locator('#startBot')).to_be_enabled()
+                expect(page.locator('#tgLogin')).to_be_enabled()
+                expect(page.locator('#metrics')).to_be_visible()
+                page.unroute('**/api/runtime/policy')
+                page.evaluate('updateStatus(true)')
+                expect(page.locator('#policyVersion')).to_contain_text('ccmax-evidence-v2')
+            page.route('**/api/status', lambda route: route.fulfill(status=503, json={}))
+            page.evaluate('updateStatus(true)')
+            expect(page.locator('#condition')).to_have_text('状态连接中断')
+            expect(page.locator('#scope')).to_contain_text('上次记录')
+            expect(page.locator('#runtimeControls')).to_be_visible()
+            page.evaluate('resetMonitor(); updateStatus(true)')
+            expect(page.locator('#condition')).to_have_text('状态连接中断')
+            expect(page.locator('#stopBot')).to_be_enabled()
+            expect(page.locator('#startBot')).to_be_disabled()
+            page.locator('#findUpstream').check()
+            expect(page.locator('#startBot')).to_be_enabled()
+            page.unroute('**/api/status')
+            page.click('#reconnect')
+            expect(page.locator('#reconnect')).to_be_hidden()
+            expect(page.locator('#condition')).to_have_text('已按指令停止')
             page.click('#contactsTab')
             page.locator('#identityToggle').click()
             page.locator('[data-identity=username]').click()
@@ -250,11 +275,15 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#tgState')).to_have_text('已登录')
             self.assertEqual(controls, [])
 
+            acknowledged = False
+
             def mock_status(route):
                 response = route.fetch()
                 status = response.json()
                 if running:
                     status.update(running=True, state='healthy')
+                    if acknowledged:
+                        status.update(reportedMode={'upstream':True, 'downstream':False}, heartbeat=status['heartbeat']+5)
                 route.fulfill(response=response, json=status)
 
             def mock_control(route):
@@ -326,6 +355,9 @@ class BrowserTests(unittest.TestCase):
                 self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
                 self.assertTrue(page.eval_on_selector('#runtimeControls', 'el => el.scrollWidth <= el.clientWidth + 2'))
             expect(page.locator('#condition')).to_have_text('运行正常')
+            expect(page.locator('#runtimeSync')).to_contain_text('等待机器人确认')
+            acknowledged = True
+            expect(page.locator('#runtimeSync')).to_contain_text('机器人已确认：只找上游')
             up.uncheck()
             expect(page.locator('#applyMode')).to_be_disabled()
             page.click('#stopBot')

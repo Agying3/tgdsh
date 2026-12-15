@@ -898,6 +898,10 @@ dialog::backdrop {
   content: ''; width: 10px; height: 10px; border: 1px solid var(--edge);
   background: var(--signal,var(--scroll)); box-shadow: inset 2px 2px var(--shine);
 }
+#reconnect { margin-top: 8px; padding: 5px 12px; background: var(--lilac); border: 1px solid var(--edge); box-shadow: var(--raised); }
+#runtimeSync { padding: 9px 16px; border-top: 1px dashed var(--scroll); background: var(--wash); font-size: 13px; line-height: 1.6; }
+#runtimeSync[data-warn=true] { background: var(--blush); }
+.policyReview, #policyRelay { overflow-wrap: anywhere; }
 #activity { margin: 5px 0 3px; }
 .telegramLink {
   min-width: 255px; padding: 14px; justify-content: space-between; gap: 16px;

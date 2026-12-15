@@ -44,6 +44,12 @@ def clean(value, limit=500):
     return ' '.join(redact(value).split())[:limit]
 
 
+def model_label(value):
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}', value) and redact(value) == value:
+        return value
+    return '未提供'
+
+
 def body(value, limit=16384):
     text = redact(value)
     return text if len(text) <= limit else text[:limit] + '\n…（仅展示前 %d 字）' % limit
@@ -474,35 +480,34 @@ class Panel:
                     context_messages = self.directory.config.context
                 mode = operator_runtime_control.current_mode(self.directory.config, {'upstream': True, 'downstream': True})
                 return send(200, {
-                    'version': 'ccmax-evidence-v2',
+                    'version': runtime.POLICY_VERSION,
                     'effective': {'upstream': bool(mode.get('upstream')), 'downstream': bool(mode.get('downstream'))},
                     'upstream': {
-                        'threshold': threshold, 'contextMessages': context_messages,
+                        'threshold': threshold, 'contextMessages': 20,
                         'include': ['原文同时出现 CCmax/Claude/兼容 Claude API 产品信号', '同时出现中转、号池、供货、现签、转售或代理等服务信号', '明确供货关系或关系不清但证据足够'],
                         'exclude': ['仅 AWS/AWSB、AZ、GPT/Gemini、普通官 Key、成品账号或泛称 API', '缺少可核对原话证据', '疑似代发账号（管理员可核查恢复）'],
-                        'review': 'JEV purchase_intent_score > 0.50 后由配置模型复核；只接受候选原文中的逐字证据'
+                        'review': f'JEV upstream_intent_score > {threshold} 后由模型复核，明确供货须有候选原话佐证。'
                     },
                     'downstream': {
-                        'threshold': threshold, 'contextMessages': context_messages,
+                        'threshold': threshold, 'contextMessages': min(20, context_messages),
                         'include': ['采购 CCmax/兼容 Claude API 的明确或隐含意向', '保留可核对原话和群上下文'],
                         'exclude': ['卖家广告、无关模型或明确不接受中转'],
-                        'review': 'JEV purchase_intent_score > 0.50 后由配置模型复核'
+                        'review': f'JEV purchase_intent_score > {threshold} 后由模型复核。'
                     },
                     'relay': '综合长文案、对接方、渠道和昵称变体；证据不足标为疑似代发并从正常上游名单隐藏',
-                    'models': {'jev': str(settings.get('jev_model') or 'jev-latest'), 'review': str(settings.get('model_review_model') or settings.get('model_review_target_profile') or '配置的复核模型')}
+                    'models': {'jev': model_label(settings.get('jev_model')),
+                               'review': model_label(settings.get('model_review_model'))}
                 })
             if path == '/api/status' and method == 'GET':
-                with self.directory.lock:
-                    result = operator_monitor.snapshot(self.directory.config)
-                    try:
-                        result['analysis_pipelines'] = operator_runtime_control.current_mode(
-                            self.directory.config, {'upstream': result.get('upstream'),
-                                                    'downstream': result.get('downstream')})
-                        result['upstream'] = result['analysis_pipelines']['upstream']
-                        result['downstream'] = result['analysis_pipelines']['downstream']
-                    except (OSError, sqlite3.Error):
-                        pass
-                    return send(200, result)
+                # @ADR-0007 名单读写锁不阻塞独立心跳。保存的方向和机器人回报分别展示。
+                result = operator_monitor.snapshot(self.directory.config)
+                try:
+                    desired = operator_runtime_control.current_mode(self.directory.config, {
+                        key: result[key] if result[key] is not None else True for key in ('upstream', 'downstream')})
+                    result.update(desired, analysis_pipelines=desired)
+                except (OSError, sqlite3.Error):
+                    pass
+                return send(200, result)
             if path == '/api/runtime/start' and method == 'POST':
                 if user['role'] != 'admin':
                     return send(403)
@@ -537,7 +542,7 @@ class Panel:
                         code, result = operator_runtime_control.stop(self.directory.config)
                     elif action == 'mode':
                         lanes = operator_runtime_control.set_mode(self.directory.config, mode)
-                        code, result = 200, {'mode': mode, 'analysis_pipelines': lanes, 'message': '筛选方向已即时更新。'}
+                        code, result = 200, {'mode': mode, 'analysis_pipelines': lanes, 'message': '筛选方向已保存。'}
                     else:
                         code, result = self.telegram.start(operator_runtime_control.start, mode=mode or 'both')
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

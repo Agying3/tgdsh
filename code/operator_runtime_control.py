@@ -29,10 +29,14 @@ def _runtime_environment(settings, product_data):
         try:
             import winreg
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-                for index in range(winreg.QueryInfoKey(key)[1]):
-                    name, value, _kind = winreg.EnumValue(key, index)
-                    if name in names and name not in env and isinstance(value, str):
-                        env[name] = winreg.ExpandEnvironmentStrings(value)
+                for name in names:
+                    # 网页守护进程可能早于密钥更新。每次启动重新读取用户配置。
+                    try:
+                        value, kind = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        continue
+                    if isinstance(value, str) and value.strip():
+                        env[name] = winreg.ExpandEnvironmentStrings(value) if kind == winreg.REG_EXPAND_SZ else value
         except OSError:
             pass
     return env
@@ -104,7 +108,7 @@ def start(config, *, mode=None, popen=subprocess.Popen, wait=time.sleep):
     if mode is not None:
         set_mode(config, mode)
     if operator_monitor.snapshot(config).get("running"):
-        return 200, {"started": False, "message": "机器人已经在运行，筛选方向已即时更新。"}
+        return 200, {"started": False, "message": "机器人已经在运行，筛选方向已保存。"}
     if not config.groups.is_file() or not _RUNTIME.is_file():
         raise RuntimeError("机器人运行配置不完整")
 
