@@ -1,6 +1,8 @@
 import json
 import io
 import subprocess
+import sys
+from unittest.mock import patch
 import tempfile
 import threading
 import unittest
@@ -90,6 +92,29 @@ class GotdCollectorTests(unittest.TestCase):
             store = TelegramStore(db)
             self.assertEqual(store.group_cursor("-1"), 1)
             store.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows console behavior")
+    def test_background_reads_and_watch_have_no_console_window(self):
+        probe = [sys.executable, "-c", "import ctypes,json; print(json.dumps(dict("
+                 "window=bool(ctypes.windll.kernel32.GetConsoleWindow()))))"]
+        client = TgCliProcess()
+        with patch("gotd_collector.build_argv", return_value=probe):
+            self.assertEqual(client.read("chats"), [{"window": False}])
+            with client.open_watch() as stream:
+                stdout, _ = stream.communicate(timeout=5)
+                self.assertEqual(stream.returncode, 0)
+                self.assertEqual(json.loads(stdout), {"window": False})
+
+    def test_watch_failure_does_not_log_command_or_message(self):
+        from gotd_collector import GotdWatchService
+        client = TgCliProcess()
+        watcher = GotdWatchService(client, {("channel", "1"): GroupSpec("g")}, None)
+        watcher.on_status = lambda *_: watcher.stop_event.set()
+        with patch.object(client, "open_watch", side_effect=OSError("private data")), \
+             self.assertLogs("gotd_collector", level="WARNING") as logs:
+            watcher._run()
+        self.assertIn("OSError", logs.output[0])
+        self.assertNotIn("private data", str(logs.output))
 
     def test_watch_uses_read_only_array(self):
         calls = []

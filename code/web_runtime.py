@@ -364,7 +364,7 @@ def read_telegram_folders(config) -> list[dict]:
     """Read visible chat-list folders from the signed-in Telegram Web session."""
     bridge = Path(__file__).with_name("telegram_folder_bridge.mjs")
     result = subprocess.run(["node", str(bridge)], capture_output=True, encoding="utf-8",
-                            check=True, shell=False, timeout=20)
+                            check=True, shell=False, timeout=20, creationflags=gotd_collector.BACKGROUND_FLAGS)
     folders = json.loads(result.stdout).get("folders")
     if not isinstance(folders, list):
         raise RuntimeError("Telegram folder bridge returned invalid data")
@@ -1114,7 +1114,8 @@ class WebRuntime:
             context["runtime_status"] = {"read_error": type(exc).__name__}
         try:
             result = subprocess.run(["git", "status", "--short", "--branch"], cwd=Path(__file__).resolve().parent.parent,
-                                    capture_output=True, text=True, timeout=3, check=False, shell=False)
+                                    capture_output=True, text=True, timeout=3, check=False, shell=False,
+                                    creationflags=gotd_collector.BACKGROUND_FLAGS)
             context["project_git_status"] = result.stdout[:1500]
         except (OSError, subprocess.TimeoutExpired):
             context["project_git_status"] = "本地版本状态暂不可读"
@@ -1184,7 +1185,8 @@ class WebRuntime:
         for label, argv in requested:
             try:
                 proc = subprocess.run(argv, cwd=root, capture_output=True, text=True,
-                                      timeout=5, check=False, shell=False)
+                                      timeout=5, check=False, shell=False,
+                                      creationflags=gotd_collector.BACKGROUND_FLAGS)
                 output = (proc.stdout + proc.stderr).strip()
                 results.append({"command": label, "exit_code": proc.returncode,
                                 "output": output[:2000]})
@@ -1710,7 +1712,8 @@ class WebRuntime:
                      f"id:{commands.ALLOWED_PEER}", "--", payload))
         with self.telegram_access():
             result = self.gotd.process.runner(argv, capture_output=True, encoding="utf-8",
-                                              check=True, shell=False, timeout=30)
+                                              check=True, shell=False, timeout=30,
+                                              creationflags=gotd_collector.BACKGROUND_FLAGS)
         rows = gotd_collector.parse_jsonl(getattr(result, "stdout", ""))
         for row in rows:
             for key in ("message_id", "id"):

@@ -8,6 +8,7 @@ business code never receives arbitrary CLI output or commands.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import threading
 import time
@@ -20,6 +21,10 @@ from telegram_store import TelegramStore
 
 READ_OPERATIONS = frozenset(("folders", "chats", "history", "watch"))
 DEFAULT_LIMIT = 200
+# pythonw has no console to inherit. Redirecting pipes alone still lets Windows
+# flash a new console for every history fetch, notification or watch restart.
+BACKGROUND_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_LOG = logging.getLogger(__name__)
 
 
 class TgCliProtocolError(RuntimeError):
@@ -173,7 +178,8 @@ class TgCliProcess:
             raise ValueError("watch is a live stream; use open_watch() or watch_service()")
         argv = build_argv(self.executable, operation, peer=peer, limit=limit, prefix=self.prefix)
         try:
-            completed = self.runner(argv, capture_output=True, encoding="utf-8", check=True, shell=False, timeout=30)
+            completed = self.runner(argv, capture_output=True, encoding="utf-8", check=True,
+                                    shell=False, timeout=30, creationflags=BACKGROUND_FLAGS)
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or "").casefold()
             if "auth_key_duplicated" in stderr or "not authorized" in stderr:
@@ -196,7 +202,8 @@ class TgCliProcess:
     def open_watch(self, peer: str | None = None):
         argv = build_argv(self.executable, "watch", peer=peer, prefix=self.prefix)
         return self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          text=True, encoding="utf-8", errors="replace", bufsize=1, shell=False)
+                          text=True, encoding="utf-8", errors="replace", bufsize=1, shell=False,
+                          creationflags=BACKGROUND_FLAGS)
 
 
 class GotdCollector:
@@ -386,11 +393,14 @@ class GotdWatchService:
                     seen = self._read_events(proc)
                     code = proc.wait()
                     if not self.stop_event.is_set() and self.interrupted is not proc:
+                        _LOG.warning("Telegram watch exited unexpectedly (exit=%d)", code)
                         self._status("disconnected", f"exit_{code}")
                     if seen or self.interrupted is proc or time.monotonic() - started > 10:
                         delay = self.reconnect_delay
                 except Exception as exc:
-                    if not self.stop_event.is_set():
+                    if not self.stop_event.is_set() and (proc is None or self.interrupted is not proc):
+                        # Exception text can contain the full CLI arguments or message data.
+                        _LOG.warning("Telegram watch unavailable (%s)", type(exc).__name__)
                         self._status("unavailable", type(exc).__name__)
                 finally:
                     if proc is not None:

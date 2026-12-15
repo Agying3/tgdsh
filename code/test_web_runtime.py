@@ -342,6 +342,7 @@ class WebRuntimeTests(unittest.TestCase):
                     return [{"peer": {"type": "user", "id": int(commands.ALLOWED_PEER), "username": commands.ALLOWED_USERNAME}}]
                 return list(self.history)
             def runner(self, argv, **kwargs):
+                self.send_flags = kwargs.get("creationflags")
                 self.calls.append(("send", argv))
                 return type("Result", (), {"stdout": '{"id":99}\n'})()
         fake = FakeProcess()
@@ -374,6 +375,7 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(len(send_calls), 1)
         self.assertTrue(all(argv[argv.index("--peer") + 1] == f"id:{commands.ALLOWED_PEER}" for argv in send_calls))
         self.assertIn("--nowebpage", send_calls[0])
+        self.assertEqual(fake.send_flags, getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
         fake.history.append({"id": 13, "out": False, "text": "你要筛选复查呀…"})
         self.assertEqual(runtime.poll_operator()["results"][0]["intent"], "filter_review")
