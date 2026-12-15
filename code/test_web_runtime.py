@@ -828,7 +828,7 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.assess_health(state)["state"], "healthy")
 
     def test_upstream_and_downstream_analyze_same_batch_independently(self):
-        message = item(501)
+        message = dict(item(501), text="采购 CCMax 中转，也能对接现签供货渠道")
         runtime = self.runtime([message])
         runtime.adapter.review_upstream = lambda candidate: {
             "decision": "pending", "relation": "unclear", "reason": "渠道关系待确认",
@@ -866,7 +866,7 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(result["status"]["failed"], 1)
 
     def test_upstream_retry_without_new_messages_and_operator_progress(self):
-        runtime = self.runtime([item(513)])
+        runtime = self.runtime([dict(item(513), text="CCMax 现签渠道可对接")])
         runtime.scan(process=False)
         with patch.object(wr.jev_classify, "classify_upstream", return_value=0.9):
             self.assertEqual(runtime.process_upstream_batch()["failed"], 1)

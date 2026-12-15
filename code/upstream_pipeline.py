@@ -117,6 +117,10 @@ def _score(result):
     return score
 
 
+class OutOfScopeEvidence(ValueError):
+    """A valid quotation about an unrelated product cannot improve on retry."""
+
+
 def _validate(verdict, item):
     if not isinstance(verdict, dict):
         raise ValueError("upstream verdict must be an object")
@@ -135,7 +139,7 @@ def _validate(verdict, item):
     if not any(evidence in source for source in sources):
         raise ValueError("upstream evidence is not a literal group excerpt")
     if decision != "not_supplier" and item.get("group_peer") != "__operator__" and not ccmax_related_text("\n".join(sources)):
-        raise ValueError("upstream evidence is not CCmax-related")
+        raise OutOfScopeEvidence("upstream evidence is not CCmax-related")
     details = verdict.get("details") or {}
     if not isinstance(details, dict):
         raise ValueError("upstream details must be an object")
@@ -476,7 +480,12 @@ class UpstreamPipeline:
                         with closing(sqlite3.connect(self.db_path, timeout=10)) as reader:
                             before, after = adjacent_messages(reader, item["group_peer"], item["message_id"])
                         item.update(context_before=sanitize_record(before), context_after=sanitize_record(after))
-                    verdict = _validate(review(item), item)
+                    answer = review(item)
+                    try:
+                        verdict = _validate(answer, item)
+                    except OutOfScopeEvidence:
+                        # 不相关的有效原话结束本次筛选，不生成档案。网络故障和缺失证据仍可重试。
+                        return item, score, None, ""
                 return item, score, verdict, ""
             except Exception as exc:
                 return item, score, None, strip_credentials(f"{type(exc).__name__}: {exc}")[:500]

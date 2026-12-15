@@ -91,6 +91,17 @@ class UpstreamPipelineTests(unittest.TestCase):
         finally:
             box.close()
 
+    def test_unrelated_literal_evidence_is_filtered_without_permanent_retries(self):
+        pipeline = UpstreamPipeline(self.db_path, self.outbox_path)
+        self.addCleanup(pipeline.close)
+        item = dict(group_peer='other', message_id='10', sender_peer='42', text='提供 AWS 官 Key')
+        result = pipeline.process_batch([item], classify=lambda _: .9, review=lambda m: {
+            'decision':'supplier', 'relation':'direct', 'reason':'供货', 'evidence':m['text']})
+        self.assertEqual(result['status']['screened'], 1)
+        self.assertEqual(result['status']['pending'], 0)
+        self.assertEqual(result['status']['profiles'], 0)
+        self.assertEqual(result['queued'], 0)
+
     def test_independent_group_filter_and_unknown_sender_dedupe(self):
         pipeline = UpstreamPipeline(self.db_path, self.outbox_path, allowed_groups={"@RESGROUP"})
         try:
