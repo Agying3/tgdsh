@@ -9,6 +9,26 @@ tgdsh 用一个 Telegram 普通账号读取指定群，帮你找两类 CCmax 中
 <p align="center">线索收件箱 · 左侧为电脑版，右侧为手机版。所有截图均使用演示数据，点击可查看原图。</p>
 
 <details>
+<summary>午夜紫 · 深色模式下查看名单和线索原话</summary>
+
+<p align="center">
+  <a href="docs/screenshots/inbox-night-desktop.png"><img src="docs/screenshots/inbox-night-desktop.png" width="72%" alt="午夜紫电脑版收件箱，左侧是未联系名单，右侧是所选线索的原话"></a>
+  <a href="docs/screenshots/inbox-night-mobile.png"><img src="docs/screenshots/inbox-night-mobile.png" width="25.76%" alt="午夜紫手机版线索详情，可切换下一位或标为已联系"></a>
+</p>
+
+</details>
+
+<details>
+<summary>机器人控制台 · 同时找上下游，查看心跳、队列和最近活动</summary>
+
+<p align="center">
+  <a href="docs/screenshots/status-desktop.png"><img src="docs/screenshots/status-desktop.png" width="72%" alt="运行中的电脑版控制台，展示监听群数、上下游队列及运营私聊积压"></a>
+  <a href="docs/screenshots/status-mobile.png"><img src="docs/screenshots/status-mobile.png" width="25.76%" alt="运行中的手机版控制台，可切换筛选方向或停止机器人"></a>
+</p>
+
+</details>
+
+<details>
 <summary>来源群聊 · 按群查看未联系人数</summary>
 
 <p align="center">
@@ -58,16 +78,6 @@ tgdsh 用一个 Telegram 普通账号读取指定群，帮你找两类 CCmax 中
 
 </details>
 
-<details>
-<summary>助手运行状态 · 检查心跳和筛选队列</summary>
-
-<p align="center">
-  <a href="docs/screenshots/status-desktop.png"><img src="docs/screenshots/status-desktop.png" width="72%" alt="电脑版群消息采集、上下游筛选和运营私聊的任务概览"></a>
-  <a href="docs/screenshots/status-mobile.png"><img src="docs/screenshots/status-mobile.png" width="25.76%" alt="手机版查看最近心跳和待处理消息数"></a>
-</p>
-
-</details>
-
 ## 网页联系名单
 
 在已运行过机器人的电脑上，从仓库根目录启动独立工作台。只启动网页时，机器人可以保持停止。
@@ -83,18 +93,44 @@ python code/operator_web.py
 python code/operator_auth.py --init "$env:LOCALAPPDATA\DSHTargetBot\web-panel\users.json"
 ```
 
-`root` 和 `admin` 是管理员，`i` 是只读账号。登录时需同时输入用户名和密码。管理员可标记联系状态、调整通知方式并查看访问记录；只读账号可以浏览线索和通知，但不能执行这些操作。通知已读状态分别按账号保存，管理员在通知中心能看到另一位管理员是否已读；管理员访问线索详情和群聊上下文也会记下账号与时间。若使用 `DSHTARGETBOT_HOME` 或 `--data` 指向自定义数据目录，请把 `users.json` 放到对应数据根目录的 `web-panel` 下。按 Ctrl+C 关闭前台启动的网页，重启网页后需要重新登录。
+`root` 和 `admin` 是管理员，`i` 是只读账号。登录时选择账号卡片并输入密码。管理员可标记联系状态、调整通知方式并查看访问记录；只读账号可以浏览线索和通知，能看到昵称，目标用户名、来源群名和 Telegram 跳转链接会隐藏。通知已读状态分别按账号保存，管理员在通知中心能看到另一位管理员是否已读；管理员访问线索详情和群聊上下文也会记下账号与时间。若使用 `DSHTARGETBOT_HOME` 或 `--data` 指向自定义数据目录，请把 `users.json` 放到对应数据根目录的 `web-panel` 下。按 Ctrl+C 关闭前台启动的网页，重启网页后需要重新登录。
 
 - 收件箱默认显示未联系的人。可筛选有 Telegram 用户名或仅有昵称的目标，按上游、下游筛选，或搜昵称、账号和群名。名单提供多选和批量标记/恢复已联系；通知中心也支持多选标为已读，且已读回执按登录账号保存。「群聊」列出当前联系状态下有线索的来源群。同一账号在总数里只计一次。
 - 已知代发号“港澳台-盗刷官key”“亿鸿发”“芒星广告代发”及符号/编号变体会从名单隐藏，不会合并不同账号或删除证据；页面会显示隐藏数量，代发源头识别暂不包含在本阶段。
-- 选中一人，点账号或群名即可复制。可查看原话全文、切换来源、打开 Telegram 原消息，或查看本地留存的同群前后各最多 20 条消息。手机点「返回名单」切回列表。
+- 管理员选中一人，点账号或群名即可复制。可查看原话全文、切换来源、打开 Telegram 原消息，或查看本地留存的同群前后各最多 20 条消息。手机点「返回名单」切回列表。
 - 点「标为已联系」自动切到下一位。可以立即撤销，或在「已联系」中恢复。网页与 Telegram `#list` 共用联系记录。名单每 30 秒同步一次，工具栏可手动刷新。
-- 点「助手」、像素猫或底栏状态打开[运行状态](http://127.0.0.1:8765/#status)，查看当前任务、心跳、群监听、上下游队列和私聊积压。页面可见时每 10 秒检查一次。进程仍在但心跳超过 15 分钟未更新会提示疑似卡住。停机后展示上次运行记录，打开网页不会启动机器人。
-- **启动机器人**：管理员在「助手」中勾选「找上游」「找下游」或两项全选，点「启动机器人」并确认。若 Telegram 未登录，网页会显示二维码。手机 Telegram 打开「设置 → 设备 → 连接桌面设备」扫码，核验通过后自动按已选方向启动。以面板运行状态和心跳判断是否正常监听。
-- **仅登录**：停止期间点「扫码登录」，已有登录时直接核验，不启动机器人。二维码自动更新，登录窗口有效期 2 分钟，超时可重新获取。关窗取消本次等待；如果账号要求两步验证，请在运行机器人那台电脑上完成登录。只读账号不能扫码或启停。
-- **运行中**：改勾选后点「应用方向」即可热切换；点「停止机器人」并确认，等待当前任务收尾。
-- 「设置」可切换午夜紫主题或只显示昵称。窗口最小化保留登录，关闭按钮会退出登录。
+- 在「设置」中开启「午夜紫深色模式」，或让名单只显示昵称。最小化窗口会保留登录，关闭窗口会退出登录。
 - 网页只监听本机。公网使用需要另配 HTTPS 入口，见 [网页部署说明](docs/decisions/0007-operator-web-panel.md)。
+
+### 机器人控制台
+
+点「助手」、像素猫或底栏状态，打开[机器人控制台](http://127.0.0.1:8765/#status)。打开网页不会自动启动机器人。**只有管理员可以操作以下控件。**
+
+<p align="center">
+  <a href="docs/screenshots/status-night-desktop.png"><img src="docs/screenshots/status-night-desktop.png" width="72%" alt="午夜紫电脑版控制台，机器人已停止，已勾选只找上游，下方展示上次运行记录"></a>
+  <a href="docs/screenshots/status-night-mobile.png"><img src="docs/screenshots/status-night-mobile.png" width="25.76%" alt="午夜紫手机版控制台，扫码登录和启动机器人是两个独立入口"></a>
+</p>
+
+| 想做什么 | 操作和结果 |
+| --- | --- |
+| 只登录 Telegram | 停机时点「扫码登录」。已有登录会先核验，成功后仍保持停机。 |
+| 开始找线索 | 勾选「找上游」「找下游」或两项全选，点「启动机器人」并确认。若需要登录，扫码通过后会按刚才确认的方向继续启动。 |
+| 切换筛选方向 | 例如只想找供货方，保留「找上游」、取消「找下游」，再点「应用方向」。运行中无需重启；停机时也可提前保存。面板自动刷新会保留尚未应用的勾选。 |
+| 停止监听 | 点「停止机器人」并确认。当前任务收尾后退出，网页仍可查名单和上次运行记录。 |
+
+<details>
+<summary>Telegram 扫码步骤与弹窗预览 · 午夜紫（演示图案，不能用于登录）</summary>
+
+在手机 Telegram 打开「设置 → 设备 → 连接桌面设备」，扫描控制台弹窗中的二维码。登录窗口有效期为 2 分钟，期间二维码会自动刷新。关窗即取消等待，超时可点「重新获取」。如果账号要求两步验证，请在运行机器人的电脑上完成登录。
+
+<p align="center">
+  <a href="docs/screenshots/telegram-demo-night-desktop.png"><img src="docs/screenshots/telegram-demo-night-desktop.png" width="72%" alt="电脑版 Telegram 扫码弹窗，显示剩余时间及仅登录提示，图案为模拟数据"></a>
+  <a href="docs/screenshots/telegram-demo-night-mobile.png"><img src="docs/screenshots/telegram-demo-night-mobile.png" width="25.76%" alt="手机版 Telegram 登录弹窗，展示扫码路径和取消按钮，图案为模拟数据"></a>
+</p>
+
+</details>
+
+**怎么确认正在找线索？** 「已登录」只表示 Telegram 账号可用。启动后看「运行正常」、最近心跳和「群消息采集」，再看上下游待处理数量和最近活动。页面可见时每 10 秒刷新一次。进程仍在但心跳超过 15 分钟未更新时，面板会提示疑似卡住。停机后显示的是「最后一次运行记录」。
 
 ### 工作台工具
 
