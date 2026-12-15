@@ -109,6 +109,32 @@ function resetMonitor() {
 function formatTime(value) {
   return value ? new Date(value * 1000).toLocaleString('zh-CN', {hour12:false}) : '暂无记录';
 }
+function renderPolicy(p) {
+  const panel = $('policyPanel');
+  if (!p || !p.version) { panel.hidden = true; return; }
+  panel.hidden = false;
+  $('policyVersion').textContent = `规则 ${p.version}`;
+  const cards = [];
+  for (const [key, title] of [['upstream','上游供货'],['downstream','下游采购']]) {
+    const item = p[key]; if (!item) continue;
+    const card = node('article','policyCard');
+    card.append(node('h3','',`${title} · ${p.effective?.[key] ? '已启用' : '已关闭'}`));
+    card.append(node('p','policyMeta',`JEV 分数 > ${(Number(item.threshold) * 100).toFixed(0)}% · 上下文 ${item.contextMessages} 条`));
+    card.append(node('strong','', '纳入'));
+    const include = node('ul');
+    include.replaceChildren(...(item.include || []).map(x => node('li','',x)));
+    card.append(include);
+    card.append(node('strong','', '排除'));
+    const exclude = node('ul');
+    exclude.replaceChildren(...(item.exclude || []).map(x => node('li','',x)));
+    card.append(exclude);
+    card.append(node('p','policyReview',item.review || ''));
+    cards.push(card);
+  }
+  $('policyCards').replaceChildren(...cards);
+  $('policyRelay').textContent = `代发规则：${p.relay || ''} · JEV：${p.models?.jev || '未知'} · 复核：${p.models?.review || '未知'}`;
+}
+
 function renderMonitor(s) {
   const [label, reason, tone] = modes[s.state];
   const historical = ['unexpected','stopped','offline','stale','unknown'].includes(s.state);
@@ -174,8 +200,8 @@ async function updateStatus() {
   if (!csrf || monitoring === version) return;
   monitoring = version;
   try {
-    const data = await api('status');
-    if (version === epoch) renderMonitor(data);
+    const [data, policy] = await Promise.all([api('status'), api('runtime/policy')]);
+    if (version === epoch) { renderMonitor(data); renderPolicy(policy); }
   } catch (e) {
     if (version !== epoch) return;
     $('bot').textContent = $('condition').textContent = '状态不可用';

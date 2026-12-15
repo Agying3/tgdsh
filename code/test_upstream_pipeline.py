@@ -152,7 +152,7 @@ class UpstreamPipelineTests(unittest.TestCase):
             negative = [{**first[0], "message_id": "negative", "text": "不是供货方"}]
             pipeline.process_batch(negative, classify=lambda _item: 1.0, review=lambda item: {
                 "decision": "not_supplier", "relation": "unclear", "reason": "排除", "evidence": item["text"], "details": {}})
-            candidate = [{**first[0], "message_id": "positive-again", "text": "后来确认提供中转"}]
+            candidate = [{**first[0], "message_id": "positive-again", "text": "后来确认提供 CCmax 中转"}]
             result = pipeline.process_batch(candidate, classify=lambda _item: 1.0, review=lambda item: {
                 "decision": "supplier", "relation": "direct", "reason": "重新确认供货", "evidence": item["text"], "details": {}})
             self.assertGreater(result["queued"], 0)

@@ -73,6 +73,20 @@ class PanelTests(unittest.TestCase):
         self.request('logout', body=b'')
         self.assertIsNone(flow.matrix)
 
+    def test_runtime_policy_is_readonly_and_redacts_credentials(self):
+        self.login()
+        settings = {'threshold': 0.63, 'context': 12, 'jev_model': 'jev-current',
+                    'model_review_model': 'review-current', 'model_review_api_key': 'must-not-leak'}
+        with patch.object(web.runtime, 'load_runtime_settings', return_value=settings):
+            payload = self.request('runtime/policy')
+        self.assertEqual(payload['version'], 'ccmax-evidence-v2')
+        self.assertIn('CCmax', ' '.join(payload['upstream']['include']))
+        self.assertEqual(payload['upstream']['threshold'], 0.63)
+        self.assertEqual(payload['downstream']['contextMessages'], 12)
+        self.assertEqual(payload['models'], {'jev': 'jev-current', 'review': 'review-current'})
+        self.assertNotIn('must-not-leak', json.dumps(payload))
+        self.assertNotIn('api-key', json.dumps(payload).lower())
+
     def test_admin_can_request_bot_start_and_readonly_cannot(self):
         self.login()
         with patch.object(web.operator_runtime_control, 'start', return_value=(202, {

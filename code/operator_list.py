@@ -3,11 +3,11 @@ import html
 import json
 import re
 import sqlite3
-import unicodedata
 from contextlib import closing
 
 import command_entry as commands
 import upstream_pipeline as upstream
+import relay_review
 from telegram_store import public_username, strip_credentials
 
 SCHEMA = """
@@ -20,21 +20,9 @@ CREATE TABLE IF NOT EXISTS operator_list_replies (
 """
 PAGE = 10
 HELP = "发 #list 查看未联系名单，可加 上游、下游、已联系 或 全部。发 详情 03、01 03 已联系 或 恢复 03。"
-RELAY_NAME_ALIASES = ("港澳台盗刷官key", "亿鸿发", "芒星广告代发")
-
-
-def _identity_text(value):
-    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
-    return "".join(char for char in normalized if char.isalnum())
-
-
 def is_relay_identity(name, username=""):
-    """Only hide known names and numbered copies. Never merge their Telegram IDs."""
-    for value in (name, username):
-        candidate = re.sub(r'^\d+|\d+$', '', _identity_text(value))
-        if candidate in RELAY_NAME_ALIASES:
-            return True
-    return False
+    """Compatibility wrapper for the shared exact-identity matcher."""
+    return relay_review.identity_match(name, username) is not None
 
 
 def parse(text):
@@ -111,6 +99,8 @@ def _line(person, mode):
     if 'down' in person and mode != '上游':
         labels.append('下游客户')
         notes.append(person['down'][0]['evidence'])
+    if person.get('relay_hidden') and 'down' in person:
+        notes.append('疑似代发上游已隐藏')
     if not labels:
         labels.append('历史联系人')
         notes.append('暂无留存证据')
@@ -131,13 +121,16 @@ def parse_object(raw):
 def _load(pipeline, states):
     db = pipeline.db
     db.executescript(SCHEMA)
+    relay_review.refresh_profiles(db)
     people = {}
     for row in db.execute("""SELECT p.*, (SELECT reason FROM upstream_reviews r WHERE r.sender_peer=p.sender_peer
             AND r.decision=p.decision ORDER BY r.rowid DESC LIMIT 1) AS summary
             FROM upstream_profiles p WHERE decision IN ('supplier','pending') ORDER BY p.rowid"""):
         up = dict(row)
         up['details'] = parse_object(up.pop('current_details_json'))
-        people[row['sender_peer']] = {'up': up, 'name': row['display_name']}
+        relay = relay_review.review(db, row['sender_peer'], row['display_name'], pipeline._username(row['sender_peer']))
+        people[row['sender_peer']] = {'up': up, 'name': row['display_name'], 'relay_hidden': relay['status'] in relay_review.ACTIVE_STATUSES,
+                                      'relay_reason': relay['reason']}
     for row in commands.candidate_rows(pipeline.db_path, ('lead',), -1, confirmed_buyers=True,
                                       threshold=pipeline.threshold):
         peer = str(row['sender_peer'] or '')
@@ -150,6 +143,13 @@ def _load(pipeline, states):
         historical.setdefault(peer, '')
     for peer, name in historical.items():
         people.setdefault(peer, {'name': name or peer})
+    for peer, person in people.items():
+        if 'relay_hidden' in person:
+            continue
+        relay = relay_review.review(db, peer, person['name'], pipeline._username(peer))
+        person['relay_hidden'] = relay['status'] in relay_review.ACTIVE_STATUSES
+        person['relay_reason'] = relay['reason']
+    db.commit()
     seen = contacted(db, states, {peer: p['name'] for peer, p in people.items()})
     # 仅昵称的历史记录有自己的编号，永远不绑定同名的 Telegram 账号。
     for key, name, status in db.execute("""SELECT identity_key,display_name,status FROM contacts
@@ -181,6 +181,15 @@ def _matches(p, mode):
     return not p['contacted'] and (not mode or ('up' if mode == '上游' else 'down') in p)
 
 
+def _for_mode(person, mode):
+    result = dict(person)
+    if result.get('relay_hidden') or mode == '下游':
+        result.pop('up', None)
+    if mode == '上游':
+        result.pop('down', None)
+    return result if 'up' in result or 'down' in result or not result.get('relay_hidden') else None
+
+
 def _page(db, people, action, mode):
     if action == 'next':
         cursor = db.execute('SELECT * FROM operator_list_cursor WHERE operator=?', (commands.ALLOWED_PEER,)).fetchone()
@@ -188,12 +197,16 @@ def _page(db, people, action, mode):
             return '请先发 #list 查看名单。'
         mode, numbers, start = cursor['mode'], json.loads(cursor['numbers']), cursor['position']
         # Keep the original order across arrivals. Remove contacts only from the unread tail so no row is skipped.
-        numbers[start:] = [n for n in numbers[start:] if n in people and _matches(people[n], mode)]
+        numbers[start:] = [n for n in numbers[start:] if n in people
+                           and (person := _for_mode(people[n], mode)) is not None
+                           and _matches(person, mode)]
         if start >= len(numbers):
             return '已经是最后一页。发 #list 可刷新名单。'
     else:
         start = 0
-        numbers = [p['number'] for p in sorted(people.values(), key=_rank, reverse=True) if _matches(p, mode)]
+        visible = [person for raw in people.values()
+                   if (person := _for_mode(raw, mode)) is not None and _matches(person, mode)]
+        numbers = [p['number'] for p in sorted(visible, key=_rank, reverse=True)]
     db.execute('INSERT OR REPLACE INTO operator_list_cursor VALUES(?,?,?,?)',
                (commands.ALLOWED_PEER, mode, json.dumps(numbers), start + PAGE))
     title = {'上游': '未联系上游', '下游': '未联系下游', '': '未联系'}.get(mode, mode)
@@ -210,7 +223,10 @@ def _page(db, people, action, mode):
 
 
 def _detail(pipeline, person):
+    person = _for_mode(person, '全部') or person
     parts = [f"<b>编号 {person['number']:02d} · {'已联系' if person['contacted'] else '未联系'}</b>"]
+    if person.get('relay_hidden'):
+        parts.append('疑似代发上游已隐藏 · ' + _short(person.get('relay_reason') or '命中已知标识', 100))
     if 'up' in person:
         parts.append(pipeline.report(sender_peer=person['peer']) or '上游原始材料已不可用。')
     if 'down' in person:

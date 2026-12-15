@@ -12,12 +12,44 @@ from pathlib import Path
 
 import command_entry as commands
 import operator_notifications
+import relay_review
 from review_notify import NotificationOutbox
 from review_round import adjacent_messages
 from telegram_store import SENDER_SCHEMA, public_username, sanitize_record, strip_credentials
 
 SCOPE = "__upstream__"
 DEFAULT_THRESHOLD = 0.50
+
+CCMAX_TERMS = re.compile(r"(?i)(?:cc\s*max|ccmax|claude\s*code|claude\s*(?:api|中转|现签|号池)|兼容\s*claude)")
+CCMAX_ACTION_TERMS = re.compile(r"(?i)(?:中转|现签|号池|供货|渠道|代理|转售|代发|注入|签名|rpm|并发|先用后付)")
+
+
+def ccmax_related_text(text):
+    """Return true only when text contains a CCmax/Claude relay signal plus a service signal.
+
+    A bare model/API mention is intentionally insufficient: upstream discovery must retain
+    evidence that a person is offering or discussing the relevant relay product.
+    """
+    value = str(text or "")
+    return bool(CCMAX_TERMS.search(value) and CCMAX_ACTION_TERMS.search(value))
+
+
+def profile_has_ccmax_evidence(db, sender_peer):
+    """Check retained evidence before exposing legacy upstream profiles."""
+    rows = db.execute("""SELECT r.evidence,q.payload_json FROM upstream_reviews r
+        LEFT JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
+        WHERE r.sender_peer=? AND r.decision IN ('supplier','pending')""", (str(sender_peer),))
+    for evidence, payload in rows:
+        if ccmax_related_text(evidence):
+            return True
+        try:
+            data = json.loads(payload or "{}")
+        except (TypeError, ValueError):
+            data = {}
+        if ccmax_related_text(data.get("text")):
+            return True
+    return False
+
 FIELDS = ("zero_injection", "signature_reuse", "client_limits", "rpm", "concurrency",
           "volume", "pool_relation", "traceability", "pool_management", "postpaid",
           "price", "unit", "minimum", "settlement")
@@ -102,6 +134,8 @@ def _validate(verdict, item):
         sources = sources[:1]
     if not any(evidence in source for source in sources):
         raise ValueError("upstream evidence is not a literal group excerpt")
+    if decision != "not_supplier" and item.get("group_peer") != "__operator__" and not ccmax_related_text("\n".join(sources)):
+        raise ValueError("upstream evidence is not CCmax-related")
     details = verdict.get("details") or {}
     if not isinstance(details, dict):
         raise ValueError("upstream details must be an object")
@@ -354,6 +388,7 @@ class UpstreamPipeline:
         return public_username(row[0]) if row else ""
 
     def report(self, decision=None, limit=30, sender_peer=None):
+        relay_review.refresh_profiles(self.db)
         sql = "SELECT * FROM upstream_profiles"
         params = []
         if decision:
@@ -371,6 +406,11 @@ class UpstreamPipeline:
             profile = dict(row)
             profile["details"] = json.loads(profile.pop("current_details_json") or "{}")
             profile["username"] = self._username(profile["sender_peer"])
+            if relay_review.is_hidden(self.db, profile["sender_peer"],
+                                      profile.get("display_name"), profile["username"]):
+                continue
+            if not profile_has_ccmax_evidence(self.db, profile["sender_peer"]):
+                continue
             profiles.append(profile)
         profiles.sort(key=_contact_priority, reverse=True)
         for profile in profiles[:int(limit)]:
@@ -639,6 +679,11 @@ class UpstreamPipeline:
         queued = 0
         try:
             for peer, data in by_sender.items():
+                relay_state = relay_review.review(self.db, peer,
+                                                  data["profile"].get("display_name"),
+                                                  data["profile"].get("username"))
+                if relay_state["status"] in relay_review.ACTIVE_STATUSES or not any(ccmax_related_text(str(x.get("text") or "") + "\n" + str(x.get("evidence") or "")) for x in data["items"]):
+                    continue
                 source_keys = sorted(f"{x.get('group_peer')}:{x.get('message_id')}" for x in data["items"])
                 digest = hashlib.sha256("|".join(source_keys).encode()).hexdigest()[:16]
                 key = f"upstream:{peer}:{digest}"

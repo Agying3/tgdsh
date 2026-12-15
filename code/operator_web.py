@@ -148,13 +148,16 @@ def detail(db, person, context=None):
     fields, notes, sources, proof = [], [], [], {}
     origins = {}
 
+    if person.get('relay_hidden'):
+        notes.append(['上游复核', '疑似代发上游已隐藏 · ' + clean(person.get('relay_reason'), 140)])
+
     def append(row, lane):
         item = source(row, lane)
         sources.append(item)
         if item['ref']:
             origins[item['ref']] = row['group_peer'], row['message_id']
 
-    if 'up' in person:
+    if 'up' in person and not person.get('relay_hidden'):
         up = person['up']
         notes.append(['明确供货' if up['decision'] == 'supplier' else '潜在上游', clean(up['summary']) or '供货关系待核实'])
         for key, label in upstream.FIELD_LABELS.items():
@@ -216,17 +219,20 @@ class Directory:
             with closing(upstream.UpstreamPipeline(self.config.database, self.config.outbox, threshold=self.config.threshold)) as pipeline, \
                     closing(roster.commands.LeadStates(str(self.state_path))) as states:
                 self.people = roster._load(pipeline, states)
-                # Web filtering is reversible. Keep the original roster, evidence and stable IDs intact.
-                self.hidden_peers = {p['peer'] for p in self.people.values()
-                                     if roster.is_relay_identity(p['name'], p['username'])}
+                # Hide only the upstream lane. A matched account can still be a downstream buyer.
+                self.hidden_upstream_peers = {p['peer'] for p in self.people.values()
+                                              if 'up' in p and p.get('relay_hidden')}
+                self.hidden_peers = self.hidden_upstream_peers
                 index_groups(pipeline.db, self.people)
             self.version = stamp
         return self.people
 
     def listing(self, role="admin"):
         with self.lock:
-            all_people = sorted(self.load().values(), key=roster._rank, reverse=True)
-            people = [p for p in all_people if p['peer'] not in self.hidden_peers]
+            all_people = list(self.load().values())
+            people = [self.display_person(p) for p in all_people]
+            people = [p for p in people if p is not None]
+            people.sort(key=roster._rank, reverse=True)
             lock = runtime.InstanceLock(self.config.lock)
             running = not lock.acquire()
             lock.release()
@@ -239,16 +245,33 @@ class Directory:
                             upSummary=clean(p.get('up', {}).get('summary'), 100),
                             downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
                             username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted'])
+                item['relayHidden'] = bool(p.get('relay_hidden'))
+                item['relayReason'] = clean(p.get('relay_reason'), 140) if p.get('relay_hidden') else ''
+                if item['relayHidden']:
+                    item['upSummary'] = '疑似代发上游已隐藏 · ' + (item['relayReason'] or '命中已知标识')
                 if role == 'readonly':
                     item = readonly_view(item, [p.get('username'), *p.get('groups', ())])
                 listed.append(item)
-            return dict(running=running, relayHiddenCount=len(all_people) - len(people), people=listed)
+            return dict(running=running, relayHiddenCount=len(self.hidden_upstream_peers), people=listed)
+
+    def display_person(self, person):
+        visible = dict(person)
+        if visible.get('relay_hidden'):
+            visible.pop('up', None)
+        # Pure contact-history rows remain addressable after restoring them; only a hidden
+        # upstream row without a downstream lane stays out of the normal directory.
+        if not visible.get('up') and not visible.get('down') and visible.get('relay_hidden'):
+            return None
+        return visible
 
     def person(self, number, action, context=None, role='admin'):
         with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             db.row_factory = sqlite3.Row
-            p = self.load().get(number)
-            if not p or p['peer'] in self.hidden_peers:
+            raw = self.load().get(number)
+            if not raw:
+                return None
+            p = self.display_person(raw)
+            if p is None:
                 return None
             if not action:
                 result = detail(db, p, context)
@@ -265,8 +288,8 @@ class Directory:
     def bulk_contact(self, numbers, action):
         with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             people = self.load()
-            selected = [people.get(number) for number in numbers]
-            if not selected or any(not p or p['peer'] in self.hidden_peers for p in selected):
+            selected = [self.display_person(people[number]) if number in people else None for number in numbers]
+            if not selected or any(p is None for p in selected):
                 return None
             contacted = action == 'contact'
             peers = {p['peer']: p['name'] for p in selected}
@@ -438,6 +461,36 @@ class Panel:
             if path == '/api/statistics' and method == 'GET':
                 result = operator_statistics.snapshot(self.directory)
                 return send(200, readonly_groups(result) if user['role'] == 'readonly' else result)
+            if path == '/api/runtime/policy' and method == 'GET':
+                settings = runtime.load_runtime_settings(self.directory.config.data, self.directory.config.groups)
+                threshold = self.directory.config.threshold
+                try:
+                    threshold = float(settings.get('threshold', threshold))
+                except (TypeError, ValueError):
+                    threshold = self.directory.config.threshold
+                try:
+                    context_messages = max(0, int(settings.get('context', self.directory.config.context)))
+                except (TypeError, ValueError):
+                    context_messages = self.directory.config.context
+                mode = operator_runtime_control.current_mode(self.directory.config, {'upstream': True, 'downstream': True})
+                return send(200, {
+                    'version': 'ccmax-evidence-v2',
+                    'effective': {'upstream': bool(mode.get('upstream')), 'downstream': bool(mode.get('downstream'))},
+                    'upstream': {
+                        'threshold': threshold, 'contextMessages': context_messages,
+                        'include': ['原文同时出现 CCmax/Claude/兼容 Claude API 产品信号', '同时出现中转、号池、供货、现签、转售或代理等服务信号', '明确供货关系或关系不清但证据足够'],
+                        'exclude': ['仅 AWS/AWSB、AZ、GPT/Gemini、普通官 Key、成品账号或泛称 API', '缺少可核对原话证据', '疑似代发账号（管理员可核查恢复）'],
+                        'review': 'JEV purchase_intent_score > 0.50 后由配置模型复核；只接受候选原文中的逐字证据'
+                    },
+                    'downstream': {
+                        'threshold': threshold, 'contextMessages': context_messages,
+                        'include': ['采购 CCmax/兼容 Claude API 的明确或隐含意向', '保留可核对原话和群上下文'],
+                        'exclude': ['卖家广告、无关模型或明确不接受中转'],
+                        'review': 'JEV purchase_intent_score > 0.50 后由配置模型复核'
+                    },
+                    'relay': '综合长文案、对接方、渠道和昵称变体；证据不足标为疑似代发并从正常上游名单隐藏',
+                    'models': {'jev': str(settings.get('jev_model') or 'jev-latest'), 'review': str(settings.get('model_review_model') or settings.get('model_review_target_profile') or '配置的复核模型')}
+                })
             if path == '/api/status' and method == 'GET':
                 with self.directory.lock:
                     result = operator_monitor.snapshot(self.directory.config)

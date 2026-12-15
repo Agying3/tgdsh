@@ -39,7 +39,7 @@ class OperatorListTests(unittest.TestCase):
 
     def vendors(self, ids, price='0.8', mid=1):
         messages = [dict(item(mid + i, 'resgroup', str(peer)), sender=f'商家{peer}', group_name='资源群',
-                         text=f'可供货，价格 {price}') for i, peer in enumerate(ids)]
+                         text=f'可供货 CCmax 中转，价格 {price}') for i, peer in enumerate(ids)]
         return self.pipeline.process_batch(messages, classify=lambda _: .9, review=lambda m: {
             'decision': 'pending' if m['sender_peer'] == '56' else 'supplier', 'relation': 'direct',
             'evidence': m['text'], 'reason': '自述可供货', 'details': {'price': price}})
