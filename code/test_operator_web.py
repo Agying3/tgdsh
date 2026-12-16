@@ -387,6 +387,17 @@ class PanelTests(unittest.TestCase):
         for key in ('total', 'groups', 'days'):
             self.assertEqual(after[key], stats[key])
 
+    def test_preview_is_audited_separately_and_never_changes_contact(self):
+        people = self.login()
+        path = 'people/' + str(people[0]['number'])
+        preview = self.request(path + '/preview')
+        self.request(path + '/preview', 404, b'')
+        actions = {event['action'] for event in self.request('audit')['events']}
+        self.assertIn('lead.detail.preview', actions)
+        self.assertNotIn('lead.detail.view', actions)
+        self.assertEqual(preview, self.request(path))
+        self.assertEqual(people, self.request('people')['people'])
+
     def test_client_cannot_suppress_access_audit_with_refresh_header(self):
         people = self.login()
         self.request('notifications', HTTP_X_PANEL_REFRESH='1')

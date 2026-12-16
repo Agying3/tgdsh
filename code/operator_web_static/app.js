@@ -131,7 +131,14 @@ function toast(message, undo) {
   if (undo) {
     const action = button('撤销', () => {
       if (saving || refreshing || $('toast').hidden || !action.isConnected) return;
-      $('toast').hidden = true; undo();
+      const seal = $('toast').querySelector('.contactStamp');
+      if (seal && !reduced.matches) {
+        const lift = seal.animate([{opacity:1,transform:'rotate(-4deg)'},
+          {opacity:0,transform:'translateY(-10px) scale(1.14) rotate(-10deg)'}],{duration:140,easing:'ease-in',fill:'forwards'});
+        action.disabled = true;
+        lift.onfinish = () => { if (action.isConnected) $('toast').hidden = true; };
+      } else $('toast').hidden = true;
+      undo();
     });
     // 左滑后立刻轻点，移动浏览器可能只派发触摸事件。仅接管按钮内的单指轻触。
     let start;
@@ -1061,7 +1068,48 @@ function personRow(p, terms) {
   row.append(main,node('time','',stamp(p.time)));
   return row;
 }
-function render(preferred, open = false, preserve = false, changed = null) {
+// 只测量变动行附近的可见节点。先更新数据和焦点，再用旧位置做过渡，动画不阻塞操作。
+function rowMotion(rows, index, leaving) {
+  if (reduced.matches || index < 0 || !rows.clientHeight) return;
+  const box = rows.getBoundingClientRect(), positions = new Map();
+  const target = rows.children[index];
+  const anchor = target || rows.lastElementChild;
+  if (!anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  if (rect.bottom < box.top || rect.top > box.bottom) return;
+  for (let el = anchor; el; el = el.nextElementSibling) {
+    const top = el.getBoundingClientRect().top;
+    positions.set(el, top);
+    if (top > box.bottom) break;
+  }
+  for (let el = anchor.previousElementSibling; el; el = el.previousElementSibling) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom < box.top) break;
+    positions.set(el, r.top);
+  }
+  const timing = {duration:180, easing:'cubic-bezier(.2,.75,.25,1)'};
+  return () => {
+    const offsets = [];
+    for (const [el,top] of positions) if (el.isConnected) offsets.push([el,top-el.getBoundingClientRect().top]);
+    for (const [el,dy] of offsets) if (Math.abs(dy) > .5 && Math.abs(dy) <= rect.height*1.5) {
+      el.animate([{translate:'0 '+dy+'px'},{translate:'0 0'}],timing);
+    }
+    if (!leaving) {
+      rows.children[index]?.animate([{translate:'-26px 0',opacity:.25},{translate:'0 0',opacity:1}],timing);
+    } else if (target && !target.isConnected) {
+      const ghost = node('div','rowExit');
+      ghost.inert = true;
+      ghost.append(target.querySelector('.avatar').cloneNode(true),node('strong','',target.querySelector('strong').textContent));
+      Object.assign(ghost.style,{top:rect.top+'px',left:box.left+'px',width:rect.width+'px',height:rect.height+'px',
+        clipPath:'inset('+Math.max(0,box.top-rect.top)+'px 0 '+Math.max(0,rect.bottom-box.bottom)+'px 0)'});
+      rows.parentElement.append(ghost);
+      const x = rect.left-box.left;
+      const exit = ghost.animate([{opacity:.9,translate:x+'px 0'},{opacity:0,translate:(x-42)+'px 0'}],{duration:130,easing:'ease-out'});
+      exit.oncancel = exit.onfinish = () => ghost.remove();
+    }
+  };
+}
+function render(preferred, open = false, preserve = false, changed = null, preview = null) {
   const before = matches;
   const query = $('query').value.trim().replace(/^@/, '').toLowerCase();
   const {match:searchMatch,tokens,terms} = compileSearch(query);
@@ -1085,6 +1133,7 @@ function render(preferred, open = false, preserve = false, changed = null) {
   const rows = $('rows');
   const oldIndex = changed ? before.indexOf(changed) : -1;
   const index = changed ? matches.indexOf(changed) : -1;
+  const animateRows = changed && oldIndex !== index ? rowMotion(rows, Math.max(oldIndex,index), oldIndex >= 0) : null;
   if (oldIndex >= 0 && index < 0 && matches.length && matches.length === before.length - 1) {
     rows.children[oldIndex].remove();
   } else if (oldIndex < 0 && index >= 0 && before.length && matches.length === before.length + 1) {
@@ -1099,9 +1148,10 @@ function render(preferred, open = false, preserve = false, changed = null) {
     $('rows').append(empty); $('desk').classList.remove('reading');
   }
   updateBulkToolbar();
-  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open, preserve, Boolean(changed));
+  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open, preserve, Boolean(changed), preview);
+  animateRows?.();
 }
-function choose(number, open = false, preserve = false, advancing = false) {
+function choose(number, open = false, preserve = false, advancing = false, preview = null) {
   const keep = preserve && selected === number && displayed;
   const version = ++readVersion;
   selected = number; if (!keep) displayed = '';
@@ -1122,14 +1172,18 @@ function choose(number, open = false, preserve = false, advancing = false) {
   if (keep) return;
   $('detail').scrollTop = 0;
   const loading = node('div','empty loadingPixels','正在读取线索…');
-  const sheet = advancing ? node('div','sheet') : undefined;
+  const sheet = advancing ? node('div','sheet advancing') : undefined;
   if (sheet) {
     const head = node('div','personHead'); head.append(node('h1','',p.name));
     sheet.append(head, loading);
   }
   $('detail').replaceChildren(sheet || loading);
-  api('people/' + number, undefined, !open).then(data => {
-    if (version === readVersion) renderDetail(p, data, sheet);
+  // 预览仅在这次保存中有效。实际打开时仍核对最新详情并记录访问。
+  if (preview && preview.number === number) preview.load.then(data => {
+    if (data && version === readVersion && !displayed && sheet?.isConnected) renderDetail(p, data, sheet);
+  });
+  api('people/' + number).then(data => {
+    if (version === readVersion && JSON.stringify(data) !== displayed) renderDetail(p, data, sheet);
   }).catch(e => {
     if (version === readVersion) $('detail').replaceChildren(e.message,button('重试', () => choose(number)));
   });
@@ -1138,34 +1192,63 @@ $('back').onclick = () => { $('desk').classList.remove('reading'); $('rows').que
 // 保留系统边缘返回、纵向滚动、缩放和长按选字；滑动始终绑定按下时的账号。
 function mobileSwipe(container, list) {
   let start;
+  function reset(gesture) {
+    if (!gesture?.offset) return;
+    const el = gesture.el;
+    el.classList.remove('swiping','swipeReady');
+    el.style.translate = '';
+    if (!reduced.matches && el.isConnected) {
+      el.animate([{translate:gesture.offset+'px 0'}, {translate:'0 0'}],
+        {duration:165,easing:'cubic-bezier(.2,.8,.3,1.15)'});
+    }
+  }
+  function cancel() { reset(start); start = null; }
   container.addEventListener('pointerdown', e => {
-    start = null;
+    cancel();
     if (e.pointerType !== 'touch' || !e.isPrimary || innerWidth > 720 ||
         e.clientX < 32 || e.clientX > innerWidth-32 || saving || refreshing ||
         e.target.closest('a,input,summary,.picker,button:not(.personMain)')) return;
     const row = e.target.closest('.personMain');
     if (list && (!row || role !== 'admin' || state !== 'todo')) return;
-    start = {id:e.pointerId,x:e.clientX,y:e.clientY,time:e.timeStamp,number:list ? +row.dataset.number : selected};
+    const el = list ? row.closest('.person') : container.querySelector('.sheet');
+    if (el) start = {el,id:e.pointerId,x:e.clientX,y:e.clientY,time:e.timeStamp,number:list ? +row.dataset.number : selected};
   });
-  container.addEventListener('pointercancel', () => { start = null; });
+  container.addEventListener('pointercancel',cancel);
   container.addEventListener('pointermove', e => {
-    if (start && Math.abs(e.clientY-start.y) > 34) start = null;
+    if (!start || e.pointerId !== start.id) return;
+    const dx = e.clientX-start.x, dy = Math.abs(e.clientY-start.y);
+    if (dy > 34 || !window.getSelection().isCollapsed || !start.el.isConnected) return cancel();
+    if (role !== 'admin' || state !== 'todo' || reduced.matches) return;
+    if (!start.offset && (dx > -9 || dy > -dx)) return;
+    start.offset = Math.max(-112,Math.min(-1,dx));
+    start.el.classList.add('swiping');
+    start.el.classList.toggle('swipeReady',dx < -90);
+    start.el.style.translate = start.offset+'px 0';
   });
   container.addEventListener('pointerup', e => {
     const from = start; start = null;
-    if (!from || from.id !== e.pointerId || e.timeStamp-from.time > 650 || !window.getSelection().isCollapsed ||
-        Math.abs(e.clientY-from.y) > 34 || saving || refreshing || innerWidth > 720) return;
+    if (!from) return;
     const dx = e.clientX-from.x;
-    if (!list && dx > 90) { $('back').click(); return; }
-    if (dx >= -90 || role !== 'admin' || state !== 'todo' || (!list && selected !== from.number) ||
-        !matches.some(p => p.number === from.number && !p.contacted)) return;
-    mark(from.number,true);
+    const valid = from.id === e.pointerId && from.el.isConnected && (from.offset || e.timeStamp-from.time <= 650) &&
+      window.getSelection().isCollapsed && Math.abs(e.clientY-from.y) <= 34 && !saving && !refreshing && innerWidth <= 720;
+    if (!valid || dx >= -90 || role !== 'admin' || state !== 'todo' || (!list && selected !== from.number) ||
+        !matches.some(p => p.number === from.number && !p.contacted)) {
+      reset(from);
+      if (valid && !list && dx > 90) $('back').click();
+      return;
+    }
+    // 保存中保持露出的提示，避免慢网时先弹回再移出。失败则恢复原位置。
+    if (from.offset) from.el.classList.add('swipeSaving');
+    mark(from.number,true).finally(() => {
+      from.el.classList.remove('swipeSaving');
+      reset(from);
+    });
   });
 }
 mobileSwipe($('rows'),true);
 mobileSwipe($('detail'),false);
 function nextNumber() { return matches[(matches.findIndex(p => p.number === selected)+1) % matches.length]?.number; }
-$('next').onclick = () => choose(nextNumber(), true);
+$('next').onclick = () => choose(nextNumber(), true, false, true);
 async function bulkContact() {
   if (saving || refreshing || !csrf) return;
   const numbers = matches.filter(p => selectedNumbers.has(p.number)).map(p => p.number);
@@ -1204,12 +1287,16 @@ async function mark(number, contacted, undo = false) {
     $('toast').replaceChildren(receipt); $('toast').hidden = false;
   }
   saving = true; busy();
+  const next = nextNumber();
+  const preview = !undo && selected === number && next && next !== number && $('detail').clientHeight ? {number:next} : null;
   try {
-    const result = await api(`people/${number}/${contacted ? 'contact' : 'restore'}`, '');
+    const request = api(`people/${number}/${contacted ? 'contact' : 'restore'}`, '');
+    if (preview) preview.load = api('people/'+next+'/preview').catch(() => null);
+    const result = await request;
     if (version !== epoch) return;
     p.contacted = result.contacted;
     // 盖章跟随本次保存的账号，切换详情不用等动画，也不会把章盖到下一位身上。
-    render(undo ? number : selected === number ? nextNumber() : selected, false, true, p);
+    render(undo ? number : selected === number ? nextNumber() : selected, false, true, p, preview);
     renderPipeline(lastStatus,$('flowScope').textContent);
     if (undo) { toast('已撤销'); return; }
     receipt.classList.remove('pending');

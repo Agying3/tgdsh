@@ -1556,3 +1556,29 @@ mark { color:var(--ink); background:var(--selection); border-radius:2px; box-sha
   .serviceCheck {padding:9px; top:5px}
 }
 @media(max-width:380px) {.serviceSummary {grid-template-columns:minmax(0,1fr)}}
+
+/* 手势只移动当前行或详情，不改变滚动区的布局宽度。 */
+#rows,#detail {overflow-x:hidden}
+#rows {overflow-anchor:none}
+.swiping {position:relative;will-change:translate}
+.swiping::after {
+  content:'左滑标记';position:absolute;left:100%;inset-block:0;width:116px;
+  display:flex;align-items:center;justify-content:center;pointer-events:none;
+  color:#25584c;background:#dbf4ec;border-left:1px dashed #529584;
+  font-weight:700;font-size:13px;letter-spacing:.03em;
+}
+.swiping.swipeReady::after {content:'松开标记 ✓';background:#a5ebd3;color:#174b3d}
+.swiping.swipeSaving::after {content:'标记中…'}
+.night .swiping::after {background:#27473f;color:#ccf6eb}
+.night .swipeReady::after {background:#286556;color:#effff7}
+.rowExit {
+  position:fixed;pointer-events:none;display:flex;gap:10px;align-items:center;z-index:1;
+  padding:0 14px 0 44px;background:var(--wash);color:var(--ink);overflow:hidden;
+}
+.rowExit strong {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rowExit .avatar {flex:none}
+.compact .rowExit .avatar {display:none}
+@media (prefers-reduced-motion:no-preference) {
+  .sheet.advancing {animation:advanceSheet .17s cubic-bezier(.2,.75,.25,1)}
+  @keyframes advanceSheet {from {opacity:.45;transform:translateX(18px)}}
+}

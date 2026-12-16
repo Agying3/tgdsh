@@ -764,14 +764,16 @@ class Panel:
                     with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                         operator_audit.record(box.db, user['username'], 'lead.context.view', f"{context[1]}:{context[2]}")
                 return send(404 if data is None else 200, data)
-            match = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})(?:/(contact|restore))?', path)
-            if match and bool(match[2]) == (method == 'POST'):
+            match = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})(?:/(contact|restore|preview))?', path)
+            if match and (match[2] in ('contact', 'restore')) == (method == 'POST'):
                 if match[2] and user['role'] != 'admin':
                     return send(403)
-                data = self.directory.person(int(match[1]), match[2], role=user['role'])
+                data = self.directory.person(int(match[1]), match[2] if method == 'POST' else None, role=user['role'])
                 if data is not None and method == 'GET':
                     with closing(NotificationOutbox(self.directory.config.outbox)) as box:
-                        operator_audit.record(box.db, user['username'], 'lead.detail.view', match[1])
+                        # 预取也留痕，不能把用户还没打开的下一位记为已查看。
+                        action = 'lead.detail.preview' if match[2] == 'preview' else 'lead.detail.view'
+                        operator_audit.record(box.db, user['username'], action, match[1])
                 return send(404 if data is None else 200, data)
             return send(404)
         except (sqlite3.Error, OSError, ValueError):

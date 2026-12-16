@@ -307,7 +307,7 @@ async function showAudit() {
   const box = node('div','auditLog','正在读取访问记录…'); popup('管理员访问记录',box);
   try {
     const result = await api('audit');
-    const labels = {'lead.detail.view':'查看线索详情','lead.context.view':'查看群聊上下文',
+    const labels = {'lead.detail.view':'查看线索详情','lead.detail.preview':'预加载下一位','lead.context.view':'查看群聊上下文',
       'notification.read':'读通知','notification.read_through':'批量读通知','notification.view':'打开通知中心',
       'notification.mode':'修改提醒方式'};
     if (!result.events.length) box.replaceChildren(node('p','muted','暂时没有记录'));

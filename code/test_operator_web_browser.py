@@ -29,7 +29,7 @@ class BrowserTests(unittest.TestCase):
         people = [dict(number=n, name=('长昵称' * 16 if n == 1 else f'联系人{n}'),
                        groups=[], up=True, contacted=False, facts={}, time='2026-12-16T09:00:00Z')
                   for n in range(1, 5)]
-        pending = []
+        pending, previews, detail_reads = [], [], []
 
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
@@ -40,6 +40,12 @@ class BrowserTests(unittest.TestCase):
                 return
             if path.endswith('/restore'):
                 return route.fulfill(json={'contacted':False})
+            if path.endswith('/preview'):
+                previews.append(path)
+                return route.fulfill(json={'sources':[], 'notes':[['上游', '预加载内容']], 'fields':[]})
+            if path == 'api/people/2' and len(previews) == 3:
+                detail_reads.append(route)
+                return
             if path.startswith('api/people/'):
                 return route.fulfill(json={'sources':[], 'notes':[], 'fields':[]})
             if path.startswith('api/'):
@@ -89,7 +95,21 @@ class BrowserTests(unittest.TestCase):
             pending.pop().fulfill(json={'contacted':True})
             expect(page.locator('.personHead h1')).to_have_text('联系人2')
             expect(page.locator('.contactStamp')).to_have_css('animation-name','none')
+            expect(page.locator('#detail .focus h2')).to_have_text('预加载内容')
+            self.assertEqual(previews, ['api/people/2/preview'] * 3)
+            detail_reads.pop().fulfill(json={'sources':[], 'notes':[['上游', '最新内容']], 'fields':[]})
+            expect(page.locator('#detail .focus h2')).to_have_text('最新内容')
             self.assertTrue(page.evaluate('otherRow.isConnected'))
+            # Changing the filter while the save is pending must not report a failed save.
+            page.tap('#mark')
+            expect(page.locator('#mark')).to_be_disabled()
+            page.tap('#back')
+            page.fill('#query', '联系人4')
+            expect(page.locator('.person')).to_have_count(1)
+            pending.pop().fulfill(json={'contacted':True})
+            expect(page.locator('#toast .contactStamp')).to_have_text('已联系 ✓')
+            expect(page.locator('#toast strong')).to_have_text('联系人2')
+            expect(page.locator('.person strong')).to_have_text('联系人4')
             browser.close()
 
     def test_choice_menus_and_model_config(self):
@@ -310,33 +330,60 @@ class BrowserTests(unittest.TestCase):
             page.emulate_media(reduced_motion='no-preference')
             touch = page.context.new_cdp_session(page)
 
-            def swipe(x, y, dx, dy=0):
+            def swipe(x, y, dx, dy=0, inspect=None):
                 for step in range(7):
                     page.wait_for_timeout(24)
                     touch.send('Input.dispatchTouchEvent', {
                         'type': 'touchMove' if step else 'touchStart',
                         'touchPoints': [{'x': x+dx*step/6, 'y': y+dy*step/6}],
                     })
+                if inspect:
+                    inspect()
                 touch.send('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]})
 
+            page.locator('#desk').evaluate('el => Promise.all(el.getAnimations({subtree:true}).filter(a => ["appear","slide"].includes(a.animationName)).map(a => a.finished))')
             row = page.locator('.personMain').nth(2)
             box = row.bounding_box()
             y = box['y'] + box['height']/2
+            initial_x = row.bounding_box()['x']
+
+            def check_drag():
+                self.assertLess(row.bounding_box()['x'], initial_x - 28)
+                expect(page.locator('.swiping:not(.swipeReady)')).to_have_count(1)
+
+            swipe(245, y, -56, inspect=check_drag)
+            expect(page.locator('.swiping')).to_have_count(0)
+            expect(page.locator('.person')).to_have_count(19)
+            expect(page.locator('.person').nth(2)).to_have_css('translate', 'none')
+            self.assertAlmostEqual(row.bounding_box()['x'], initial_x, delta=1)
             swipe(245, y, -130, 90)
             expect(page.locator('.person')).to_have_count(19)
             expect(page.locator('#rows')).to_be_visible()
             page.evaluate("$('rows').scrollTop=0")
             number = row.get_attribute('data-number')
-            page.evaluate("document.addEventListener('animationstart', e => {if(e.target.matches('.contactStamp')) window.stamped=true})")
-            swipe(245, y, -135)
+            page.evaluate("document.addEventListener('animationstart', e => {if(e.target.matches('.contactStamp')) document.body.dataset.stamped='yes'})")
+            page.evaluate("""() => {
+                const original = Element.prototype.animate;
+                window.motions = [];
+                Element.prototype.animate = function (...args) {
+                    if (this.matches('.person,.contactStamp,.rowExit')) motions.push(this.className);
+                    return original.apply(this,args);
+                };
+            }""")
+            swipe(245, y, -135, inspect=lambda: expect(page.locator('.swipeReady')).to_have_count(1))
             expect(page.locator('.person')).to_have_count(18)
             # Fast saves may update the list before the browser emits animationstart.
-            page.wait_for_function('window.stamped === true')
+            expect(page.locator('body')).to_have_attribute('data-stamped','yes')
             expect(page.locator('#toast .contactStamp')).to_have_text('已联系 ✓')
             expect(page.locator('#rows')).to_be_visible()
             expect(page.locator(f'.personMain[data-number="{number}"]')).to_have_count(0)
+            self.assertIn('rowExit', page.evaluate('motions'))
+            self.assertIn('person', page.evaluate('motions'))
+            page.evaluate('motions.length = 0')
             page.tap('#toast button')
             expect(page.locator('.person')).to_have_count(19)
+            self.assertIn('contactStamp', page.evaluate('motions'))
+            self.assertIn('person', page.evaluate('motions'))
             row.tap()
             expect(page.locator('#detail .sheet')).to_be_visible()
             box = page.locator('#detail .sheet').bounding_box()
