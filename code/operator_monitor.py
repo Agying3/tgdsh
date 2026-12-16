@@ -42,6 +42,12 @@ def recent_jev_expiry(config):
         return False
 
 
+def lane_queue(source):
+    return {key: number(source.get(key)) for key in (
+        'local_pending', 'local_skipped', 'jev_reused', 'ready', 'review_pending',
+        'eta_minutes', 'seconds', 'exhausted', 'replayed')}
+
+
 def snapshot(config):
     # @ADR-0007 停机后仍有状态文件。锁判断进程是否在，心跳只判断记录是否新鲜。
     lock = runtime.InstanceLock(config.lock)
@@ -129,5 +135,6 @@ def snapshot(config):
                 upstream=flag(lanes.get('upstream')), downstream=flag(lanes.get('downstream')),
                 upstreamBusy=flag(s.get('upstream_busy')), upPending=number(up.get('pending')),
                 upFailed=number(up.get('failed')), upReviewed=number(up.get('reviewed_24h')),
-                jevPending=number(backlog.get('pending')), reviewPending=number(mapping(review.get('queue')).get('pending')),
+                queues=dict(upstream=lane_queue(up), downstream=lane_queue(backlog)),
+                jevPending=number(backlog.get('ready', backlog.get('pending'))), reviewPending=number(mapping(review.get('queue')).get('pending')),
                 batch=number(scan.get('batch_size')), leads=number(scan.get('leads_queued')))

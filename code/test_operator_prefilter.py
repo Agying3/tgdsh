@@ -32,11 +32,22 @@ class PrefilterPanelTests(unittest.TestCase):
         self.assertIsNone(self.status(scan={'priority_mode':'false'})['prefilter']['downstream'])
         self.assertIsNone(self.status(upstream={})['prefilter']['upstream'])
 
+    def test_phase_counts_safe_and_independent(self):
+        view = self.status(jev_backlog=dict(pending=51000,ready=50000,local_pending=1000,secret='no'),
+                           upstream=dict(pending=333,ready=13,review_pending=320,jev_reused=-1))
+        self.assertEqual(view['jevPending'],50000)
+        self.assertNotIn('secret',view['queues']['downstream'])
+        self.assertEqual(view['queues']['upstream']['review_pending'],320)
+        self.assertIsNone(view['queues']['upstream']['jev_reused'])
+
     @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
     def test_priority_visible_and_cleared_on_disconnect(self):
         from playwright.sync_api import sync_playwright, expect
         static = Path(__file__).parent / 'operator_web_static'
-        status = self.status()
+        status = self.status(jev_backlog=dict(pending=50200, ready=50000, local_pending=200,
+                             local_skipped=900, jev_reused=35, replayed=7804, exhausted=0, eta_minutes=90),
+                             upstream=dict(priority_mode=True, local_pending=0, ready=23000, review_pending=17,
+                                           seconds=130, eta_minutes=None))
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
             if path == 'api/people':
@@ -57,6 +68,9 @@ class PrefilterPanelTests(unittest.TestCase):
             page.route('**/*', serve)
             page.goto('http://panel.test/')
             page.click('#statusTab')
+            expect(page.locator('.queueLane')).to_have_count(2)
+            for text in ['23,000','积压未减少','50,000','约 1.5 小时','7,804']:
+                expect(page.locator('#queueLanes')).to_contain_text(text)
             expect(page.locator('#prefilter li')).to_have_count(3)
             expect(page.locator('#priorityUp')).to_have_text('上游 · 优先处理已开启')
             expect(page.locator('#priorityDown')).to_have_text('下游 · 按常规顺序')
@@ -70,7 +84,7 @@ class PrefilterPanelTests(unittest.TestCase):
                 for night in (False, True):
                     page.evaluate("n => document.body.classList.toggle('night',n)", night)
                     with self.subTest(width=width, night=night):
-                        clipped = page.locator('#pipeline, .stage, #policyPanel, .paneBar, .policyCard, #policyRelay, .ruleLabel').evaluate_all('''els => els
+                        clipped = page.locator('#pipeline, .queueLane, .stage, #policyPanel, .paneBar, .policyCard, #policyRelay, .ruleLabel').evaluate_all('''els => els
                             .filter(el => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth)
                             .map(el => el.id || el.className)''')
                         self.assertEqual(clipped, [])
@@ -82,4 +96,5 @@ class PrefilterPanelTests(unittest.TestCase):
             status.clear()
             page.evaluate('updateStatus(true)')
             expect(page.locator('#priorityUp')).to_contain_text('连接中断')
+            expect(page.locator('#queueLanes')).to_contain_text('暂停估算')
             browser.close()

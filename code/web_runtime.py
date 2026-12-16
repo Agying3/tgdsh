@@ -25,6 +25,7 @@ import urllib.error
 import command_entry as commands
 import observer
 import jev_prefilter
+import queue_prefilter
 import review_round
 import gotd_collector
 import jev_classify
@@ -499,6 +500,8 @@ class WebRuntime:
         self.config = config
         self.gotd = _gotd_client(config)
         self.collector = collector or _default_collect
+        self._drain = queue_prefilter.DrainEstimate()
+        self._up_drain = queue_prefilter.DrainEstimate()
         self.jev = jev or observer.run_jev
         self.adapter = DirectModelAdapter(adapter) if adapter is not None else default_adapter()
         if not callable(getattr(self.adapter, "review", None)):
@@ -765,16 +768,22 @@ class WebRuntime:
             box.close()
 
     def _jev_backlog(self) -> dict:
+        scope, params = queue_prefilter.downstream_scope(self._pipeline_groups('downstream'))
         with closing(sqlite3.connect(str(self.config.database), timeout=5)) as conn:
-            row = conn.execute("""SELECT COUNT(*) AS pending,
-                SUM(CASE WHEN retry_count>0 AND dead_letter=0 THEN 1 ELSE 0 END) AS retrying,
-                SUM(CASE WHEN dead_letter=1 THEN 1 ELSE 0 END) AS exhausted,
-                MAX(CASE WHEN dead_letter=0 THEN
-                    (julianday('now')-julianday(collected_at))*86400.0 END) AS oldest_age
-                FROM messages WHERE processed=0""").fetchone()
-        pending, retrying, exhausted, oldest = row
-        return {"pending": pending - (exhausted or 0), "retrying": retrying or 0,
-                "exhausted": exhausted or 0, "stalled": (oldest or 0) > 2 * self.config.interval}
+            row = conn.execute("""SELECT count(*) FILTER (WHERE dead_letter=0),
+                count(*) FILTER (WHERE retry_count>0 AND dead_letter=0), count(*) FILTER (WHERE dead_letter=1),
+                max((julianday('now')-julianday(collected_at))*86400.0) FILTER (WHERE dead_letter=0),
+                count(*) FILTER (WHERE dead_letter=0 AND local_screen=0)
+                FROM messages WHERE processed=0""" + scope, params).fetchone()
+            skipped, reused = conn.execute("""SELECT count(*) FILTER (WHERE local_screen=2),
+                count(*) FILTER (WHERE local_screen=3) FROM messages WHERE local_screen IN (2,3)"""
+                + scope, params).fetchone()
+            replayed = conn.execute('SELECT count(*) FROM prefilter_replay WHERE replayed=1' + scope, params).fetchone()[0]
+        pending, retrying, exhausted, oldest, local = row
+        return {"pending": pending, "retrying": retrying, "exhausted": exhausted,
+                "stalled": (oldest or 0) > 2 * self.config.interval, "ready": pending - local,
+                "local_pending": local, "local_skipped": skipped, "jev_reused": reused, "replayed": replayed,
+                **self._drain.update(time.monotonic(), pending, (scope, frozenset(params), replayed, exhausted))}
 
     def start_watch(self):
         groups = gotd_collector.load_groups(self.config.groups)
@@ -808,11 +817,12 @@ class WebRuntime:
             return None
         conn = sqlite3.connect(str(self.config.database), timeout=5)
         try:
+            scope, params = queue_prefilter.downstream_scope(self._pipeline_groups('downstream'))
             row = conn.execute("""SELECT
                 MIN((julianday('now')-julianday(collected_at))*86400.0),
                 MAX((julianday('now')-julianday(collected_at))*86400.0), COUNT(*)
                 FROM messages WHERE processed=0 AND dead_letter=0
-                AND next_attempt_at<=CURRENT_TIMESTAMP""").fetchone()
+                AND next_attempt_at<=CURRENT_TIMESTAMP""" + scope, params).fetchone()
         finally:
             conn.close()
         if not row or not row[2]:
@@ -962,11 +972,11 @@ class WebRuntime:
             inserted = store.insert_messages(items)
             stored = max(inserted, sum(int(r.get("messages") or 0) for r in report if r.get("status") == "ok"))
             group_filter = self._pipeline_groups("downstream") if downstream_enabled else set()
-            pending = store.pending_batch(MAX_BATCH, group_filter) if process and downstream_enabled else []
-            skipped = [i for i in pending if jev_prefilter.noise(i['text'])]
-            if skipped:
-                store.mark_processed((i['group_peer'], i['message_id'], i['sender_peer']) for i in skipped)
-                pending = [i for i in pending if not jev_prefilter.noise(i['text'])]
+            skipped, pending = 0, []
+            if process and downstream_enabled:
+                scope, params = queue_prefilter.downstream_scope(group_filter)
+                skipped = queue_prefilter.sweep(store.conn, scope=scope, params=params)
+                pending = store.pending_batch(MAX_BATCH, group_filter, screened=True)
             priority = jev_prefilter.enabled(store.conn, 'downstream') if downstream_enabled else False
             if pending and not callable(self.jev):
                 raise RuntimeError("JEV is not configured")
@@ -984,12 +994,15 @@ class WebRuntime:
                     group_peer=key[0], message_id=key[1], sender_peer=key[2], model=result.get("model") or "",
                     answers=result.get("answers") or {}, input_tokens=int(usage.get("input_tokens") or 0),
                     output_tokens=int(usage.get("output_tokens") or 0))
-                store.mark_processed([key])
+                store.mark_processed([key], reused=not result.get('usage_owner', True))
+            if any(r.get('usage_owner') is True and r.get('cached') is False and not r.get('error') for r in results):
+                if queue_prefilter.recover_once(store.conn):
+                    skipped += queue_prefilter.sweep(store.conn, scope=scope, params=params)
         finally:
             store.close()
         result = {"stored": stored, "groups": len(report), "collector_error": collector_error,
                   "failed_groups": sum(1 for row in report if row.get("status") == "failed"),
-                  "batch_size": len(pending), "local_skipped": len(skipped), "priority_mode": priority,
+                  "batch_size": len(pending), "local_skipped": skipped, "priority_mode": priority,
                   "jev_reused": sum(1 for row in results if not row.get('error') and not row.get('usage_owner', True)),
                   "jev_errors": sum(1 for row in results if row.get("error"))}
         if process and upstream_enabled and self._upstream_thread is None:
@@ -1095,7 +1108,9 @@ class WebRuntime:
                                                        threshold=self.config.threshold,
                                                        allowed_groups=self._pipeline_groups("upstream"))
         try:
-            return pipeline.status()
+            status = pipeline.status()
+            status.update(self._up_drain.update(time.monotonic(), status['pending'], pipeline.allowed_groups))
+            return status
         finally:
             pipeline.close()
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import jev_prefilter
+import queue_prefilter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -231,6 +232,8 @@ class TelegramStore:
             self._scrub_legacy_text()
         self.conn.commit()
 
+        queue_prefilter.install(self.conn, 'messages')
+
     def _scrub_legacy_text(self) -> None:
         for row in self.conn.execute("SELECT run_id,details_json FROM scan_runs").fetchall():
             self.conn.execute("UPDATE scan_runs SET details_json=? WHERE run_id=?", (sanitize_json_blob(row["details_json"], {}), row["run_id"]))
@@ -434,16 +437,12 @@ class TelegramStore:
         rows = self.conn.execute("SELECT * FROM messages WHERE group_peer=? AND processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP ORDER BY CAST(message_id AS INTEGER) LIMIT ?", (str(group_peer), int(limit))).fetchall()
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"], "sender_peer": row["sender_peer"], "sender": row["sender"], "time": row["message_time"], "text": row["text"], "mentions": json.loads(row["mentions_json"]), "context": json.loads(row["context_json"]), "source_file": row["source_file"]} for row in rows]
 
-    def pending_batch(self, limit: int, group_peers: Iterable[str] | None = None) -> list[dict]:
+    def pending_batch(self, limit: int, group_peers: Iterable[str] | None = None, *, screened=False) -> list[dict]:
         """Return one globally ordered, bounded batch across all monitored groups."""
-        peers = [str(peer).lstrip("@").casefold() for peer in (group_peers or []) if str(peer)]
-        where = "processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP"
-        params: list[object] = []
-        if group_peers is not None:
-            if not peers:
-                return []
-            where += " AND lower(ltrim(group_peer,'@')) IN (" + ",".join("?" for _ in peers) + ")"
-            params.extend(peers)
+        scope, params = queue_prefilter.downstream_scope(group_peers)
+        where = "processed=0 AND dead_letter=0 AND next_attempt_at<=CURRENT_TIMESTAMP" + scope
+        if screened:
+            where += " AND local_screen=1"
         count = self.conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM messages WHERE {where} LIMIT ?)",
                                   [*params, jev_prefilter.HIGH_WATER]).fetchone()[0]
         priority = jev_prefilter.priority_mode(self.conn, 'downstream', count)
@@ -479,10 +478,10 @@ class TelegramStore:
         self.conn.commit()
         return count
 
-    def mark_processed(self, keys: Iterable[tuple[str, str, str]]) -> int:
+    def mark_processed(self, keys: Iterable[tuple[str, str, str]], *, reused=False) -> int:
         count = 0
         for group_peer, message_id, sender_peer in keys:
-            cur = self.conn.execute("UPDATE messages SET processed=1,retry_count=0,next_attempt_at=CURRENT_TIMESTAMP,last_error='',dead_letter=0 WHERE group_peer=? AND message_id=? AND COALESCE(sender_peer,'')=? AND processed=0", (str(group_peer), str(message_id), str(sender_peer or "")))
+            cur = self.conn.execute("UPDATE messages SET processed=1,local_screen=CASE WHEN ? THEN 3 ELSE local_screen END,retry_count=0,next_attempt_at=CURRENT_TIMESTAMP,last_error='',dead_letter=0 WHERE group_peer=? AND message_id=? AND COALESCE(sender_peer,'')=? AND processed=0", (reused, str(group_peer), str(message_id), str(sender_peer or "")))
             count += cur.rowcount
         self.conn.commit()
         return count

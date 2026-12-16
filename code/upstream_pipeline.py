@@ -6,6 +6,7 @@ from contextlib import closing
 import json
 import os
 import jev_prefilter
+import queue_prefilter
 import hashlib
 import html
 import re
@@ -374,16 +375,26 @@ class UpstreamPipeline:
                     self.db.execute('ALTER TABLE upstream_review_queue ADD COLUMN screened_at TEXT')
                     self.db.execute('UPDATE upstream_review_queue SET screened_at=updated_at WHERE score IS NOT NULL')
 
+        queue_prefilter.install(self.db, 'upstream_review_queue')
+
     def close(self):
         self.db.close()
 
     def status(self):
-        rows = self.db.execute("SELECT status,COUNT(*) AS n FROM upstream_review_queue GROUP BY status").fetchall()
-        counts = {"pending": 0, "screened": 0, "reviewed": 0}
-        counts.update({row["status"]: row["n"] for row in rows})
+        scope, params = self._scope('q.group_peer', 'g.handle')
+        counts = dict(self.db.execute("""SELECT
+            count(*) FILTER (WHERE q.status='pending') AS pending,
+            count(*) FILTER (WHERE q.status='screened') AS screened,
+            count(*) FILTER (WHERE q.status='reviewed') AS reviewed,
+            count(*) FILTER (WHERE q.status='pending' AND q.last_error<>'') AS failed,
+            count(*) FILTER (WHERE q.status='pending' AND q.score IS NULL AND q.local_screen=0) AS local_pending,
+            count(*) FILTER (WHERE q.status='pending' AND q.score IS NULL AND q.local_screen=1) AS ready,
+            count(*) FILTER (WHERE q.status='pending' AND q.score IS NOT NULL) AS review_pending,
+            count(*) FILTER (WHERE q.local_screen=2) AS local_skipped,
+            count(*) FILTER (WHERE q.local_screen=3) AS jev_reused
+            FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) WHERE 1""" + scope, params).fetchone())
         counts["priority_mode"] = jev_prefilter.enabled(self.db, "upstream")
         counts["profiles"] = self.db.execute("SELECT COUNT(*) FROM upstream_profiles").fetchone()[0]
-        counts["failed"] = self.db.execute("SELECT COUNT(*) FROM upstream_review_queue WHERE status='pending' AND last_error<>''").fetchone()[0]
         counts["suppliers"] = self.db.execute("SELECT COUNT(*) FROM upstream_profiles WHERE decision='supplier'").fetchone()[0]
         counts["observing"] = counts["profiles"] - counts["suppliers"]
         counts["screened_24h"], counts["reviewed_24h"] = self.db.execute("""
@@ -458,10 +469,11 @@ class UpstreamPipeline:
                             (*key, json.dumps(sanitize_record(item), ensure_ascii=False)))
         self.db.commit()
         scope, params = self._scope("q.group_peer", "g.handle")
+        skipped = queue_prefilter.sweep(self.db, upstream=True, scope=scope, params=params)
         # @ADR-0006：反复失败的旧消息不能占满整批，同时给到期重试留出位置。
         limit = max(0, int(limit))
         pending = ("SELECT q.* FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) "
-                   "WHERE q.status='pending' " + scope)
+                   "WHERE q.status='pending' AND (q.local_screen=1 OR q.score IS NOT NULL) " + scope)
         depth = self.db.execute("SELECT count(*) FROM (" + pending.replace('SELECT q.*', 'SELECT 1') +
                                 " AND q.score IS NULL AND (q.last_error='' OR q.updated_at<=datetime('now','-60 seconds')) LIMIT ?)",
                                 (*params, jev_prefilter.HIGH_WATER)).fetchone()[0]
@@ -505,26 +517,25 @@ class UpstreamPipeline:
                 return item, score, None, strip_credentials(f"{type(exc).__name__}: {exc}")[:500]
 
         tasks, keys, futures = [], [], {}
-        skipped = reused = 0
+        shared = set()
+        reused = 0
         model = os.getenv('TYPESAFE_MODEL', 'jev-latest')
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for row in rows:
                 item = json.loads(row['payload_json'])
                 score = row['score']
                 key = future = None
-                if score is None and jev_prefilter.noise(item['text']):
-                    skipped += 1
-                elif score is None:
+                if score is None:
                     day = str(item.get('time') or row['created_at'])[:10]
                     key = jev_prefilter.repeat_key(item, 'upstream', model, day)
                     cached = key and self.db.execute(
                         'SELECT score FROM upstream_jev_cache WHERE cache_key=?', (key,)).fetchone()
                     if cached:
                         score = cached[0]
-                        reused += 1
+                        shared.add(len(tasks))
                     elif key in futures:
                         future = futures[key]
-                        reused += 1
+                        shared.add(len(tasks))
                     else:
                         future = pool.submit(classify, item)
                         if key:
@@ -535,12 +546,15 @@ class UpstreamPipeline:
         with self.db:
             self.db.executemany('INSERT OR IGNORE INTO upstream_jev_cache(cache_key, score) VALUES(?,?)',
                                 [(k, result[1]) for k, result in zip(keys, outcomes) if k and result[1] is not None])
-            for row, (item, score, verdict, error) in zip(rows, outcomes):
+            for index, (row, (item, score, verdict, error)) in enumerate(zip(rows, outcomes)):
+                did_reuse = index in shared and score is not None
+                reused += int(did_reuse)
                 key = (row["group_peer"], row["message_id"], row["sender_peer"])
                 self.db.execute("UPDATE upstream_review_queue SET attempts=attempts+1,score=?,last_error=?,"
+                                "local_screen=CASE WHEN ? THEN 3 ELSE local_screen END,"
                                 "screened_at=CASE WHEN ? IS NOT NULL THEN COALESCE(screened_at,CURRENT_TIMESTAMP) END,"
                                 "updated_at=CURRENT_TIMESTAMP WHERE group_peer=? AND message_id=? AND sender_peer=?",
-                                (score, error, score, *key))
+                                (score, error, did_reuse, score, *key))
                 if error:
                     failed += 1
                 elif verdict is None:

@@ -257,7 +257,7 @@ function renderPrefilter(s) {
   const box = $('prefilter'), rules = s?.prefilter;
   if (rules) {
     box.hidden = false;
-    $('repeatRule').textContent = `同日、同群、同账号，至少 ${rules.minLength} 个字符的相同文案，模型、策略和上下文一致时可复用成功的初筛结果。复核逐条进行。`;
+    $('repeatRule').textContent = `同日同账号的相同长文案（至少 ${rules.minLength} 字符），模型、策略和上下文一致时复用同群初筛结果。无上下文的供求文案可跨群复用，忽略首尾装饰。每条独立复核。`;
     $('priorityRule').querySelector('.watermarks').replaceChildren(
       node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
     $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算。从最新 ${rules.window} 条中优先处理询价、供货等消息，最多占可用名额的 ${rules.percent}%。其余按入队顺序处理，不丢消息。`;
@@ -308,13 +308,52 @@ function renderPolicy(p) {
     node('code','',`JEV · ${p.models?.jev || '未知'}`),node('code','',`复核 · ${p.models?.review || '未知'}`));
 }
 
-// 上游目前只上报整条队列，不能将它当作 JEV 积压，也不能将复核次数当作新增人数。
+// 旧版本只上报整条上游队列，不能从总数推算分阶段积压。
+function renderQueueLanes(s, scope) {
+  const box = $('queueLanes');
+  if (!box) return;
+  box.replaceChildren();
+  const fmt = n => Number.isSafeInteger(n) ? n.toLocaleString('zh-CN') : '—';
+  function estimate(q) {
+    if (scope.includes('连接中断') || !s.running || !['healthy','degraded'].includes(s.state)) return '暂停估算';
+    if (q.local_pending == null) return '未记录';
+    if (q.eta_minutes === 0) return '无积压';
+    if (q.eta_minutes == null) return q.seconds ? '积压未减少' : '采样中';
+    const m = q.eta_minutes;
+    return m < 60 ? `约 ${m} 分` : `约 ${(m / 60).toFixed(1)} 小时`;
+  }
+  for (const [key, label] of [['upstream','上游'], ['downstream','下游']]) {
+    const q = s?.queues?.[key];
+    if (!q || s[key] === false || q.local_pending == null) continue;
+    const lane = node('div','queueLane');
+    const head = node('strong','',label);
+    head.prepend(icon(key === 'upstream' ? 'up' : 'down'));
+    lane.append(head);
+    for (const [title,value] of [['待预筛',fmt(q.local_pending)], ['已过滤',fmt(q.local_skipped)],
+      ['已复用',fmt(q.jev_reused)], ['待 JEV',fmt(q.ready)],
+      ['待复核',fmt(key === 'upstream' ? q.review_pending : s.reviewPending)],
+      [key === 'upstream' ? '上游预计清空' : '初筛预计清空',estimate(q)]]) {
+      const cell = node('span','',title);
+      cell.append(node('b','',value));
+      lane.append(cell);
+    }
+    box.append(lane);
+  }
+  if (!box.childElementCount) return;
+  const down = s.queues.downstream;
+  let note = '已过滤、已复用按当前范围累计。预计时间按近 10 分钟净减少量估算，至少采样 2 分钟。';
+  if (s.downstream && (down?.replayed || down?.exhausted)) {
+    note += ` 下游历史失败已回队 ${fmt(down.replayed)} 条，重试耗尽 ${fmt(down.exhausted)} 条。`;
+  }
+  box.append(node('small','',note));
+}
 let activeStage = -1;
 function renderPipeline(s, scope) {
   const fmt = (n,unit=' 条') => Number.isSafeInteger(n) ? n.toLocaleString('zh-CN') + unit : '未记录';
   const users = people.filter(p => !p.contacted);
+  renderQueueLanes(s, scope);
   const stages = [
-    ['JEV 初筛', '下游待筛',fmt(s?.jevPending), `下游最近一批：${fmt(s?.batch)}。上游队列待处理：${fmt(s?.upPending)}（含初筛与复核，未单列）。`],
+    ['JEV 初筛', '下游待筛',fmt(s?.jevPending), `下游最近一批：${fmt(s?.batch)}。上游队列待处理：${fmt(s?.upPending)}（含初筛与复核）。`],
     ['LLM 复核','下游待复核',fmt(s?.reviewPending), `上游近 24 小时复核：${fmt(s?.upReviewed)}。上游处理失败：${fmt(s?.upFailed)}。`],
     ['目标名单','未联系',fmt(users.length,' 人'), `当前名单：上游 ${users.filter(p=>p.up).length} 人，下游 ${users.filter(p=>p.down).length} 人，双向账号只计一次。下游上批新增通知：${fmt(s?.leads)}。`]
   ];
@@ -639,7 +678,7 @@ function showLogin(message = '') {
   csrf = ''; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
   newNumbers.clear(); resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
   activeStage = -1; $('petNote').hidden = $('stageInfo').hidden = true;
-  for (const id of ['stages','stageInfo','filters']) $(id).replaceChildren();
+  for (const id of ['stages','stageInfo','filters','queueLanes']) $(id).replaceChildren();
   $('dialog').close();
   document.querySelectorAll('.filterExit,.rowExit').forEach(el => el.remove());
   for (const id of ['rows','detail','content','groups','sync','toast','position']) $(id).replaceChildren();

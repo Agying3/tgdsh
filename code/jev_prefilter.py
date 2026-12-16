@@ -22,9 +22,22 @@ _SIGNAL = re.compile(
 _MASK = re.compile(r"\[(?:telegram-[\w-]+|email|phone|credential|redacted)\]", re.I)
 
 
+_CHAT = re.compile(
+    r'(?:[哈嘿嘻呵]{2,}|[嗯哦噢啊额唉哎]{1,6}|[好行对]的呀|早上好|晚上好|大家好|晚安啦|'
+    r'好耶|确实|原来如此|知道了|明白了|了解了|不客气|谢谢(?:大佬|老板|分享)|感谢(?:分享|大佬|老板)?|'
+    r'牛[啊逼批]|厉害了?|笑死我了|绷不住了?|路过|打卡|签到(?:成功)?|冒泡|吃瓜|围观|'
+    r'good night|thanks?|thx|lol+|lmao|/start|/help|/签到)(?:[!。~. ]|[\U0001F300-\U0001FAFF])*', re.I)
+_UNRELATED = re.compile(r'赌场|博彩|百家乐|真人棋牌|体育下注|色情直播|成人福利视频|同城约炮|免费看片|六合彩|棋牌娱乐|老虎机|真人视讯')
+_PROMO = re.compile(r'注册送|首充|送彩金|充值返|返水|下注|开户|进群|加群|点击进入|免费领取|https?://|t\.me/', re.I)
+_PROTECT = re.compile(r'cc|claude|max|api|中转|模型|号池|现签|签名|注入|渠道|供货|求购|采购|收量|询价|转售|上游|下游|并发|rpm|[?？]', re.I)
+_OFFER = re.compile(r'供货|供应|直供|自营|现签|转售|批发|出售|中转|求购|采购|收量|报价|提供|对接|有货|量大|合作|出租|接入|招代理')
+
+
 def noise(text):
     value = unicodedata.normalize('NFKC', text or '').strip()
-    if _ACK.fullmatch(value):
+    if _ACK.fullmatch(value) or _CHAT.fullmatch(value):
+        return True
+    if _UNRELATED.search(value) and _PROMO.search(value) and not _PROTECT.search(value):
         return True
     # Keep questions, currency, numbers and symbols that might be order replies.
     return all(ch in ' !。.~、,，…\n\t\r\u200d\ufe0f' or 0x1F300 <= ord(ch) <= 0x1FAFF
@@ -39,9 +52,16 @@ def repeat_key(item, lane, model, day):
     if (not day or not peer.isdecimal() or not item.get('group_peer') or len(text) < MIN_REPEAT_LENGTH
             or _MASK.search(text) or item.get('mentions')):
         return None
-    payload = ['v1', lane, model, os.getenv('TYPESAFE_CACHE_EPOCH', '1'),
+    group = item['group_peer']
+    if _OFFER.search(text) and not any(item.get(k) for k in ('context', 'context_before', 'context_after')):
+        # Ignore decoration only at the edges. Amounts, negation, URLs and contacts stay significant.
+        clean = text.strip('✨🔥⭐🚀📣📢💎🌟★☆ \t\r\n')
+        clean = re.sub(r'\s+', ' ', clean)
+        if len(clean) >= MIN_REPEAT_LENGTH:
+            text, group = clean, None
+    payload = ['v2', lane, model, os.getenv('TYPESAFE_CACHE_EPOCH', '1'),
                item.get('target_profile') or os.getenv('JEV_TARGET_PROFILE', 'default'),
-               day, item['group_peer'], peer, item.get('sender'), text,
+               day, group, peer, item.get('sender'), text,
                item.get('context'), item.get('context_before'), item.get('context_after')]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
