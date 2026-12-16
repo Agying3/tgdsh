@@ -446,15 +446,17 @@ class TelegramStore:
         count = self.conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM messages WHERE {where} LIMIT ?)",
                                   [*params, jev_prefilter.HIGH_WATER]).fetchone()[0]
         priority = jev_prefilter.priority_mode(self.conn, 'downstream', count)
-        rows = self.conn.execute(f"""SELECT * FROM messages WHERE {where}
+        # 补读历史时按实际发送日隔离文案，与上游初筛使用相同的 UTC 日期。
+        fields = "*, COALESCE(date(message_time,'unixepoch'),date(message_time),date(collected_at)) AS screen_day"
+        rows = self.conn.execute(f"""SELECT {fields} FROM messages WHERE {where}
             ORDER BY collected_at, group_peer, CAST(message_id AS INTEGER) LIMIT ?""", [*params, int(limit)]).fetchall()
         if priority:
-            recent = self.conn.execute(f"SELECT * FROM messages WHERE {where} ORDER BY rowid DESC LIMIT ?",
+            recent = self.conn.execute(f"SELECT {fields} FROM messages WHERE {where} ORDER BY rowid DESC LIMIT ?",
                                        [*params, jev_prefilter.WINDOW]).fetchall()
             rows = jev_prefilter.prioritize(rows, recent, limit, lambda r: r['text'])
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"],
                  "sender_peer": row["sender_peer"], "sender": row["sender"],
-                 "time": row["message_time"], "text": row["text"], "screen_day": row["collected_at"][:10],
+                 "time": row["message_time"], "text": row["text"], "screen_day": row["screen_day"],
                  "mentions": json.loads(row["mentions_json"]),
                  "context": json.loads(row["context_json"]),
                  "source_file": row["source_file"]} for row in rows]

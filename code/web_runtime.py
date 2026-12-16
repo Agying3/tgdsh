@@ -25,6 +25,7 @@ import urllib.error
 import command_entry as commands
 import observer
 import jev_prefilter
+import jev_joint
 import queue_prefilter
 import review_round
 import gotd_collector
@@ -503,6 +504,7 @@ class WebRuntime:
         self._drain = queue_prefilter.DrainEstimate()
         self._up_drain = queue_prefilter.DrainEstimate()
         self.jev = jev or observer.run_jev
+        self.joint = jev_joint.JointScreen(config.database, config.target_profile) if jev is None else None
         self.adapter = DirectModelAdapter(adapter) if adapter is not None else default_adapter()
         if not callable(getattr(self.adapter, "review", None)):
             raise TypeError("adapter must supply review(candidate)")
@@ -982,7 +984,11 @@ class WebRuntime:
                 raise RuntimeError("JEV is not configured")
             for item in pending:
                 item["target_profile"] = self.config.target_profile
-            results = self.jev(pending, workers=4, store=store) if pending else []
+            options = {}
+            if pending and self.joint and upstream_enabled:
+                up_groups = self._pipeline_groups('upstream')
+                options['joint'] = lambda item: self.joint.classify(item, 'downstream', up_groups)
+            results = self.jev(pending, workers=4, store=store, **options) if pending else []
             for result in results:
                 item = result["item"]
                 key = (str(item["group_peer"]), str(item["message_id"]), str(item.get("sender_peer") or ""))
@@ -1093,7 +1099,13 @@ class WebRuntime:
             operator_notes = pipeline.process_operator_notes(review=review, limit=min(limit, 5))
             items = pipeline.pull_shared_messages(limit, quiet=QUIET_SECONDS if scheduled else 0,
                                                   max_wait=self.config.interval)
+            share = self.joint and self._pipeline_enabled('downstream_enabled', default=True)
+            down_groups = self._pipeline_groups('downstream') if share else None
             def classify(item):
+                if share:
+                    result = self.joint.classify(item, 'upstream', down_groups)
+                    if result is not None:
+                        return result
                 return jev_classify.classify_upstream(
                     observer.redact_public_text(item.get("sender") or "public-group participant"),
                     observer.redact_public_text(item["text"]))

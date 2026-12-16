@@ -165,7 +165,7 @@ def validate_jev_answers(answers):
         raise ValueError("JEV response has invalid relevance Noul")
 
 
-def run_jev(items, workers=12, store=None):
+def run_jev(items, workers=12, store=None, *, joint=None):
     import jev_classify
     model_name = __import__("os").environ.get("TYPESAFE_MODEL", "jev-latest")
     representatives = {}
@@ -197,8 +197,12 @@ def run_jev(items, workers=12, store=None):
     def one(pair):
         key, item = pair
         try:
-            raw = jev_classify.classify_public("public-group participant", redact_public_text(item["text"]), [redact_public_text(x) for x in item.get("context") or []], target_profile=item.get("target_profile"))
+            raw = joint(item) if joint else None
+            if raw is None:
+                raw = jev_classify.classify_public("public-group participant", redact_public_text(item["text"]), [redact_public_text(x) for x in item.get("context") or []], target_profile=item.get("target_profile"))
             result = {"answers": raw.get("answers", {}), "usage": raw.get("usage", {}), "model": raw.get("model"), "cached": False, "error": None}
+            if raw.get('joint_key'):
+                result.update(cached=raw['joint_cached'], joint_key=raw['joint_key'])
             validate_jev_answers(result["answers"])
             return key, result
         except Exception as exc:
@@ -214,10 +218,11 @@ def run_jev(items, workers=12, store=None):
     output = []
     claimed = set()
     for item, key in zip(items, item_keys):
-        owner = key in cache_miss_keys and key not in claimed
+        result = classified[key]
+        owner = key in cache_miss_keys and key not in claimed and not result.get("cached")
         if owner:
             claimed.add(key)
-        output.append({"item": item, **classified[key], "cache_key": key, "usage_owner": owner})
+        output.append({"item": item, **result, "cache_key": result.get("joint_key", key), "usage_owner": owner})
     return output
 
 

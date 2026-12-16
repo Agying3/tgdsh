@@ -257,7 +257,7 @@ function renderPrefilter(s) {
   const box = $('prefilter'), rules = s?.prefilter;
   if (rules) {
     box.hidden = false;
-    $('repeatRule').textContent = `同日同账号的相同长文案（至少 ${rules.minLength} 字符），模型、策略和上下文一致时复用同群初筛结果。无上下文的供求文案可跨群复用，忽略首尾装饰。每条独立复核。`;
+    $('repeatRule').textContent = `同日同账号的相同文案，普通长文至少 ${rules.minLength} 字符，产品明确的独立供求文案至少 12 字符。模型、策略和上下文须一致。无上下文的供求文案可跨群复用。上下游同时开启且范围重合时，同一条无上下文消息可一次取两分，各自复核。`;
     $('priorityRule').querySelector('.watermarks').replaceChildren(
       node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
     $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算。从最新 ${rules.window} 条中优先处理询价、供货等消息，最多占可用名额的 ${rules.percent}%。其余按入队顺序处理，不丢消息。`;

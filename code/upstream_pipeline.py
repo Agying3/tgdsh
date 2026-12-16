@@ -496,9 +496,12 @@ class UpstreamPipeline:
         # @ADR-0006：联网时不占共享库写锁；并行请求只返回结果，按消息顺序串行保存档案。
         def evaluate(task):
             item, score, future = task
+            joint_hit = False
             try:
                 if future is not None:
-                    score = _score(future.result())
+                    response = future.result()
+                    score = _score(response)
+                    joint_hit = isinstance(response, dict) and response.get('joint_cached', False)
                 verdict = None
                 if score is not None and score > self.threshold:
                     if not item.get("context_before") and not item.get("context_after"):
@@ -511,10 +514,10 @@ class UpstreamPipeline:
                         verdict = _validate(answer, item)
                     except OutOfScopeEvidence:
                         # 不相关的有效原话结束本次筛选，不生成档案。网络故障和缺失证据仍可重试。
-                        return item, score, None, ""
-                return item, score, verdict, ""
+                        return item, score, None, "", joint_hit
+                return item, score, verdict, "", joint_hit
             except Exception as exc:
-                return item, score, None, strip_credentials(f"{type(exc).__name__}: {exc}")[:500]
+                return item, score, None, strip_credentials(f"{type(exc).__name__}: {exc}")[:500], joint_hit
 
         tasks, keys, futures = [], [], {}
         shared = set()
@@ -528,6 +531,12 @@ class UpstreamPipeline:
                 if score is None:
                     day = str(item.get('time') or row['created_at'])[:10]
                     key = jev_prefilter.repeat_key(item, 'upstream', model, day)
+                    if key:
+                        # 旧上游队列未复制原消息的提及和上下文。复用前也要检查原记录。
+                        original = self.db.execute("""SELECT mentions_json,context_json FROM messages
+                            WHERE group_peer=? AND message_id=? AND sender_peer=?""", _key(item)).fetchone()
+                        if original and any(json.loads(value) for value in original):
+                            key = None
                     cached = key and self.db.execute(
                         'SELECT score FROM upstream_jev_cache WHERE cache_key=?', (key,)).fetchone()
                     if cached:
@@ -546,8 +555,8 @@ class UpstreamPipeline:
         with self.db:
             self.db.executemany('INSERT OR IGNORE INTO upstream_jev_cache(cache_key, score) VALUES(?,?)',
                                 [(k, result[1]) for k, result in zip(keys, outcomes) if k and result[1] is not None])
-            for index, (row, (item, score, verdict, error)) in enumerate(zip(rows, outcomes)):
-                did_reuse = index in shared and score is not None
+            for index, (row, (item, score, verdict, error, joint_hit)) in enumerate(zip(rows, outcomes)):
+                did_reuse = bool(joint_hit or (index in shared and score is not None))
                 reused += int(did_reuse)
                 key = (row["group_peer"], row["message_id"], row["sender_peer"])
                 self.db.execute("UPDATE upstream_review_queue SET attempts=attempts+1,score=?,last_error=?,"
