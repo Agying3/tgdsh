@@ -33,6 +33,56 @@ class PrefilterTests(unittest.TestCase):
         self.up = UpstreamPipeline(self.cfg.database, self.cfg.outbox)
         self.addCleanup(self.up.close)
 
+    def test_pressure_rule_keeps_short_and_contextual_buyer_or_supplier_signals(self):
+        long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3
+        self.assertGreater(len(long_generic), pf.PRESSURE_MAX_LENGTH)
+        self.assertTrue(pf.pressure_skip(long_generic))
+        self.assertFalse(pf.pressure_skip('多少钱？'))
+        self.assertFalse(pf.pressure_skip('想采购 CCmax 中转，麻烦发价格和并发信息。' * 2))
+        self.assertFalse(pf.pressure_skip(long_generic, ['上面有人问 CCmax 中转的价格']))
+        self.assertFalse(pf.pressure_skip(long_generic, [{'text': '提供 CCmax 中转，现签'}]))
+        token_interest = 'Looking to buy AI tokens or credits for usage. ' + 'Need stable access for regular work. ' * 3
+        self.assertGreater(len(token_interest), pf.PRESSURE_MAX_LENGTH)
+        self.assertFalse(pf.pressure_skip(token_interest))
+        obfuscated_offer = '源头 Ai 现\u200b货批\u200b发，提供 Deep\u200bSeek / Kimi 模型资源。' + long_generic
+        self.assertFalse(pf.pressure_skip(obfuscated_offer))
+        model_offer = 'DeepSeek V4 and Kimi access are available for testing. ' + long_generic
+        self.assertFalse(pf.pressure_skip(model_offer))
+
+    def test_pressure_rule_applies_to_new_unchecked_rows_in_both_lanes(self):
+        long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3
+        downstream = [msg(0, long_generic), msg(1, long_generic), msg(2, '多少钱？'),
+                      msg(3, long_generic, context=['有人问 CCmax 中转价格'])]
+        self.store.insert_messages(downstream)
+        # Rows already allowed through local screening must not be retroactively skipped.
+        self.store.conn.execute("UPDATE messages SET local_screen=? WHERE message_id='0'", (queue.READY,))
+        self.store.conn.commit()
+        with patch.object(pf, 'PRESSURE_HIGH_WATER', 1):
+            scope, params = queue.downstream_scope(['g'])
+            self.assertEqual(queue.sweep(self.store.conn, scope=scope, params=params), 1)
+        self.assertEqual([tuple(r) for r in self.store.conn.execute(
+            'SELECT message_id,local_screen FROM messages ORDER BY message_id')],
+            [('0', queue.READY), ('1', queue.SKIPPED), ('2', queue.READY), ('3', queue.READY)])
+
+        upstream = [msg(11, long_generic), msg(12, '有 CCmax 中转吗？'),
+                    msg(13, long_generic, context_before=['稳定提供 CCmax 中转'])]
+        with patch.object(pf, 'PRESSURE_HIGH_WATER', 1):
+            self.up.process_batch(upstream, classify=self.fail, review=self.fail, limit=0)
+        self.assertEqual([tuple(r) for r in self.up.db.execute(
+            'SELECT message_id,status,local_screen FROM upstream_review_queue ORDER BY message_id')],
+            [('11', 'screened', queue.SKIPPED), ('12', 'pending', queue.READY),
+             ('13', 'pending', queue.READY)])
+        # Below the real threshold, the same long text remains eligible for JEV.
+        self.store.insert_messages([msg(4, long_generic)])
+        scope, params = queue.downstream_scope(['g'])
+        self.assertEqual(queue.sweep(self.store.conn, scope=scope, params=params), 0)
+        self.assertEqual(self.store.conn.execute(
+            "SELECT local_screen FROM messages WHERE message_id='4'").fetchone()[0], queue.READY)
+        self.up.process_batch([msg(14, long_generic)], classify=self.fail, review=self.fail, limit=0)
+        self.assertEqual(tuple(self.up.db.execute(
+            "SELECT status,local_screen FROM upstream_review_queue WHERE message_id='14'").fetchone()),
+            ('pending', queue.READY))
+
     def test_runtime_noise_preserved_without_fake_jev_answers(self):
         for text in ['有吗？', '？', '0.65', '收', '出', '收到，求个渠道', '👍 可以接吗', '价格？']:
             self.assertFalse(pf.noise(text))

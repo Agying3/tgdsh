@@ -56,19 +56,46 @@ def sweep(db, *, upstream=False, scope='', params=()):
         field, rid = 'text', 'rowid'
         eligible = 'processed=0 AND dead_letter=0'
         finish = "processed=1,last_error='',retry_count=0"
+    depth_sql = ("SELECT count(*) FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) "
+                 "WHERE q.status='pending' AND q.score IS NULL AND q.local_screen IN (0,1)" + scope
+                 if upstream else "SELECT count(*) FROM messages WHERE processed=0 AND dead_letter=0 "
+                 "AND next_attempt_at<=CURRENT_TIMESTAMP AND local_screen IN (0,1)" + scope)
+    pressure = db.execute(depth_sql, params).fetchone()[0] >= jev_prefilter.PRESSURE_HIGH_WATER
     top = db.execute(f'SELECT max(rowid) FROM {table}').fetchone()[0] or 0
     select = eligible.replace('status=', 'q.status=') if upstream else eligible
     cursor = skipped = 0
     while cursor < top:
-        rows = db.execute(f'SELECT {rid},{field} FROM {source} WHERE local_screen=0 AND {select} '
-                          f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
-                          (cursor, top, *params)).fetchall()
+        if upstream:
+            rows = db.execute(f'SELECT {rid},{field} FROM {source} WHERE local_screen=0 AND {select} '
+                              f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
+                              (cursor, top, *params)).fetchall()
+        else:
+            rows = db.execute(f'SELECT {rid},{field},context_json FROM {source} WHERE local_screen=0 AND {select} '
+                              f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
+                              (cursor, top, *params)).fetchall()
         if not rows:
             break
         keep, drop = [], []
-        for rid_value, raw in rows:
-            text = json.loads(raw)['text'] if upstream else raw
-            (drop if jev_prefilter.noise(text) else keep).append(rid_value)
+        for row in rows:
+            rid_value, raw = row[0], row[1]
+            if upstream:
+                try:
+                    item = json.loads(raw)
+                except (TypeError, ValueError):
+                    item = {}
+                text = item.get('text', '') if isinstance(item, dict) else ''
+                context = [] if not isinstance(item, dict) else sum(
+                    [v if isinstance(v, list) else [v] for k in ('context', 'context_before', 'context_after')
+                     if (v := item.get(k))], [])
+            else:
+                text = raw
+                try:
+                    context = json.loads(row[2] or '[]')
+                except (TypeError, ValueError):
+                    context = []
+            # Pressure only applies to unchecked rows; already-ready backlog is left intact.
+            drop_row = jev_prefilter.noise(text) or (pressure and jev_prefilter.pressure_skip(text, context))
+            (drop if drop_row else keep).append(rid_value)
         with db:
             for ids, assignment in [(keep, f'local_screen={READY}'), (drop, f'local_screen={SKIPPED},{finish}')]:
                 if ids:

@@ -260,7 +260,7 @@ function renderPrefilter(s) {
     $('repeatRule').textContent = `同日同账号的相同文案，普通长文至少 ${rules.minLength} 字符，产品明确的独立供求文案至少 12 字符。模型、策略和上下文须一致。无上下文的供求文案可跨群复用。上下游同时开启且范围重合时，同一条无上下文消息可一次取两分，各自复核。`;
     $('priorityRule').querySelector('.watermarks').replaceChildren(
       node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
-    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算。从最新 ${rules.window} 条中优先处理询价、供货等消息，最多占可用名额的 ${rules.percent}%。其余按入队顺序处理。单个方向待初筛和待复核合计达到 ${rules.high} 条时，跳过发出超过 7 天的待办，保留原消息和已有线索。`;
+    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算：${rules.high} 条开启优先处理，降至 ${rules.low} 条关闭。当前待处理积压达到 5,000 条时启用保守保护，低于 5,000 条时关闭；只作用于尚未本地预筛的消息。优先保留短消息及正文/上下文含产品或供求信号的消息；超过 50 字且正文与上下文均无相关信号的消息会跳过 JEV，原文仍保留。超过 7 天的待办仍按原规则跳过。`;
   }
   for (const [lane, id, title] of [['upstream','priorityUp','上游'],['downstream','priorityDown','下游']]) {
     const badge = $(id), mode = rules?.[lane], enabled = s?.reportedMode?.[lane];

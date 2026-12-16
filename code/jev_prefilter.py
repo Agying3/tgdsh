@@ -8,6 +8,9 @@ import unicodedata
 HIGH_WATER = 500
 LOW_WATER = 200
 WINDOW = 300
+# Only apply the conservative long-message rule once a lane reaches this backlog.
+PRESSURE_HIGH_WATER = 5000
+PRESSURE_MAX_LENGTH = 50
 MIN_REPEAT_LENGTH = 30
 MIN_OFFER_LENGTH = 12
 PRIORITY_PERCENT = 70
@@ -31,7 +34,7 @@ _CHAT = re.compile(
 _UNRELATED = re.compile(r'赌场|博彩|百家乐|真人棋牌|体育下注|色情直播|成人福利视频|同城约炮|免费看片|六合彩|棋牌娱乐|老虎机|真人视讯')
 _PROMO = re.compile(r'注册送|首充|送彩金|充值返|返水|下注|开户|进群|加群|点击进入|免费领取|https?://|t\.me/', re.I)
 _PROTECT = re.compile(r'cc|claude|max|api|中转|模型|号池|现签|签名|注入|渠道|供货|求购|采购|收量|询价|转售|上游|下游|并发|rpm|[?？]', re.I)
-_PRODUCT = re.compile(r'cc\s*max|claude|中转|号池|现签|api\b|kiro|gemini|gpt|awsb?', re.I)
+_PRODUCT = re.compile(r'cc\s*max|claude|中转|号池|现签|api\b|kiro|gemini|gpt|awsb?|tokens?\b|credits?\b|quota\b|词元|deepseek|kimi|qwen|doubao|moonshot|minimax|混元|通义|千问', re.I)
 _TRADE = re.compile(r'供货|供应|直供|自营|转售|批发|出售|求购|采购|收量|报价|提供|对接|有货|量大|合作|出租|接入|招代理')
 _OFFER = re.compile(_TRADE.pattern + r'|现签|中转')
 
@@ -87,6 +90,34 @@ def priority_mode(db, lane, depth):
         with db:
             db.execute('INSERT OR REPLACE INTO prefilter_mode VALUES(?,?)', (lane, int(after)))
     return after
+
+
+
+def pressure_skip(text, context=()):
+    """Skip only long, signal-free text during backlog pressure.
+
+    Existing context is included so a long reply is retained when nearby messages
+    carry the actual product or trading signal. This pure check never mutates data.
+    """
+    value = unicodedata.normalize('NFKC', str(text or '')).strip()
+    if len(value) <= PRESSURE_MAX_LENGTH:
+        return False
+    values = [value]
+    if isinstance(context, str):
+        values.append(context)
+    else:
+        try:
+            for item in context:
+                values.append(str(item.get('text') or '') if isinstance(item, dict) else str(item or ''))
+        except TypeError:
+            pass
+    joined = '\n'.join(values)
+    # Obfuscated group spam may insert zero-width/variation characters inside signal words.
+    signal_text = ''.join(ch for ch in unicodedata.normalize('NFKC', joined)
+                          if unicodedata.category(ch) != 'Cf'
+                          and not 0xFE00 <= ord(ch) <= 0xFE0F
+                          and not 0xE0100 <= ord(ch) <= 0xE01EF)
+    return not (_PRODUCT.search(signal_text) or _TRADE.search(signal_text) or _SIGNAL.search(signal_text))
 
 
 def prioritize(oldest, recent, limit, text):
