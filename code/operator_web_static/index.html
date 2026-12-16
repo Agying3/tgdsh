@@ -78,32 +78,32 @@
     </div>
     <small id="directionHint" role="status"></small>
   </div>
+</div>
   <section id="serviceHealth" aria-label="服务检查" hidden>
-    <div class="healthHead"><b>服务状态</b><button id="checkAll" class="primary" hidden>立即检查全部</button></div>
+    <div class="healthHead paneBar"><b><i data-sprite="pulse"></i>服务状态</b><span class="paneFile">health.exe</span><button id="checkAll" class="primary" hidden>立即检查全部</button></div>
     <div id="serviceCards"></div>
     <div id="serviceDetail" hidden></div>
     <small id="checkNote" role="status"></small>
   </section>
   <section id="pipeline" aria-label="筛选流水线">
-    <div class="flowHead"><b>筛选流水线</b><small id="flowScope">正在读取…</small></div>
+    <div class="flowHead paneBar"><b><i data-sprite="mail"></i>筛选流水线</b><span class="paneFile">flow.exe</span><small id="flowScope">正在读取…</small></div>
     <div id="stages"></div><div id="stageInfo" hidden></div>
   </section>
   <section id="policyPanel" class="policyPanel" aria-label="当前筛选策略" hidden>
-    <div class="policyHead"><b>筛选策略</b><span id="policyVersion"></span><small>只读 · 按配置展示</small></div>
+    <div class="policyHead paneBar"><b><i data-sprite="folder"></i>筛选策略</b><span class="paneFile">rules.ini</span><span id="policyVersion"></span><small>只读</small></div>
     <section id="prefilter" class="policyCard" aria-label="JEV 前置筛选" hidden>
       <h3>JEV 前置筛选</h3>
       <ol>
-        <li><strong>跳过明显无效消息</strong><small>常开</small><p>纯表情、单独的笑声和简单应答跳过初筛。原文保留作上下文，「收」「出」「有吗」仍送审。</p></li>
-        <li><strong>识别重复内容</strong><small>常开</small><p id="repeatRule"></p></li>
-        <li><strong>积压时优先处理新消息</strong><small>自动</small><p id="priorityRule"></p>
+        <li><div class="ruleLabel"><i data-sprite="bin"></i><strong>过滤无效消息</strong><small>常开</small></div><p>跳过纯表情、单独的笑声和简单应答，原文保留作上下文。</p><p class="ruleHint">「收」「出」「有吗」仍送审</p></li>
+        <li><div class="ruleLabel"><i data-sprite="copy"></i><strong>识别重复内容</strong><small>常开</small></div><p id="repeatRule"></p><p class="ruleHint">改价或联系方式被遮挡时重新筛选</p></li>
+        <li><div class="ruleLabel"><i data-sprite="bolt"></i><strong>积压时优先处理</strong><small>自动</small></div><div id="priorityRule"><p class="watermarks"></p><p class="queueRule"></p></div>
           <div class="priorityLanes"><span id="priorityUp"></span><span id="priorityDown"></span></div>
         </li>
       </ol>
     </section>
     <div id="policyCards"></div>
-    <p id="policyRelay"></p>
+    <div id="policyRelay"></div>
   </section>
-</div>
 <div id="readings" hidden><div class="sectionHead"><h2 id="scope"></h2><span>每 10 秒刷新</span></div>
 <div id="metrics"></div><div id="alerts" hidden></div><div id="events"></div></div>
 </section>

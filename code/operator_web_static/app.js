@@ -23,6 +23,29 @@ const paths = {
   filter: 'M3 5h18l-7 8v5l-4 2v-7L3 5Z', lines: 'M4 5h16M4 12h16M4 19h10',
   copy: 'M9 9h11v12H9zM15 6V3H4v12h2', external: 'M10 4H4v16h16v-6M13 3h8v8M21 3 10 14'
 };
+// Original 16 × 16 desktop sprites. Only fixed paths enter SVG, never model output.
+const spritePaths = {
+  folder: ['M1 2h6v1h1v1h7v10H1z','M2 3h4v1h1v1h7v8H2z','M2 6h12v7H2z','M3 7h10v1H3z','M8 9h2v1h1V9h2v2h-1v1h-1v1h-1v-1H9v-1H8z'],
+  pulse: ['M2 1h12v1h1v10h-1v1H9v1h3v1H4v-1h3v-1H2v-1H1V2h1z','M2 2h12v10H2z','M3 3h10v7H3z','M3 3h1v6H3zM4 3h8v1H4z','M3 7h3V5h1V4h1v2h1v2h1V7h3v1h-2v1H9V8H8V6H7v2H3z'],
+  mail: ['M0 3h16v11H0z','M1 4h14v9H1z','M1 6h2v1h2v1h2v1h2V8h2V7h2V6h2v7H1z','M1 4h14v1H1z','M1 5h2v1h2v1h2v1h2V7h2V6h2V5h2v1h-2v1h-2v1H9v1H7V8H5V7H3V6H1z'],
+  bin: ['M6 1h4v2h5v2h-1v1h-1v8h-1v1H4v-1H3V6H2V5H1V3h5z','M2 4h12v1H2zM4 6h8v8H4z','M5 7h7v7H5z','M5 7h1v6H5z','M7 7h1v6H7zM10 7h1v6h-1z'],
+  copy: ['M1 1h10v3h3v1h1v10H5v-3H1z','M2 2h8v9H2zM6 5h8v9H6z','M3 3h6v1H5v6H3zM7 6h6v7H7z','M7 6h5v1H7z','M8 8h4v1H8zM8 10h3v1H8z'],
+  bolt: ['M9 0h4v2h-1v2h-1v2h4v2h-2v2h-2v2H9v2H7v2H3v-2h1v-2h1v-2H1V8h2V6h2V4h2V2h2z','M9 2h2v2h-1v3h3v1h-1v1h-2v2H8v2H6v1H5v-2h1V9H3V8h1V7h2V5h2V3h1z','M7 8h5v1h-2v2H8v2H6v-1h1z','M9 3h1v2H9zM7 5h2v1H7z'],
+  chat: ['M2 1h12v1h2v10h-2v1H7v1H5v1H2v-3H0V2h2z','M2 2h12v1h1v8h-1v1H6v1H4v1H3v-3H1V3h1z','M2 3h12v8H2z','M3 4h2v1H3z','M5 5h2v1h2V5h2v3h-1v1H9v1H7V9H6V8H5z'],
+  disk: ['M1 1h12v1h1v1h1v12H1z','M2 2h10v1h1v1h1v10H2z','M2 6h12v8H2z','M4 2h7v4H4zM4 9h8v5H4z','M8 2h2v3H8zM5 10h6v1H5zM5 12h4v1H5z']
+};
+function sprite(name) {
+  const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns,'svg');
+  const colors = ['#4c335f','#fffaff',name === 'bolt' ? '#ffc635' : 'var(--sprite-fill,#ffb4da)','#fff','#75438b'];
+  svg.setAttribute('viewBox','0 0 16 16'); svg.setAttribute('aria-hidden','true');
+  svg.setAttribute('class','deskSprite');
+  spritePaths[name].forEach((d,i) => {
+    const path = document.createElementNS(ns,'path');
+    path.setAttribute('d',d); path.setAttribute('fill',colors[i]); svg.append(path);
+  });
+  return svg;
+}
+document.querySelectorAll('[data-sprite]').forEach(el => el.replaceWith(sprite(el.dataset.sprite)));
 function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -234,8 +257,10 @@ function renderPrefilter(s) {
   const box = $('prefilter'), rules = s?.prefilter;
   if (rules) {
     box.hidden = false;
-    $('repeatRule').textContent = `同一天、同群、同账号重复发送至少 ${rules.minLength} 个字符的相同文案，模型、策略和上下文一致时可复用成功的初筛结果。改价或联系方式已被遮挡时重新筛选，复核仍逐条进行。`;
-    $('priorityRule').textContent = `上下游分别计算。待初筛达到 ${rules.high} 条时开启，降到 ${rules.low} 条或以下时关闭。从最新 ${rules.window} 条中优先挑选询价、供货等消息，最多占每批可用名额的 ${rules.percent}%。其余名额按入队顺序处理，没命中关键词也不丢弃。`;
+    $('repeatRule').textContent = `同日、同群、同账号，至少 ${rules.minLength} 个字符的相同文案，模型、策略和上下文一致时可复用成功的初筛结果。复核逐条进行。`;
+    $('priorityRule').querySelector('.watermarks').replaceChildren(
+      node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
+    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算。从最新 ${rules.window} 条中优先处理询价、供货等消息，最多占可用名额的 ${rules.percent}%。其余按入队顺序处理，不丢消息。`;
   }
   for (const [lane, id, title] of [['upstream','priorityUp','上游'],['downstream','priorityDown','下游']]) {
     const badge = $(id), mode = rules?.[lane], enabled = s?.reportedMode?.[lane];
@@ -261,7 +286,11 @@ function renderPolicy(p) {
   for (const [key, title] of [['upstream','上游供货'],['downstream','下游采购']]) {
     const item = p[key]; if (!item) continue;
     const card = node('article','policyCard');
-    card.append(node('h3','',`${title} · ${p.effective?.[key] ? '已启用' : '已关闭'}`));
+    const heading = node('h3','',`${title} · `);
+    const enabled = p.effective?.[key];
+    heading.prepend(sprite('folder'));
+    heading.append(node('span',enabled ? 'on' : '',enabled ? '已启用' : '已关闭'));
+    card.append(heading);
     card.append(node('p','policyMeta',`JEV 分数 > ${Number((Number(item.threshold) * 100).toFixed(6))}% · 前后各最多 ${item.contextMessages} 条`));
     card.append(node('strong','', '纳入'));
     const include = node('ul');
@@ -275,7 +304,8 @@ function renderPolicy(p) {
     cards.push(card);
   }
   $('policyCards').replaceChildren(...cards);
-  $('policyRelay').textContent = `代发规则：${p.relay || ''} · JEV：${p.models?.jev || '未知'} · 复核：${p.models?.review || '未知'}`;
+  $('policyRelay').replaceChildren(node('b','','代发规则'),node('span','',p.relay || '未记录'),
+    node('code','',`JEV · ${p.models?.jev || '未知'}`),node('code','',`复核 · ${p.models?.review || '未知'}`));
 }
 
 // 上游目前只上报整条队列，不能将它当作 JEV 积压，也不能将复核次数当作新增人数。
@@ -298,7 +328,7 @@ function renderPipeline(s, scope) {
         renderPipeline(lastStatus,$('flowScope').textContent);
       },'stage');
       stage.setAttribute('aria-controls','stageInfo');
-      stage.append(node('strong','',title),node('span','',caption),node('b'));
+      stage.append(sprite(['pulse','chat','folder'][i]),node('strong','',title),node('span','',caption),node('b'));
       box.append(stage);
     }
     changeNumber(stage.lastChild,value);
@@ -333,7 +363,7 @@ for (const [key, title] of Object.entries(serviceNames)) {
     renderHealth();
   },'serviceSummary');
   const name = node('b','',title), badge = node('strong'), last = node('small'), test = node('small');
-  name.prepend(icon({telegram:'plane',jev:'pulse',llm:'chat'}[key]));
+  name.prepend(sprite({telegram:'mail',jev:'pulse',llm:'chat'}[key]));
   summary.append(name, badge, last, test);
   summary.setAttribute('aria-controls','serviceDetail');
   const check = button('检查', () => checkServices(key),'serviceCheck');
@@ -921,6 +951,7 @@ async function showRuntimeConfig() {
       field('API 地址',prefix + '_endpoint',data.settings[prefix + '_endpoint'] || endpoint),
       field(prefix === 'model_review' ? '主模型' : '模型名称',prefix + '_model',data.settings[prefix + '_model'] || model),
       field('API Key',prefix + '_api_key','','password',secret?.configured ? '已配置 · 末四位 ' + secret.tail : '尚未配置'));
+    section.querySelector('legend').prepend(sprite(prefix === 'jev' ? 'pulse' : prefix === 'model_review' ? 'chat' : 'disk'));
     fields.append(section); return section;
   }
   group('JEV 初筛','jev','https://api.typesafe.ai/v1/systemone','jev-latest');
@@ -934,6 +965,7 @@ async function showRuntimeConfig() {
   clear.append(checkbox,node('span','', '清除所有已保存的密钥并关闭兜底'));
   const actions = node('div','config-actions');
   const save = button('保存配置', null, 'primary'); save.type='submit';
+  save.prepend(sprite('disk'));
   actions.append(button('取消', () => $('dialog').close(), 'primary secondary'),save);
   const feedback = node('p',''); feedback.setAttribute('role','alert'); feedback.hidden = true;
   fields.append(clear);

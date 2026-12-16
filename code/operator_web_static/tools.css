@@ -37,7 +37,11 @@
 .ranking small {display:block;margin-top:3px}
 .statistics h2:not(:first-child){margin:20px 0 8px}
 .totals,.trend {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}
-.totals div {font-size:12px;background:var(--wash);padding:10px;border:1px solid var(--line);border-radius:5px}
+.totals div {font-size:12px;color:var(--heading);background:linear-gradient(125deg,var(--lilac),var(--paper));padding:9px;border:1px solid var(--scroll);border-radius:3px;box-shadow:2px 2px var(--scroll)}
+.totals div:nth-child(4n+3),.totals div:nth-child(4n+4) {background:linear-gradient(125deg,var(--blush),var(--paper))}
+.totals div:nth-child(3) strong {color:var(--pink)}
+.statistics h2 {display:flex;align-items:center;gap:6px;color:var(--heading);font-size:15px}
+.statistics h2::after {content:'';flex:1;height:6px;background:repeating-linear-gradient(var(--scroll) 0 1px,transparent 1px 4px)}
 .totals strong {display:block;color:var(--accent);font:700 19px var(--mono);margin-top:5px}
 .trend {grid-template-columns:none;grid-auto-flow:column;grid-auto-columns:minmax(42px,1fr);overflow-x:auto;overscroll-behavior-x:contain;padding-bottom:4px;gap:2px;background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
 .trendDay {display:grid;padding:0;gap:0;justify-items:center;grid-template-columns:minmax(0,1fr)}
@@ -45,7 +49,7 @@
 .trendDay small {font:11px var(--mono);background:var(--paper);padding-top:4px}
 .trend .up,.chartKey {fill:var(--accent);color:var(--accent);margin-right:14px;font-size:12px}
 .trend .down,.buyer {fill:var(--pink);color:var(--pink)}
-.legend {background:var(--blush);padding:7px;font-size:13px}
+.legend {background:var(--blush);padding:7px;font-size:13px;border:1px solid var(--scroll);box-shadow:var(--recessed)}
 .ranking p {display:flex;align-items:center;gap:12px;border-bottom:1px dashed var(--line);padding:7px}
 .ranking b {font-family:var(--mono);color:var(--pink)}
 .ranking strong {margin-left:auto;white-space:nowrap}
@@ -56,8 +60,8 @@
 #badge {position:absolute;top:1px;right:0;line-height:15px;min-width:15px;padding:0 2px;border-radius:9px;background:#ad3369;color:white;font:700 11px/15px var(--mono)}
 .delivery,.noticeHead,.noticeItem {display:flex;align-items:center;justify-content:space-between;gap:10px}
 .delivery {margin:10px 0}
-.noticeHead {margin-top:18px;background:var(--lilac);padding:7px 10px;flex-wrap:wrap}
-.noticeHead button {padding:5px 7px;border:1px solid var(--line);border-radius:4px;font-size:12px}
+.noticeHead {margin-top:18px;background:var(--bar);padding:7px 10px;flex-wrap:wrap;border:1px solid var(--edge);box-shadow:var(--raised);color:var(--ink)}
+.noticeHead button {padding:5px 7px;border:1px solid var(--edge);background:var(--paper);box-shadow:var(--raised),1px 1px var(--hard);border-radius:3px;font-size:12px}
 .noticeHead button:disabled {opacity:.5}
 .noticeItem {border-bottom:1px dashed var(--line);padding:5px 6px}
 .noticeSelect {width:17px;height:17px;accent-color:var(--accent)}

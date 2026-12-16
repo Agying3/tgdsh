@@ -43,7 +43,8 @@ class PrefilterPanelTests(unittest.TestCase):
                 return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':[]})
             if path == 'api/runtime/policy':
                 lane = {'threshold':0.5, 'contextMessages':20}
-                return route.fulfill(json=dict(version='test', upstream=lane, downstream=lane))
+                return route.fulfill(json=dict(version='preview-' + 'v'*40, upstream=lane, downstream=lane,
+                                                 models={'review':'test-' + 'x'*60}))
             if path == 'api/status' and status:
                 return route.fulfill(json=status)
             if path.startswith('api/'):
@@ -61,13 +62,18 @@ class PrefilterPanelTests(unittest.TestCase):
             expect(page.locator('#priorityDown')).to_have_text('下游 · 按常规顺序')
             for term in ['500 条','200 条','300 条','70%']:
                 expect(page.locator('#priorityRule')).to_contain_text(term)
-            for width in (1280, 360):
+            page.locator('.stage').first.click()
+            page.locator('#stageInfo button').click()
+            expect(page.locator('#policyPanel')).to_be_focused()
+            for width in (1280, 820, 720, 390, 320):
                 page.set_viewport_size({'width':width, 'height':850})
                 for night in (False, True):
                     page.evaluate("n => document.body.classList.toggle('night',n)", night)
-                    box = page.locator('#prefilter')
-                    box.scroll_into_view_if_needed()
-                    self.assertTrue(box.evaluate('el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth'))
+                    with self.subTest(width=width, night=night):
+                        clipped = page.locator('#pipeline, .stage, #policyPanel, .paneBar, .policyCard, #policyRelay, .ruleLabel').evaluate_all('''els => els
+                            .filter(el => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth)
+                            .map(el => el.id || el.className)''')
+                        self.assertEqual(clipped, [])
             for state, label in [('stale','待确认'), ('paused','已暂停'), ('stopped','未运行')]:
                 status.update(state=state, running=state!='stopped')
                 page.evaluate('updateStatus(true)')
