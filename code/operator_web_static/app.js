@@ -127,8 +127,25 @@ window.addEventListener('resize',dismissChoices);
 document.addEventListener('scroll',dismissChoices,true);
 function toast(message, undo) {
   clearTimeout(timer);
-  $('toast').textContent = message;
-  if (undo) $('toast').append(button('撤销', () => { $('toast').hidden = true; undo(); }));
+  if ($('toast').firstChild !== message) $('toast').replaceChildren(message);
+  if (undo) {
+    const action = button('撤销', () => {
+      if (saving || refreshing || $('toast').hidden || !action.isConnected) return;
+      $('toast').hidden = true; undo();
+    });
+    // 左滑后立刻轻点，移动浏览器可能只派发触摸事件。仅接管按钮内的单指轻触。
+    let start;
+    action.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null; };
+    action.addEventListener('touchend', e => {
+      const end = e.changedTouches[0];
+      if (!start || e.touches.length || start.identifier !== end.identifier ||
+          Math.hypot(end.clientX-start.clientX,end.clientY-start.clientY) > 10 ||
+          document.elementFromPoint(end.clientX,end.clientY) !== action) return;
+      if (e.cancelable) e.preventDefault();
+      action.click();
+    }, {passive:false});
+    $('toast').append(action);
+  }
   $('toast').hidden = false;
   timer = setTimeout(() => $('toast').hidden = true, 5500);
 }
@@ -1029,7 +1046,23 @@ function updateBulkToolbar() {
     input.disabled = saving || (!input.checked && count >= maxSelected);
   }
 }
-function render(preferred, open = false, preserve = false) {
+function personRow(p, terms) {
+  const row = node('div','person' + (p.contacted ? ' contacted' : ''));
+  const check = node('input','personSelect'); check.type = 'checkbox'; check.value = p.number;
+  check.checked = selectedNumbers.has(p.number); check.setAttribute('aria-label','选择 '+p.name);
+  check.onchange = () => { if (check.checked) selectedNumbers.add(p.number); else selectedNumbers.delete(p.number); updateBulkToolbar(); };
+  const main = button('',() => choose(p.number,true),'personMain'); main.dataset.number = p.number;
+  const summary = lane === 'down' ? p.downSummary : p.upSummary || p.downSummary;
+  const avatar = node('span','avatar c' + (p.number % 6),Array.from(p.name)[0]);
+  const hit = [p.username && '@'+p.username,...p.groups].find(x => x && terms.some(t=>x.toLowerCase().includes(t)));
+  main.append(avatar,highlightTerms(node('strong','',p.name),terms),highlightTerms(node('span','preview',hit || summary || '暂无摘要'),terms));
+  if (newNumbers.has(p.number)) row.classList.add('fresh');
+  if (role === 'admin') row.append(check);
+  row.append(main,node('time','',stamp(p.time)));
+  return row;
+}
+function render(preferred, open = false, preserve = false, changed = null) {
+  const before = matches;
   const query = $('query').value.trim().replace(/^@/, '').toLowerCase();
   const {match:searchMatch,tokens,terms} = compileSearch(query);
   searchChips(tokens);
@@ -1048,22 +1081,17 @@ function render(preferred, open = false, preserve = false) {
   matches = inLane(lane);
   const visible = new Set(matches.map(p => p.number));
   selectedNumbers.forEach(n => { if (!visible.has(n)) selectedNumbers.delete(n); });
-  const rows = matches.map(p => {
-    const row = node('div','person' + (p.contacted ? ' contacted' : ''));
-    const check = node('input','personSelect'); check.type = 'checkbox'; check.value = p.number;
-    check.checked = selectedNumbers.has(p.number); check.setAttribute('aria-label','选择 '+p.name);
-    check.onchange = () => { if (check.checked) selectedNumbers.add(p.number); else selectedNumbers.delete(p.number); updateBulkToolbar(); };
-    const main = button('',() => choose(p.number,true),'personMain'); main.dataset.number = p.number;
-    const summary = lane === 'down' ? p.downSummary : p.upSummary || p.downSummary;
-    const avatar = node('span','avatar c' + (p.number % 6),Array.from(p.name)[0]);
-    const hit = [p.username && '@'+p.username,...p.groups].find(x => x && terms.some(t=>x.toLowerCase().includes(t)));
-    main.append(avatar,highlightTerms(node('strong','',p.name),terms),highlightTerms(node('span','preview',hit || summary || '暂无摘要'),terms));
-    if (newNumbers.has(p.number)) row.classList.add('fresh');
-    if (role === 'admin') row.append(check);
-    row.append(main,node('time','',stamp(p.time)));
-    return row;
-  });
-  $('rows').replaceChildren(...rows);
+  // 单人标记和撤销只改变一行，保留其余节点、滚动位置和焦点。
+  const rows = $('rows');
+  const oldIndex = changed ? before.indexOf(changed) : -1;
+  const index = changed ? matches.indexOf(changed) : -1;
+  if (oldIndex >= 0 && index < 0 && matches.length && matches.length === before.length - 1) {
+    rows.children[oldIndex].remove();
+  } else if (oldIndex < 0 && index >= 0 && before.length && matches.length === before.length + 1) {
+    rows.insertBefore(personRow(changed,terms),rows.children.item(index));
+  } else {
+    rows.replaceChildren(...matches.map(p => personRow(p,terms)));
+  }
   if (!matches.length) {
     const empty = node('div','empty',query ? '没找到匹配的线索' : state === 'done' ? '暂无已联系记录' : '暂无未联系线索');
     const cat = $('pet').querySelector('svg').cloneNode(true); cat.classList.add('emptyCat'); empty.prepend(cat);
@@ -1071,15 +1099,19 @@ function render(preferred, open = false, preserve = false) {
     $('rows').append(empty); $('desk').classList.remove('reading');
   }
   updateBulkToolbar();
-  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open, preserve);
+  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open, preserve, Boolean(changed));
 }
-function choose(number, open = false, preserve = false) {
+function choose(number, open = false, preserve = false, advancing = false) {
   const keep = preserve && selected === number && displayed;
   const version = ++readVersion;
   selected = number; if (!keep) displayed = '';
   const index = matches.findIndex(p => p.number === number), p = matches[index];
   actions.hidden = !p;
-  for (const row of $('rows').querySelectorAll('.personMain')) row.setAttribute('aria-pressed', +row.dataset.number === number);
+  for (const row of $('rows').querySelectorAll('.personMain')) {
+    const pressed = String(+row.dataset.number === number);
+    if (row.getAttribute('aria-pressed') !== pressed) row.setAttribute('aria-pressed',pressed);
+  }
+  $('mark').removeAttribute('aria-busy');
   if (!p) { $('detail').replaceChildren(node('div','empty','暂无可展示的线索')); return; }
   if (!keep) $('rows').children[index].scrollIntoView({block:'nearest'});
   if (open) $('desk').classList.add('reading');
@@ -1089,9 +1121,15 @@ function choose(number, open = false, preserve = false) {
   $('mark').replaceChildren(icon(p.contacted ? 'refresh' : 'check'), p.contacted ? '恢复未联系' : '标为已联系');
   if (keep) return;
   $('detail').scrollTop = 0;
-  $('detail').replaceChildren(node('div','empty loadingPixels','正在读取线索…'));
+  const loading = node('div','empty loadingPixels','正在读取线索…');
+  const sheet = advancing ? node('div','sheet') : undefined;
+  if (sheet) {
+    const head = node('div','personHead'); head.append(node('h1','',p.name));
+    sheet.append(head, loading);
+  }
+  $('detail').replaceChildren(sheet || loading);
   api('people/' + number, undefined, !open).then(data => {
-    if (version === readVersion) renderDetail(p, data);
+    if (version === readVersion) renderDetail(p, data, sheet);
   }).catch(e => {
     if (version === readVersion) $('detail').replaceChildren(e.message,button('重试', () => choose(number)));
   });
@@ -1151,27 +1189,37 @@ async function bulkContact() {
 }
 async function mark(number, contacted, undo = false) {
   if (saving || refreshing || !csrf) return;
-  const version = epoch;
+  const version = epoch, p = people.find(x => x.number === number);
+  if (!p) return;
+  const row = $('rows').querySelector(`[data-number="${number}"]`);
+  row?.setAttribute('aria-busy','true');
+  if (selected === number) $('mark').setAttribute('aria-busy','true');
+  // 在请求出发时就落章，只在服务器确认后亮勾并开放撤销。
+  const receipt = node('span','contactReceipt');
+  const seal = node('span',contacted ? 'contactStamp' : '',contacted ? '标记中…' : '恢复中…');
+  if (!undo) {
+    receipt.append(node('strong','',p.name),seal);
+    receipt.classList.add('pending');
+    clearTimeout(timer);
+    $('toast').replaceChildren(receipt); $('toast').hidden = false;
+  }
   saving = true; busy();
   try {
     const result = await api(`people/${number}/${contacted ? 'contact' : 'restore'}`, '');
     if (version !== epoch) return;
-    const p = people.find(x => x.number === number);
-    if (contacted && !undo && !reduced.matches) {
-      const stamp = node('span','contactStamp','已联系 ✓');
-      const inList = innerWidth <= 720 && !$('desk').classList.contains('reading');
-      const sheet = inList ? $('rows').querySelector(`[data-number="${number}"]`)?.parentElement : $('detail').querySelector('.sheet');
-      (inList ? $('rows') : $('reader')).append(stamp);
-      sheet?.classList.add('filing');
-      await new Promise(resolve => setTimeout(resolve,300)); stamp.remove(); sheet?.classList.remove('filing');
-      if (version !== epoch) return;
-    }
     p.contacted = result.contacted;
+    // 盖章跟随本次保存的账号，切换详情不用等动画，也不会把章盖到下一位身上。
+    render(undo ? number : selected === number ? nextNumber() : selected, false, true, p);
     renderPipeline(lastStatus,$('flowScope').textContent);
-    render(undo ? number : selected === number ? nextNumber() : selected);
-    toast(undo ? '已撤销' : (contacted ? '已标为已联系' : '已恢复未联系'), undo ? null : () => mark(number, !contacted, true));
+    if (undo) { toast('已撤销'); return; }
+    receipt.classList.remove('pending');
+    seal.textContent = contacted ? '已联系 ✓' : '已恢复未联系';
+    toast(receipt, () => mark(number, !contacted, true));
   } catch (e) { if (version === epoch) toast(e.message); }
-  finally { saving = false; busy(); }
+  finally {
+    row?.removeAttribute('aria-busy'); $('mark').removeAttribute('aria-busy');
+    saving = false; busy();
+  }
 }
 $('mark').onclick = () => mark(selected, state === 'todo');
 function copyRow(label, value, fallback) {
@@ -1223,7 +1271,7 @@ async function showContext(p, item, trigger) {
   } catch (e) { box.textContent = e.message; }
 }
 let displayed = '';
-function renderDetail(p, data) {
+function renderDetail(p, data, sheet = node('div','sheet')) {
   displayed = JSON.stringify(data);
   const head = node('div','personHead'); head.append(node('h1','',p.name));
   for (const [label] of data.notes) {
@@ -1276,13 +1324,13 @@ function renderDetail(p, data) {
     }
   }
   display(first);
-  const sheet = node('div','sheet'); sheet.append(head,pane);
+  sheet.replaceChildren(head,pane);
   if (sources.length > 1) {
     const other = node('div','other',`全部来源 (${sources.length})`);
     const entries = sources.map((s,i) => [i,`${s.lane} · ${s.group || s.kind} · ${stamp(s.time,true)}`]);
     other.append(choicePicker('切换线索来源',entries,sources.indexOf(first),i => display(sources[i])));
     sheet.append(other);
   }
-  $('detail').replaceChildren(sheet);
+  if (!sheet.isConnected) $('detail').replaceChildren(sheet);
 }
 window.addEventListener('DOMContentLoaded', () => refresh());

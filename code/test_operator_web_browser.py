@@ -23,6 +23,75 @@ class Quiet(WSGIRequestHandler):
 
 @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
 class BrowserTests(unittest.TestCase):
+    def test_contact_feedback_stays_with_saved_person(self):
+        from playwright.sync_api import sync_playwright, expect
+        static = Path(__file__).parent / 'operator_web_static'
+        people = [dict(number=n, name=('长昵称' * 16 if n == 1 else f'联系人{n}'),
+                       groups=[], up=True, contacted=False, facts={}, time='2026-12-16T09:00:00Z')
+                  for n in range(1, 5)]
+        pending = []
+
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/people':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':people})
+            if path.endswith('/contact'):
+                pending.append(route)
+                return
+            if path.endswith('/restore'):
+                return route.fulfill(json={'contacted':False})
+            if path.startswith('api/people/'):
+                return route.fulfill(json={'sources':[], 'notes':[], 'fields':[]})
+            if path.startswith('api/'):
+                return route.fulfill(status=503, json={})
+            return route.fulfill(path=static / (path or 'index.html'))
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page(viewport={'width':320, 'height':700}, has_touch=True)
+            page.set_default_timeout(4000)
+            page.route('**/*', serve)
+            page.goto('http://panel.test/')
+            page.locator('.personMain').first.tap()
+            expect(page.locator('.sheet .letter')).to_be_visible()
+            page.evaluate("window.otherRow = document.querySelectorAll('.person')[1]")
+            page.tap('#mark')
+            expect(page.locator('#mark[aria-busy=true]')).to_be_disabled()
+            expect(page.locator('.contactStamp')).to_have_text('标记中…')
+            expect(page.locator('#toast button')).to_have_count(0)
+            pending.pop().fulfill(status=503, json={'error':'保存失败'})
+            expect(page.locator('#toast')).to_have_text('保存失败')
+            expect(page.locator('.contactStamp')).to_have_count(0)
+            expect(page.locator('.person')).to_have_count(4)
+            expect(page.locator('#mark')).to_be_enabled()
+            page.tap('#mark')
+            expect(page.locator('#mark')).to_be_disabled()
+            page.evaluate("window.firstStamp = document.querySelector('.contactStamp')")
+            page.tap('#next')
+            expect(page.locator('.personHead h1')).to_have_text('联系人2')
+            page.evaluate("window.currentSheet = document.querySelector('.sheet')")
+            pending.pop().fulfill(json={'contacted':True})
+            expect(page.locator('#toast strong')).to_have_text(people[0]['name'])
+            expect(page.locator('#toast .contactStamp')).to_have_text('已联系 ✓')
+            self.assertTrue(page.evaluate('firstStamp.isConnected'))
+            self.assertTrue(page.evaluate("currentSheet.isConnected && otherRow.isConnected"))
+            self.assertTrue(page.evaluate("""() => {
+                const toast = document.querySelector('#toast').getBoundingClientRect();
+                return toast.left >= 0 && toast.right <= innerWidth &&
+                    toast.bottom <= document.querySelector('#mark').getBoundingClientRect().top;
+            }"""))
+            page.tap('#toast button')
+            expect(page.locator('.person')).to_have_count(4)
+            expect(page.locator('.personHead h1')).to_have_text(people[0]['name'])
+            page.emulate_media(reduced_motion='reduce')
+            page.tap('#mark')
+            expect(page.locator('#mark')).to_be_disabled()
+            pending.pop().fulfill(json={'contacted':True})
+            expect(page.locator('.personHead h1')).to_have_text('联系人2')
+            expect(page.locator('.contactStamp')).to_have_css('animation-name','none')
+            self.assertTrue(page.evaluate('otherRow.isConnected'))
+            browser.close()
+
     def test_choice_menus_and_model_config(self):
         from playwright.sync_api import sync_playwright, expect
         static = Path(__file__).parent / 'operator_web_static'
@@ -261,7 +330,9 @@ class BrowserTests(unittest.TestCase):
             page.evaluate("document.addEventListener('animationstart', e => {if(e.target.matches('.contactStamp')) window.stamped=true})")
             swipe(245, y, -135)
             expect(page.locator('.person')).to_have_count(18)
-            self.assertTrue(page.evaluate('window.stamped'))
+            # Fast saves may update the list before the browser emits animationstart.
+            page.wait_for_function('window.stamped === true')
+            expect(page.locator('#toast .contactStamp')).to_have_text('已联系 ✓')
             expect(page.locator('#rows')).to_be_visible()
             expect(page.locator(f'.personMain[data-number="{number}"]')).to_have_count(0)
             page.tap('#toast button')

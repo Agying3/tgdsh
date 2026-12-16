@@ -1469,21 +1469,36 @@ mark { color:var(--ink); background:var(--selection); border-radius:2px; box-sha
 .copy.copied svg {animation:hop .35s 1}
 .night .copy.copied {color:#b4ffe2;background:#284c4b}
 #reader {position:relative}
-#reader .contactStamp {position:absolute}
 #stages {gap:18px}
 .stage {position:relative;grid-template-columns:minmax(0,1fr) auto}
 .stage:not(:last-child)::after {content:'›';position:absolute;right:-14px;color:var(--accent);font:bold 18px var(--mono);top:calc(50% - 10px)}
 .stage b {overflow-wrap:anywhere;max-width:11ch}
 
 .copy.copied { color:#316f61; background:color-mix(in srgb,#c5f4df 48%,var(--paper)); }
-.contactStamp { position:fixed; z-index:8; top:45%; left:50%; transform:translate(-50%,-50%) rotate(-8deg); padding:10px 16px; color:var(--pink); border:2px solid currentColor; background:var(--paper); box-shadow:3px 3px var(--hard); font-weight:800; letter-spacing:.08em; pointer-events:none; animation:stamp .3s ease-out both; }
-.filing { animation:filing .3s ease-in both; }
+#mark[aria-busy=true] { opacity:.85; cursor:progress; }
+#mark[aria-busy=true] svg,.personMain[aria-busy=true] .avatar { animation:contactPending .7s ease-in-out infinite alternate; }
+#desk.reading ~ #toast { bottom:max(6%,118px); }
+#toast:has(.contactReceipt) {
+  display:flex; align-items:center; padding:8px 12px; bottom:max(6%,118px); animation:none;
+  max-width:calc(100vw - 24px); font-size:14px;
+}
+#toast:has(.contactReceipt) button { flex:none; }
+.contactReceipt { display:flex; align-items:center; min-width:0; gap:10px; }
+.contactReceipt.pending::after { content:'撤销'; visibility:hidden; padding:7px 10px; }
+.contactReceipt strong { overflow:hidden; text-overflow:ellipsis; max-width:14ch; }
+.contactStamp {
+  min-width:5.8em; text-align:center; color:var(--pink); padding:2px 6px; border:2px solid currentColor; font-weight:800;
+  transform:rotate(-4deg); animation:stamp .21s ease-out;
+}
+@keyframes contactPending { from {opacity:.55} to {opacity:1; transform:translateY(-2px)} }
 .themeRipple { position:absolute; inset:0; border-radius:inherit; pointer-events:none; background:var(--lilac); animation:ripple .42s ease-out both; }
 @keyframes pet-notice { 50% { transform:translateY(-3px) rotate(-4deg); } }
 @keyframes pet-learn { 50% { transform:translateY(-1px); } }
 @keyframes fresh-in { 0% {opacity:.4;transform:translateY(-5px)} 24% {opacity:1;transform:none;background:var(--blush)} }
-@keyframes stamp { from { opacity:0; transform:translate(-50%,-60%) rotate(-12deg) scale(1.4); } to { opacity:1; transform:translate(-50%,-50%) rotate(-8deg) scale(1); } }
-@keyframes filing { to { opacity:.35; transform:translateY(9px) scale(.99); } }
+@keyframes stamp {
+  from { opacity:.65; transform:translateY(-4px) rotate(-9deg) scale(1.22); }
+  65% { opacity:1; transform:rotate(-3deg) scale(.95); }
+}
 @keyframes ripple { from { opacity:.55; transform:scale(.2); } to { opacity:0; transform:scale(1.5); } }
 @media(max-width:720px) {
   #stages {grid-template-columns:1fr;gap:6px}
@@ -1509,7 +1524,7 @@ mark { color:var(--ink); background:var(--selection); border-radius:2px; box-sha
 }
 @media(prefers-reduced-motion:reduce) {
   .person.fresh,.contactStamp,.themeRipple { animation:none!important; }
-  .contactStamp { transform:translate(-50%,-50%); }
+  .contactStamp { transform:none; }
 }
 #serviceHealth {margin:14px 12px 0; color:var(--body-ink)}
 .healthHead,.serviceCard,.serviceSummary b,.serviceSummary strong {display:flex; align-items:center; gap:7px}
