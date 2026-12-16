@@ -90,6 +90,16 @@
   </section>
   <section id="policyPanel" class="policyPanel" aria-label="当前筛选策略" hidden>
     <div class="policyHead"><b>筛选策略</b><span id="policyVersion"></span><small>只读 · 按配置展示</small></div>
+    <section id="prefilter" class="policyCard" aria-label="JEV 前置筛选" hidden>
+      <h3>JEV 前置筛选</h3>
+      <ol>
+        <li><strong>跳过明显无效消息</strong><small>常开</small><p>纯表情、单独的笑声和简单应答跳过初筛。原文保留作上下文，「收」「出」「有吗」仍送审。</p></li>
+        <li><strong>识别重复内容</strong><small>常开</small><p id="repeatRule"></p></li>
+        <li><strong>积压时优先处理新消息</strong><small>自动</small><p id="priorityRule"></p>
+          <div class="priorityLanes"><span id="priorityUp"></span><span id="priorityDown"></span></div>
+        </li>
+      </ol>
+    </section>
     <div id="policyCards"></div>
     <p id="policyRelay"></p>
   </section>

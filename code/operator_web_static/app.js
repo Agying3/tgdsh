@@ -213,6 +213,7 @@ upCheck.onchange = downCheck.onchange = updateDirections;
 function resetMonitor() {
   monitoring = savedMode = policyRequest = lastStatus = awaitingControl = null;
   clearTimeout(syncTimer);
+  $('prefilter').hidden = true;
   $('runtimeSync').hidden = $('reconnect').hidden = $('policyPanel').hidden = true;
   for (const id of ['policyVersion','policyCards','policyRelay','runtimeSync']) $(id).replaceChildren();
   upCheck.checked = downCheck.checked = false;
@@ -225,6 +226,28 @@ function resetMonitor() {
 }
 function formatTime(value) {
   return value ? new Date(value * 1000).toLocaleString('zh-CN', {hour12:false}) : '暂无记录';
+}
+function renderPrefilter(s) {
+  const box = $('prefilter'), rules = s?.prefilter;
+  if (rules) {
+    box.hidden = false;
+    $('repeatRule').textContent = `同一天、同群、同账号重复发送至少 ${rules.minLength} 个字符的相同文案，模型、策略和上下文一致时可复用成功的初筛结果。改价或联系方式已被遮挡时重新筛选，复核仍逐条进行。`;
+    $('priorityRule').textContent = `上下游分别计算。待初筛达到 ${rules.high} 条时开启，降到 ${rules.low} 条或以下时关闭。从最新 ${rules.window} 条中优先挑选询价、供货等消息，最多占每批可用名额的 ${rules.percent}%。其余名额按入队顺序处理，没命中关键词也不丢弃。`;
+  }
+  for (const [lane, id, title] of [['upstream','priorityUp','上游'],['downstream','priorityDown','下游']]) {
+    const badge = $(id), mode = rules?.[lane], enabled = s?.reportedMode?.[lane];
+    let label = '待确认';
+    if (!s) label = '连接中断';
+    else if (s.running === false) label = '未运行';
+    else if (s.state === 'paused') label = '已暂停';
+    else if (s.state === 'stopping') label = '停止中';
+    else if (s.running && ['healthy','degraded'].includes(s.state)) {
+      if (enabled === false) label = '方向已关闭';
+      else if (enabled && typeof mode === 'boolean') label = mode ? '优先处理已开启' : '按常规顺序';
+    }
+    badge.textContent = `${title} · ${label}`;
+    badge.classList.toggle('on', label === '优先处理已开启');
+  }
 }
 function renderPolicy(p) {
   const panel = $('policyPanel');
@@ -511,11 +534,13 @@ async function updateStatus(force = false) {
       if (!checking) healthNotice = '';
       renderHealth();
     }
+    renderPrefilter(data);
     renderMonitor(data);
     renderSync(data);
     lastStatus = data;
   } catch {
     if (ticket !== monitoring) return;
+    renderPrefilter(null);
     services = null; renderHealth();
     $('bot').textContent = $('condition').textContent = '状态连接中断';
     $('monitor').dataset.tone = $('bot').dataset.tone = 'warn';

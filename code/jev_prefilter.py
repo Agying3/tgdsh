@@ -8,6 +8,8 @@ import unicodedata
 HIGH_WATER = 500
 LOW_WATER = 200
 WINDOW = 300
+MIN_REPEAT_LENGTH = 30
+PRIORITY_PERCENT = 70
 SCHEMA = """CREATE TABLE IF NOT EXISTS prefilter_mode (
     lane TEXT PRIMARY KEY, priority INTEGER NOT NULL
 );"""
@@ -34,7 +36,7 @@ def repeat_key(item, lane, model, day):
     text = str(item.get('text') or '').strip()
     peer = str(item.get('sender_peer') or '')
     # Masked handles can turn two distinct offers into identical text.
-    if (not day or not peer.isdecimal() or not item.get('group_peer') or len(text) < 30
+    if (not day or not peer.isdecimal() or not item.get('group_peer') or len(text) < MIN_REPEAT_LENGTH
             or _MASK.search(text) or item.get('mentions')):
         return None
     payload = ['v1', lane, model, os.getenv('TYPESAFE_CACHE_EPOCH', '1'),
@@ -61,7 +63,7 @@ def priority_mode(db, lane, depth):
 
 def prioritize(oldest, recent, limit, text):
     """Give recent signals at most 70% of available slots. Always advance FIFO."""
-    quota = limit * 7 // 10
+    quota = limit * PRIORITY_PERCENT // 100
     if not quota:
         return oldest[:limit]
     fast = []

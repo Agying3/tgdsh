@@ -1,0 +1,79 @@
+"""Exercise the operator policy with a temporary checkpoint and an offline browser."""
+import os
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import operator_monitor as monitor
+
+
+class PrefilterPanelTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.config = monitor.runtime.Config(root, root / 'groups.json')
+
+    def status(self, **overrides):
+        values = dict(heartbeat_at=time.time(), health={'state':'healthy'},
+                      analysis_pipelines={'upstream':True, 'downstream':True},
+                      upstream={'priority_mode':True}, scan={'priority_mode':False})
+        monitor.runtime.write_status(self.config, **{**values, **overrides})
+        with patch.object(monitor.runtime, 'InstanceLock') as lock:
+            lock.return_value.acquire.return_value = False
+            return monitor.snapshot(self.config)
+
+    def test_modes_reported_not_guessed_from_depth(self):
+        view = self.status(jev_backlog={'pending':9900})['prefilter']
+        self.assertIs(view['upstream'], True)
+        self.assertIs(view['downstream'], False)
+        self.assertIsNone(self.status(scan={'priority_mode':'false'})['prefilter']['downstream'])
+        self.assertIsNone(self.status(upstream={})['prefilter']['upstream'])
+
+    @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
+    def test_priority_visible_and_cleared_on_disconnect(self):
+        from playwright.sync_api import sync_playwright, expect
+        static = Path(__file__).parent / 'operator_web_static'
+        status = self.status()
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/people':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':[]})
+            if path == 'api/runtime/policy':
+                lane = {'threshold':0.5, 'contextMessages':20}
+                return route.fulfill(json=dict(version='test', upstream=lane, downstream=lane))
+            if path == 'api/status' and status:
+                return route.fulfill(json=status)
+            if path.startswith('api/'):
+                return route.fulfill(status=503, json={})
+            return route.fulfill(path=static / (path or 'index.html'))
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page(viewport={'width':1280,'height':900})
+            page.set_default_timeout(5000)
+            page.route('**/*', serve)
+            page.goto('http://panel.test/')
+            page.click('#statusTab')
+            expect(page.locator('#prefilter li')).to_have_count(3)
+            expect(page.locator('#priorityUp')).to_have_text('上游 · 优先处理已开启')
+            expect(page.locator('#priorityDown')).to_have_text('下游 · 按常规顺序')
+            for term in ['500 条','200 条','300 条','70%']:
+                expect(page.locator('#priorityRule')).to_contain_text(term)
+            for width in (1280, 360):
+                page.set_viewport_size({'width':width, 'height':850})
+                for night in (False, True):
+                    page.evaluate("n => document.body.classList.toggle('night',n)", night)
+                    box = page.locator('#prefilter')
+                    box.scroll_into_view_if_needed()
+                    self.assertTrue(box.evaluate('el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth'))
+            for state, label in [('stale','待确认'), ('paused','已暂停'), ('stopped','未运行')]:
+                status.update(state=state, running=state!='stopped')
+                page.evaluate('updateStatus(true)')
+                expect(page.locator('#priorityUp')).to_contain_text(label)
+                expect(page.locator('.priorityLanes .on')).to_have_count(0)
+            status.clear()
+            page.evaluate('updateStatus(true)')
+            expect(page.locator('#priorityUp')).to_contain_text('连接中断')
+            browser.close()

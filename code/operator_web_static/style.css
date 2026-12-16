@@ -1360,6 +1360,15 @@ dialog::backdrop {
 .policyHead b { font-size:15px; }
 .policyHead span { font:12px var(--mono); color:var(--accent); }
 .policyHead small { color:var(--muted); margin-left:auto; }
+#prefilter { margin-bottom:10px; overflow-wrap:anywhere; }
+#prefilter ol { padding-left:20px; margin:6px 0 0; font-size:13px; line-height:1.6; }
+#prefilter li::marker { color:var(--accent); font: bold 12px var(--mono); }
+#prefilter strong { font-size:13px; color:var(--ink); }
+#prefilter small { margin-left:8px; color:var(--accent); font-weight:600; }
+#prefilter p { margin:2px 0 7px; color:var(--muted); }
+.priorityLanes { display:flex; flex-wrap:wrap; gap:6px; }
+.priorityLanes span { padding:2px 8px; font-size:12px; border:1px solid var(--line); background:var(--paper); }
+.priorityLanes .on { color:var(--accent); border-color:currentColor; font-weight:600; }
 #policyCards { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
 .policyCard { padding:11px 13px; border:1px solid var(--line); background:var(--wash); }
 .policyCard h3 { margin:0 0 4px; font-size:14px; }
