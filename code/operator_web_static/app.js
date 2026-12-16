@@ -260,7 +260,7 @@ function renderPrefilter(s) {
     $('repeatRule').textContent = `同日同账号的相同文案，普通长文至少 ${rules.minLength} 字符，产品明确的独立供求文案至少 12 字符。模型、策略和上下文须一致。无上下文的供求文案可跨群复用。上下游同时开启且范围重合时，同一条无上下文消息可一次取两分，各自复核。`;
     $('priorityRule').querySelector('.watermarks').replaceChildren(
       node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
-    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算。从最新 ${rules.window} 条中优先处理询价、供货等消息，最多占可用名额的 ${rules.percent}%。其余按入队顺序处理，不丢消息。`;
+    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算。从最新 ${rules.window} 条中优先处理询价、供货等消息，最多占可用名额的 ${rules.percent}%。其余按入队顺序处理。单个方向待初筛和待复核合计达到 ${rules.high} 条时，跳过发出超过 7 天的待办，保留原消息和已有线索。`;
   }
   for (const [lane, id, title] of [['upstream','priorityUp','上游'],['downstream','priorityDown','下游']]) {
     const badge = $(id), mode = rules?.[lane], enabled = s?.reportedMode?.[lane];
@@ -341,7 +341,7 @@ function renderQueueLanes(s, scope) {
   }
   if (!box.childElementCount) return;
   const down = s.queues.downstream;
-  let note = '已过滤、已复用按当前范围累计。预计时间按近 10 分钟净减少量估算，至少采样 2 分钟。';
+  let note = '同一条消息可能同时排在上下游，待 JEV 数量不能直接相加。已过滤、已复用按当前范围累计。预计时间按近 10 分钟净减少量估算，至少采样 2 分钟。';
   if (s.downstream && (down?.replayed || down?.exhausted)) {
     note += ` 下游历史失败已回队 ${fmt(down.replayed)} 条，重试耗尽 ${fmt(down.exhausted)} 条。`;
   }

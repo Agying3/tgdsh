@@ -1,5 +1,6 @@
 """Offline checks for local screening across both production lanes."""
 import tempfile
+from datetime import datetime, timedelta, timezone
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -18,7 +19,7 @@ AD = '稳定提供 CCmax 中转，现签、自营号池，支持先用后付，�
 
 def msg(mid, text=AD, **fields):
     return dict({'group_peer': 'g', 'sender_peer': '88', 'message_id': str(mid),
-                 'sender': 'seller', 'text': text, 'time': '2026-12-16T10:00:00+00:00'}, **fields)
+                 'sender': 'seller', 'text': text, 'time': datetime.now(timezone.utc).isoformat()}, **fields)
 
 
 class PrefilterTests(unittest.TestCase):
@@ -71,6 +72,74 @@ class PrefilterTests(unittest.TestCase):
         self.assertEqual(db.execute('SELECT count(*) FROM upstream_review_queue WHERE local_screen=0').fetchone()[0],1)
         rt = wr.WebRuntime(self.cfg)
         self.assertEqual([rt._jev_backlog()[k] for k in ('local_pending','ready','local_skipped')],[1,3,1102])
+
+    def test_expiry_strict_boundary_with_ready_and_retry_backlog(self):
+        db = self.store.conn
+        now = datetime(2026, 12, 16, 10, tzinfo=timezone.utc)
+        old = now - timedelta(days=7, seconds=1)
+        self.store.insert_messages([msg(1, time=str(int(old.timestamp()))),
+                                    msg(2, time='2026-12-09T18:00:00+08:00'),
+                                    msg(3, time=old.isoformat(), group_peer='different'),
+                                    msg(4, time='bad-date')])
+        db.execute("UPDATE messages SET collected_at=?,retry_count=2,next_attempt_at=datetime('now','+1 hour')", (now.isoformat(),))
+        db.commit()
+        queue.sweep(db)
+        scope, params = queue.downstream_scope(['g'])
+        def run():
+            return queue.expire_backlog(db, scope=scope, params=params, now=now.isoformat())
+        with patch.object(pf,'HIGH_WATER',4):
+            self.assertEqual(run(),0)
+        with patch.object(pf,'HIGH_WATER',3):
+            self.assertEqual(run(),1)
+            self.assertEqual(run(),0)
+        self.assertEqual([tuple(r) for r in db.execute('SELECT message_id,processed FROM messages ORDER BY message_id')],
+                         [('1',1),('2',0),('3',0),('4',0)])
+        self.assertEqual(db.execute('SELECT count(*) FROM jev_results').fetchone()[0],0)
+        self.assertEqual(db.execute('SELECT local_screen FROM messages WHERE message_id="1"').fetchone()[0],queue.EXPIRED)
+
+    def test_old_messages_never_reach_jev_in_overloaded_runtime(self):
+        old = [msg(i,time='2020-01-01T00:00:00Z') for i in range(501)]
+        seen = []
+        def classify(items, **kwargs):
+            seen.extend(i['message_id'] for i in items)
+            return []
+        rt = wr.WebRuntime(self.cfg,collector=lambda cfg:(old+[msg(600)],[]),jev=classify)
+        rt._upstream_thread = object()
+        with patch.object(rt,'review_pending',return_value={}):
+            rt.scan()
+        self.assertEqual(seen,['600'])
+        with open_store(self.cfg.database) as reopened:
+            self.assertEqual(reopened.insert_messages(old),0)
+            self.assertEqual([r['message_id'] for r in reopened.pending_batch(50)], ['600'])
+
+    def test_upstream_expiry_preserves_score_and_report_retries(self):
+        db = self.up.db
+        self.up.allowed_groups = {'g'}
+        rows = [msg(i,time='2020-01-01T00:00:00Z') for i in range(4)]
+        rows += [msg(4,time='2020-01-01T00:00:00Z',group_peer='other')]
+        self.up.process_batch(rows,classify=self.fail,review=self.fail,limit=0)
+        db.execute("UPDATE upstream_review_queue SET score=.8,last_error='missing evidence' WHERE message_id='1'")
+        db.execute("UPDATE upstream_review_queue SET score=.9,last_error='report enqueue: busy' WHERE message_id='2'")
+        db.execute("UPDATE upstream_review_queue SET status='reviewed',score=.9 WHERE message_id='3'")
+        db.commit()
+        with patch.object(pf,'HIGH_WATER',2):
+            status = self.up.process_batch(rows,classify=self.fail,review=self.fail)['status']
+        self.assertEqual((status['expired'],status['review_pending'],status['reviewed'],status['screened']), (2,1,1,0))
+        self.assertEqual([tuple(r) for r in db.execute('SELECT status,score FROM upstream_review_queue ORDER BY message_id')],
+                         [('screened',None),('screened',.8),('pending',.9),('reviewed',.9),('pending',None)])
+
+    def test_expired_review_is_terminal_without_creating_a_verdict(self):
+        review = wr.ReviewQueue(self.cfg.database)
+        self.addCleanup(review.close)
+        rows = [msg(i,time='2020-01-01T00:00:00Z',purchase_intent_score=.9) for i in range(4)]
+        review.enqueue_many(rows)
+        review.db.execute("UPDATE review_queue SET status='running' WHERE message_id='2'")
+        review.db.execute("UPDATE review_queue SET status='completed' WHERE message_id='3'")
+        with patch.object(pf,'HIGH_WATER',2):
+            self.assertEqual(queue.expire_backlog(review.db,reviews_only=True),2)
+        self.assertEqual(review.status(),dict(expired=2,pending=0,running=1,completed=1))
+        self.assertEqual(review.enqueue_many(rows),0)
+        self.assertEqual(review.db.execute('SELECT count(*) FROM llm_reviews').fetchone()[0],0)
 
     def test_recovery_requires_live_success_and_replays_only_snapshot_once(self):
         db = self.store.conn

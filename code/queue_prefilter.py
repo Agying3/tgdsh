@@ -7,7 +7,7 @@ import jev_prefilter
 
 # @ADR-0006 Record each lane separately: processing a group in one direction
 # must never advance the other direction or erase the source used for review.
-UNCHECKED, READY, SKIPPED, REUSED = range(4)
+UNCHECKED, READY, SKIPPED, REUSED, EXPIRED = range(5)
 
 
 def install(db, table):
@@ -79,6 +79,51 @@ def sweep(db, *, upstream=False, scope='', params=()):
                         skipped += changed
         cursor = rows[-1][0]
     return skipped
+
+
+def expire_backlog(db, *, upstream=False, scope='', params=(), reviews_only=False, now='now'):
+    # @ADR-0006 用原始发送时间，补读和重试不能给旧消息续期。各方向只清理自己的待办，
+    # 保留消息、已有分数和队列唯一键，避免补读或再次导出候选时重新入队。
+    cutoff = db.execute("SELECT datetime(?, '-7 days')", (now,)).fetchone()[0]
+    sent = "CASE WHEN json_valid(q.payload_json) THEN json_extract(q.payload_json,'$.time') END"
+    queued_time = f"COALESCE(datetime({sent},'unixepoch'),datetime({sent}),datetime(q.created_at))"
+    if upstream:
+        queues = [('upstream_review_queue', ' LEFT JOIN groups g USING(group_peer)',
+                   "q.status='pending' AND q.last_error NOT LIKE 'report enqueue:%'", queued_time,
+                   "status='screened',updated_at=CURRENT_TIMESTAMP")]
+    else:
+        queues = [('messages', '', 'q.processed=0 AND q.dead_letter=0 AND q.local_screen=1',
+                   "COALESCE(datetime(q.message_time,'unixepoch'),datetime(q.message_time),datetime(q.collected_at))",
+                   f'processed=1,local_screen={EXPIRED}')]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='review_queue'").fetchone():
+            queues.append(('review_queue', '', "q.status='pending'", queued_time,
+                           "status='completed',updated_at=CURRENT_TIMESTAMP"))
+    remaining = jev_prefilter.HIGH_WATER
+    for table, join, where, _, _ in queues:
+        remaining -= db.execute(f'SELECT count(*) FROM (SELECT 1 FROM {table} q{join} '
+                                f'WHERE {where}{scope} LIMIT ?)', (*params, remaining)).fetchone()[0]
+        if not remaining:
+            break
+    if remaining:
+        return 0
+    expired = 0
+    for table, join, where, stamp, finish in queues:
+        if reviews_only and table == 'messages':
+            continue
+        cursor = 0
+        while True:
+            ids = [row[0] for row in db.execute(
+                f'SELECT q.rowid FROM {table} q{join} WHERE {where}{scope} AND q.rowid>? '
+                f'AND {stamp}<? ORDER BY q.rowid LIMIT 500', (*params, cursor, cutoff))]
+            if not ids:
+                break
+            # Avoid holding a writer lock while looking for old records. Recheck state on update.
+            marks = ','.join('?' for _ in ids)
+            with db:
+                expired += db.execute(f"UPDATE {table} AS q SET {finish},last_error='expired_7d' "
+                                      f"WHERE {where} AND q.rowid IN ({marks})", ids).rowcount
+            cursor = ids[-1]
+    return expired
 
 
 def recover_once(db):

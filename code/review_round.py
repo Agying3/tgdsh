@@ -91,7 +91,9 @@ def candidates(conn: sqlite3.Connection, *, threshold: float = 0.50) -> list[dic
                               AND m.sender_peer IS j.sender_peer
            LEFT JOIN llm_reviews r ON r.group_peer = j.group_peer AND r.message_id = j.message_id
                                     AND r.sender_peer = j.sender_peer
-           WHERE r.message_id IS NULL"""
+           WHERE r.message_id IS NULL AND NOT EXISTS (
+               SELECT 1 FROM review_queue q WHERE q.group_peer=j.group_peer AND q.message_id=j.message_id
+               AND q.sender_peer IS j.sender_peer AND q.last_error='expired_7d')"""
     ).fetchall()
     out = []
     for row in rows:

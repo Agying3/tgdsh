@@ -305,12 +305,12 @@ class ReviewQueue:
 
     def status(self, *, threshold: float = SCORE_THRESHOLD) -> dict[str, int]:
         rows = self.db.execute(
-            "SELECT status, COUNT(*) AS n FROM review_queue "
-            "WHERE status <> 'pending' OR purchase_intent_score > ? GROUP BY status",
+            "SELECT CASE WHEN last_error='expired_7d' THEN 'expired' ELSE status END AS state, COUNT(*) AS n FROM review_queue "
+            "WHERE status <> 'pending' OR purchase_intent_score > ? GROUP BY state",
             (threshold,),
         ).fetchall()
         result = {"pending": 0, "running": 0, "completed": 0}
-        result.update({row["status"]: row["n"] for row in rows})
+        result.update({row["state"]: row["n"] for row in rows})
         return result
 
     def target_report(self) -> dict[str, list[dict[str, Any]]]:

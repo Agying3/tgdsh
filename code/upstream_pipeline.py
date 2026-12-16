@@ -384,7 +384,8 @@ class UpstreamPipeline:
         scope, params = self._scope('q.group_peer', 'g.handle')
         counts = dict(self.db.execute("""SELECT
             count(*) FILTER (WHERE q.status='pending') AS pending,
-            count(*) FILTER (WHERE q.status='screened') AS screened,
+            count(*) FILTER (WHERE q.status='screened' AND q.last_error<>'expired_7d') AS screened,
+            count(*) FILTER (WHERE q.last_error='expired_7d') AS expired,
             count(*) FILTER (WHERE q.status='reviewed') AS reviewed,
             count(*) FILTER (WHERE q.status='pending' AND q.last_error<>'') AS failed,
             count(*) FILTER (WHERE q.status='pending' AND q.score IS NULL AND q.local_screen=0) AS local_pending,
@@ -470,6 +471,7 @@ class UpstreamPipeline:
         self.db.commit()
         scope, params = self._scope("q.group_peer", "g.handle")
         skipped = queue_prefilter.sweep(self.db, upstream=True, scope=scope, params=params)
+        queue_prefilter.expire_backlog(self.db, upstream=True, scope=scope, params=params)
         # @ADR-0006：反复失败的旧消息不能占满整批，同时给到期重试留出位置。
         limit = max(0, int(limit))
         pending = ("SELECT q.* FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) "

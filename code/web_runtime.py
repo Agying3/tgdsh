@@ -875,6 +875,8 @@ class WebRuntime:
             processed = []
             review_error = None
             if queue.status(threshold=self.config.threshold)["pending"]:
+                scope, params = queue_prefilter.downstream_scope(self._pipeline_groups('downstream'))
+                queue_prefilter.expire_backlog(queue.db, scope=scope, params=params, reviews_only=True)
                 pending_rows = queue.db.execute(
                     "SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue "
                     "WHERE status='pending' AND purchase_intent_score > ?",
@@ -978,6 +980,7 @@ class WebRuntime:
             if process and downstream_enabled:
                 scope, params = queue_prefilter.downstream_scope(group_filter)
                 skipped = queue_prefilter.sweep(store.conn, scope=scope, params=params)
+                queue_prefilter.expire_backlog(store.conn, scope=scope, params=params)
                 pending = store.pending_batch(MAX_BATCH, group_filter, screened=True)
             priority = jev_prefilter.enabled(store.conn, 'downstream') if downstream_enabled else False
             if pending and not callable(self.jev):

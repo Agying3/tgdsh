@@ -74,7 +74,7 @@ class PrefilterPanelTests(unittest.TestCase):
             expect(page.locator('#prefilter li')).to_have_count(3)
             expect(page.locator('#priorityUp')).to_have_text('上游 · 优先处理已开启')
             expect(page.locator('#priorityDown')).to_have_text('下游 · 按常规顺序')
-            for term in ['500 条','200 条','300 条','70%']:
+            for term in ['500 条','200 条','300 条','70%','超过 7 天']:
                 expect(page.locator('#priorityRule')).to_contain_text(term)
             page.locator('.stage').first.click()
             page.locator('#stageInfo button').click()
