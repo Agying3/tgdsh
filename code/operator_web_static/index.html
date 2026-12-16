@@ -78,6 +78,12 @@
     </div>
     <small id="directionHint" role="status"></small>
   </div>
+  <section id="serviceHealth" aria-label="服务检查" hidden>
+    <div class="healthHead"><b>服务状态</b><button id="checkAll" class="primary" hidden>立即检查全部</button></div>
+    <div id="serviceCards"></div>
+    <div id="serviceDetail" hidden></div>
+    <small id="checkNote" role="status"></small>
+  </section>
   <section id="pipeline" aria-label="筛选流水线">
     <div class="flowHead"><b>筛选流水线</b><small id="flowScope">正在读取…</small></div>
     <div id="stages"></div><div id="stageInfo" hidden></div>

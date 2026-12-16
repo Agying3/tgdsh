@@ -273,8 +273,89 @@ function changeNumber(el,value) {
   if (el.textContent && !reduced.matches) el.animate([{transform:'rotateX(-60deg)',opacity:.5},{transform:'none',opacity:1}],{duration:230});
   el.textContent = value;
 }
+const serviceNames = {telegram:'Telegram', jev:'JEV 初筛', llm:'LLM 复核'};
+const serviceNodes = {};
+let services = null, checking = '', expandedService = '', healthNotice = '', healthVersion = 0;
+for (const [key, title] of Object.entries(serviceNames)) {
+  const card = node('div','serviceCard');
+  const summary = button('', () => {
+    expandedService = expandedService === key ? '' : key;
+    renderHealth();
+  },'serviceSummary');
+  const name = node('b','',title), badge = node('strong'), last = node('small'), test = node('small');
+  name.prepend(icon({telegram:'plane',jev:'pulse',llm:'chat'}[key]));
+  summary.append(name, badge, last, test);
+  summary.setAttribute('aria-controls','serviceDetail');
+  const check = button('检查', () => checkServices(key),'serviceCheck');
+  check.setAttribute('aria-label',`检查 ${title}`);
+  card.append(summary, check);
+  $('serviceCards').append(card);
+  serviceNodes[key] = {card,summary,badge,last,test,check};
+}
+function renderHealth() {
+  const box = $('serviceHealth'), detail = $('serviceDetail');
+  box.hidden = !services;
+  if (!services) return;
+  const admin = role === 'admin';
+  $('checkAll').hidden = !admin;
+  $('checkAll').disabled = !!checking;
+  $('checkAll').textContent = checking === 'all' ? '检查中…' : '立即检查全部';
+  $('checkNote').textContent = healthNotice || (admin ? '点卡片看详情。手动检查使用已保存的配置，模型会产生少量用量。' : '点卡片查看最近处理和检查记录。');
+  const short = at => at ? formatTime(at).replace(/^\d+\//,'') : '暂无';
+  const target = {telegram:'监听',jev:'初筛',primary:'主模型',fallback:'备用'};
+  const timing = t => t.ms < 1000 ? `${t.ms} ms` : `${(t.ms/1000).toFixed(2)} 秒`;
+  detail.hidden = !expandedService;
+  detail.replaceChildren();
+  for (const [key, els] of Object.entries(serviceNodes)) {
+    const row = services[key] || {}, active = expandedService === key;
+    const pending = checking === 'all' || checking === key;
+    els.card.dataset.state = pending ? 'idle' : row.state || 'idle';
+    els.badge.textContent = pending ? '检查中…' : row.label || '状态未知';
+    els.summary.setAttribute('aria-expanded',String(active));
+    els.check.hidden = !admin;
+    els.check.disabled = !!checking;
+    els.last.textContent = key === 'telegram' ? `收信 ${short(row.received)}` : `成功 ${short(Math.max(row.up || 0,row.down || 0))}`;
+    const tests = row.tests || [];
+    els.test.textContent = tests.length ? `检查 ${short(tests[0].at)} · ` + tests.map(t => `${target[t.target]} ${t.state === 'ok' ? timing(t) : t.label}`).join(' · ') : '尚未手动检查';
+    if (!active) continue;
+    detail.append(node('b','',serviceNames[key] + ' · ' + els.badge.textContent));
+    const line = text => detail.append(node('div','',text));
+    if (key === 'telegram') {
+      line(`最近心跳 ${formatTime(row.beat)}　最近收信 ${formatTime(row.received)}`);
+      line('核对本机监听进程、群状态和收信记录，不会重新登录或发消息。');
+    } else {
+      line(`上游最近成功 ${formatTime(row.up)}`);
+      line(`下游最近成功 ${formatTime(row.down)}`);
+      if (row.failed) line(`最近失败记录 ${formatTime(row.failed)} · ${row.error}`);
+      if (key === 'llm' && tests.length === 1) line('本次只检查了主模型，未配置备用模型。');
+    }
+    for (const t of tests) {
+      line(`${target[t.target]} ${t.model || ''} · ${t.label} · ${timing(t)} · ${formatTime(t.at)} · 最近 ${t.total} 次手动检查通过 ${t.passed} 次`);
+    }
+  }
+}
+async function checkServices(key) {
+  if (checking || role !== 'admin') return;
+  const version = epoch;
+  checking = key; healthNotice = '正在检查，请稍候…'; renderHealth();
+  try {
+    const data = await api('runtime/check',JSON.stringify({service:key}));
+    if (version !== epoch) return;
+    healthVersion++; services = data;
+    const chosen = key === 'all' ? Object.keys(serviceNames) : [key];
+    expandedService = chosen.find(k => data[k].state !== 'ok') || (key === 'all' ? '' : key);
+    healthNotice = '检查完成 · ' + chosen.map(k => `${serviceNames[k]} ${data[k].label}`).join('　');
+  } catch (error) {
+    if (version === epoch) healthNotice = error.message || '检查未完成';
+  } finally {
+    if (version === epoch) { checking = ''; renderHealth(); }
+  }
+}
+$('checkAll').onclick = () => checkServices('all');
+
 function renderMonitor(s) {
-  const [label, reason, tone] = modes[s.state];
+  const queueOnly = s.state === 'degraded' && s.queueOnly && Object.keys(serviceNames).every(key => s.services?.[key]?.state === 'ok');
+  const [label, reason, tone] = queueOnly ? ['运行中 · 队列有积压', '', 'warn'] : modes[s.state];
   $('reconnect').hidden = true;
   const historical = ['unexpected','stopped','offline','stale','unknown'].includes(s.state);
   $('bot').textContent = $('condition').textContent = label;
@@ -394,18 +475,24 @@ function releaseStartLock() {
 async function updateStatus(force = false) {
   if (!csrf || (monitoring && !force)) return;
   clearTimeout(syncTimer);
-  const ticket = monitoring = {};
+  const ticket = monitoring = {}, healthTicket = healthVersion;
   releaseStartLock();
   if (!$('monitor').hidden && (!awaitingControl || force || Date.now() >= awaitingControl.deadline)) updatePolicy(force);
   try {
     const data = await api('status');
     if (ticket !== monitoring) return;
     releaseStartLock();
+    if (healthTicket === healthVersion) {
+      services = data.services;
+      if (!checking) healthNotice = '';
+      renderHealth();
+    }
     renderMonitor(data);
     renderSync(data);
     lastStatus = data;
   } catch {
     if (ticket !== monitoring) return;
+    services = null; renderHealth();
     $('bot').textContent = $('condition').textContent = '状态连接中断';
     $('monitor').dataset.tone = $('bot').dataset.tone = 'warn';
     updatePet('error'); $('pet').title = '状态连接中断';
@@ -453,6 +540,7 @@ function updatePet(mode) {
 function tick() { $('clock').textContent = new Date().toTimeString().slice(0, 5); }
 tick(); setInterval(tick, 1000);
 function showLogin(message = '') {
+  services = null; checking = expandedService = healthNotice = ''; renderHealth();
   epoch++; readVersion++; recentQueries.length = 0; setBadge(0);
   csrf = ''; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
   newNumbers.clear(); resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');

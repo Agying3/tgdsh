@@ -66,10 +66,13 @@ def snapshot(config):
     failed = sum(bool(mapping(g).get('failed')) or mapping(g).get('status') in
                  ('disconnected', 'unavailable', 'event_rejected') for g in watch.values())
     issues = []
+    queue_issues = []
     # Never return raw status, exception messages, peer IDs or free-form diagnostic text.
-    def issue(condition, label):
+    def issue(condition, label, *, queue=False):
         if condition:
             issues.append(label)
+            if queue:
+                queue_issues.append(label)
     issue(s.get('watch_started') is False or s.get('watch_worker_alive') is False, '群监听未启动或已中断')
     issue(failed, f'{failed} 个群监听异常')
     issue(recovery.get('collector_error') or recovery.get('failed_groups'), '群历史消息补读不完整')
@@ -77,15 +80,15 @@ def snapshot(config):
     issue(s.get('health_monitor_error'), '运行检查失败，部分数据可能过时')
     issue(s.get('scan_error'), '群消息筛选出现错误')
     if lanes.get('downstream') is not False:
-        issue(backlog.get('stalled'), '部分群消息已积压超过两个处理周期')
-        issue(backlog.get('retrying') or backlog.get('exhausted') or (not backlog and scan.get('jev_errors')), 'JEV 初筛有失败记录')
+        issue(backlog.get('stalled'), '部分群消息已积压超过两个处理周期', queue=True)
+        issue(backlog.get('retrying') or backlog.get('exhausted') or (not backlog and scan.get('jev_errors')), 'JEV 初筛有失败记录', queue=True)
         issue(review.get('review_error') or s.get('review_adapter') not in (None, 'available', 'disabled'), '下游模型复核未就绪或返回异常')
     if lanes.get('upstream') is not False:
         issue(s.get('upstream_loaded') is False or up.get('error'), '上游工作线程停止或处理异常')
         if running and number(up.get('failed')) and recent_jev_expiry(config):
             issues.append('JEV 初筛密钥已过期（401），请更新密钥并重启机器人。待处理消息已保留。')
         else:
-            issue(up.get('failed'), '上游队列有处理失败的消息')
+            issue(up.get('failed'), '上游队列有处理失败的消息', queue=True)
     health = mapping(s.get('health')).get('state')
     if health in ('degraded', 'unhealthy') and not issues:
         issues.append('上次运行检查发现异常，筛选结果可能不完整')
@@ -110,9 +113,12 @@ def snapshot(config):
                 policyVersion=runtime.POLICY_VERSION if s.get('policy_version') == runtime.POLICY_VERSION else None,
                 reportedMode={'upstream': flag(lanes.get('upstream')), 'downstream': flag(lanes.get('downstream'))},
                 phase=phase, phaseSince=timestamp('phase_since'), issues=issues,
+                queueOnly=bool(issues) and issues == queue_issues,
                 lastGroup=timestamp('last_group_at'), lastBatch=timestamp('last_batch_at'),
                 lastUpstream=timestamp('last_upstream_at'), lastHistory=timestamp('last_history_at'),
                 groups=len(watch) if watch else number(recovery.get('groups')),
+                watchStarted=flag(s.get('watch_started')), watchAlive=flag(s.get('watch_worker_alive')),
+                batchErrors=number(scan.get('jev_errors')),
                 failedGroups=failed if watch else None, stored=number(recovery.get('stored')),
                 operator=flag(s.get('operator_enabled')), chatPending=number(mapping(s.get('operator_chat')).get('pending')),
                 upstream=flag(lanes.get('upstream')), downstream=flag(lanes.get('downstream')),

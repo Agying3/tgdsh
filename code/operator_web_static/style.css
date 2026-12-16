@@ -1511,3 +1511,33 @@ mark { color:var(--ink); background:var(--selection); border-radius:2px; box-sha
   .person.fresh,.contactStamp,.themeRipple { animation:none!important; }
   .contactStamp { transform:translate(-50%,-50%); }
 }
+#serviceHealth {margin:14px 12px 0; color:var(--body-ink)}
+.healthHead,.serviceCard,.serviceSummary b,.serviceSummary strong {display:flex; align-items:center; gap:7px}
+.healthHead {justify-content:space-between; margin-bottom:10px; color:var(--heading)}
+#serviceCards {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px}
+.serviceCard {position:relative; background:var(--wash); border:1px solid var(--line); border-radius:5px; box-shadow:2px 2px var(--hard)}
+.serviceCard:has([aria-expanded=true]) {border-color:var(--accent); background:var(--lilac)}
+.serviceSummary {width:100%; min-width:0; display:grid; gap:5px; justify-items:start; justify-content:stretch; text-align:left; padding:12px; white-space:normal; overflow-wrap:anywhere}
+.serviceSummary b {color:var(--heading); font-size:14px; padding-right:48px}
+.serviceSummary svg {width:16px;height:16px;color:var(--accent)}
+.serviceSummary strong {font-size:16px; margin:3px 0; color:var(--heading)}
+.serviceSummary strong:before {content:''; width:10px; height:10px; border:1px solid var(--edge); background:var(--light,#beb6cb); box-shadow:inset 2px 2px #ffffff85; border-radius:50%}
+.serviceCard[data-state=ok] {--light:#46dbad}
+.serviceCard[data-state=warn] {--light:#ffbf40}
+.serviceCard[data-state=bad] {--light:#ff5987}
+.serviceSummary small,#checkNote {font-size:12px; color:var(--meta-ink); line-height:1.45}
+.serviceCheck,#checkAll {border:1px solid var(--edge); box-shadow:1px 2px var(--hard); padding:6px 11px; font-size:12px; border-radius:4px; font-weight:600}
+.serviceCheck {position:absolute; top:7px; right:8px; background:var(--paper); color:var(--accent)}
+.serviceCheck:disabled,#checkAll:disabled {opacity:.65; box-shadow:none}
+#serviceDetail {margin-top:12px; padding:10px 12px; border-left:3px solid var(--accent); background:var(--wash); overflow-wrap:anywhere; font-size:13px; line-height:1.75}
+#serviceDetail b {color:var(--heading)}
+#checkNote {display:block; margin-top:10px}
+@media(max-width:820px) {
+  #serviceCards {grid-template-columns:1fr}
+  .serviceSummary {grid-template-columns:auto minmax(0,1fr); gap:4px 12px; align-items:center; padding:10px}
+  .serviceSummary b {padding:0; font-size:13px}
+  .serviceSummary strong {margin:0; font-size:13px; padding-right:50px}
+  .serviceSummary small {grid-column:1/-1}
+  .serviceCheck {padding:9px; top:5px}
+}
+@media(max-width:380px) {.serviceSummary {grid-template-columns:minmax(0,1fr)}}

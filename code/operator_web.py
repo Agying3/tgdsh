@@ -25,6 +25,7 @@ import operator_list as roster
 import operator_audit
 import operator_auth
 import operator_monitor
+import operator_health
 import operator_statistics
 import operator_notifications
 import operator_runtime_control
@@ -473,6 +474,7 @@ class Panel:
         self.cloudflare_host = cloudflare_host
         self.directory = directory
         self.telegram = operator_telegram_login.TelegramLogin(directory.config)
+        self.health = operator_health.ServiceHealth(directory.config, model_label)
         self.user_store = credentials if isinstance(credentials, operator_auth.UserStore) else None
         self.digest = None if self.user_store else hashlib.sha256(str(credentials).encode()).digest()
         self.sessions = {}
@@ -647,11 +649,27 @@ class Panel:
                         return send(200, available_models(self.directory, payload))
                     with self.directory.lock:
                         result = save_runtime_config(self.directory, payload)
+                        self.health.reset()
                 except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as exc:
                     return send(400, {'error': clean(str(exc), 200) or '配置格式无效'})
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                     operator_audit.record(box.db, user['username'], 'runtime.config.update', 'secrets redacted')
                 return send(200, result)
+            if path == '/api/runtime/check' and method == 'POST':
+                if user['role'] != 'admin':
+                    return send(403)
+                try:
+                    size = int(env.get('CONTENT_LENGTH') or 0)
+                    if not 0 < size <= 128:
+                        return send(400)
+                    payload = json.loads(env['wsgi.input'].read(size))
+                    if (not isinstance(payload, dict) or set(payload) != {'service'}
+                            or payload['service'] not in (*operator_health.SERVICES, 'all')):
+                        return send(400)
+                except (ValueError, TypeError, RecursionError):
+                    return send(400)
+                code, result = self.health.check(payload['service'])
+                return send(code, result)
             if path == '/api/runtime/policy' and method == 'GET':
                 settings = runtime.load_runtime_settings(self.directory.config.data, self.directory.config.groups)
                 threshold = self.directory.config.threshold
@@ -686,6 +704,7 @@ class Panel:
             if path == '/api/status' and method == 'GET':
                 # @ADR-0007 名单读写锁不阻塞独立心跳。保存的方向和机器人回报分别展示。
                 result = operator_monitor.snapshot(self.directory.config)
+                result['services'] = self.health.view(result)
                 try:
                     desired = operator_runtime_control.current_mode(self.directory.config, {
                         key: result[key] if result[key] is not None else True for key in ('upstream', 'downstream')})
