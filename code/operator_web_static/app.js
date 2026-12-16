@@ -673,12 +673,14 @@ async function showRuntimeConfig() {
     fields.append(section); return section;
   }
   group('JEV 初筛','jev','https://api.typesafe.ai/v1/systemone','jev-latest');
-  const review = group('机器人复核与聊天','model_review','https://api.tccxy.top/v1','');
-  review.append(field('兜底模型（可选）','model_review_fallback_model',data.settings.model_review_fallback_model,
-    'text','共用上面的地址和密钥。主模型连续失败 2 次后切换，10 分钟后重试主模型。留空关闭。'));
-  const clear = node('label','config-check');
-  const checkbox = node('input'); checkbox.type='checkbox'; checkbox.name='clear';
-  clear.append(checkbox,node('span','', '清除已保存的两项密钥'));
+  const main = group('主供应商 · 复核与聊天','model_review','https://api.tccxy.top/v1','');
+  const backup = group('兜底供应商 · 可选','model_review_fallback','','');
+  backup.insertBefore(node('p','muted',data.legacyFallbackDisabled
+    ? '旧版兜底已停用，请补齐另一家供应商的地址、密钥和模型。'
+    : '请用另一家供应商的地址和密钥。主模型连续失败 2 次后切换，10 分钟后重试主模型。'),backup.children[1]);
+  const clear = node('label','config-check'), checkbox = node('input');
+  checkbox.type='checkbox'; checkbox.name='clear';
+  clear.append(checkbox,node('span','', '清除所有已保存的密钥并关闭兜底'));
   const actions = node('div','config-actions');
   const save = button('保存配置', null, 'primary'); save.type='submit';
   actions.append(button('取消', () => $('dialog').close(), 'primary secondary'),save);
@@ -686,74 +688,89 @@ async function showRuntimeConfig() {
   fields.append(clear);
   form.append(fields,feedback,actions);
   const keys = fields.querySelectorAll('input[type=password]');
-  const {model_review_endpoint: endpoint, model_review_api_key: key,
-    model_review_model: primary, model_review_fallback_model: fallback} = form.elements;
-  const modelStatus = node('small','muted'), results = node('div','model-results');
-  modelStatus.setAttribute('role','status');
-  let requestId = 0;
-  function showModels(models) {
-    const filter = node('input'), search = node('label','config-field'), list = node('div','model-list');
-    filter.type = 'search'; filter.placeholder = '搜索模型名称'; filter.setAttribute('aria-label',filter.placeholder);
-    filter.onkeydown = e => { if (e.key === 'Enter') e.preventDefault(); };
-    search.append(filter); results.replaceChildren(search,list);
-    function render() {
-      const query = filter.value.trim().toLowerCase();
-      const matches = models.filter(m => m.toLowerCase().includes(query));
-      modelStatus.textContent = `匹配 ${matches.length} / ${models.length} 个模型`;
-      list.replaceChildren();
-      for (const model of matches.slice(0,100)) {
-        const row = node('div','model-row'); row.append(node('code','',model));
-        for (const [label,input] of [['主用',primary],['兜底',fallback]]) {
-          const pick = button(label, () => {
-            input.value = model;
-            markSelection();
-            modelStatus.textContent = `已选${label} · ${model}`;
-          },'model-pick');
-          pick.setAttribute('aria-label',`${model} 设为${label}`); row.append(pick);
+  let clearBackup = false;
+  function modelPicker(section, provider, label) {
+    section.dataset.provider = provider;
+    const endpoint = section.querySelector('[name$="_endpoint"]');
+    const key = section.querySelector('[type=password]');
+    const input = section.querySelector('[name$="_model"]');
+    const status = node('small','muted'), results = node('div','model-results');
+    status.setAttribute('role','status');
+    let requestId = 0;
+    function invalidate() {
+      requestId++; results.replaceChildren(); status.textContent = '';
+      input.oninput = null; fetchModels.disabled = checkbox.checked;
+    }
+    function showModels(models) {
+      const search = node('label','config-field'), filter = node('input'), list = node('div','model-list');
+      filter.type = 'search'; filter.placeholder = '搜索模型名称'; filter.setAttribute('aria-label',label + '模型搜索');
+      filter.onkeydown = e => { if (e.key === 'Enter') e.preventDefault(); };
+      search.append(filter); results.replaceChildren(search,list);
+      function markSelection() {
+        for (const row of list.querySelectorAll('.model-row')) {
+          row.lastChild.setAttribute('aria-pressed',input.value === row.firstChild.textContent);
         }
-        list.append(row);
       }
-      if (matches.length > 100) list.append(node('small','muted','仅显示前 100 项，输入名称可继续筛选。'));
-      markSelection(); list.scrollTop = 0;
-    }
-    function markSelection() {
-      for (const row of list.querySelectorAll('.model-row')) {
-        const [name,main,other] = row.children;
-        main.setAttribute('aria-pressed',primary.value === name.textContent);
-        other.setAttribute('aria-pressed',fallback.value === name.textContent);
+      function render() {
+        const query = filter.value.trim().toLowerCase();
+        const matches = models.filter(m => m.toLowerCase().includes(query));
+        status.textContent = `匹配 ${matches.length} / ${models.length} 个模型`;
+        list.replaceChildren();
+        for (const model of matches.slice(0,100)) {
+          const row = node('div','model-row');
+          const pick = button('选择', () => {
+            input.value = model; markSelection(); status.textContent = `已选${label} · ${model}`;
+          },'model-pick');
+          pick.setAttribute('aria-label',`${model} 设为${label}`);
+          row.append(node('code','',model),pick); list.append(row);
+        }
+        if (matches.length > 100) list.append(node('small','muted','仅显示前 100 项，输入名称可继续筛选。'));
+        markSelection(); list.scrollTop = 0;
       }
+      input.oninput = markSelection; filter.oninput = render; render();
+      results.scrollIntoView({block:'nearest'});
     }
-    primary.oninput = fallback.oninput = markSelection;
-    filter.oninput = render; render();
-    results.scrollIntoView({block:'nearest'});
+    const fetchModels = button(`拉取${label}模型`,async () => {
+      const current = ++requestId;
+      fetchModels.disabled = true; results.replaceChildren(); status.textContent = '正在获取模型列表…';
+      try {
+        const result = await api('runtime/models', JSON.stringify({provider,endpoint:endpoint.value,api_key:key.value}));
+        if (current === requestId && form.isConnected) showModels(result.models);
+      } catch (e) {
+        if (current === requestId) status.textContent = e.message;
+      } finally { if (current === requestId) fetchModels.disabled = false; }
+    },'model-fetch');
+    const bar = node('div','model-bar'); bar.append(fetchModels,status); section.append(bar,results);
+    endpoint.oninput = key.oninput = () => { invalidate(); updateClear(); };
+    if (provider === 'fallback') section.addEventListener('input', () => { clearBackup = false; });
+    if (provider === 'fallback') {
+      bar.append(button('清空兜底', () => {
+        endpoint.value = input.value = key.value = ''; clearBackup = true; invalidate();
+        status.textContent = '保存后关闭兜底并清除其密钥。';
+        updateClear();
+      },'link'));
+    }
+    return invalidate;
   }
-  const fetchModels = button('拉取模型',async () => {
-    const current = ++requestId;
-    fetchModels.disabled = true; results.replaceChildren(); modelStatus.textContent = '正在获取模型列表…';
-    try {
-      const result = await api('runtime/models', JSON.stringify({endpoint:endpoint.value, api_key:key.value}));
-      if (current === requestId && form.isConnected) showModels(result.models);
-    } catch (e) {
-      if (current === requestId) modelStatus.textContent = e.message;
-    } finally { if (current === requestId) fetchModels.disabled = false; }
-  },'model-fetch');
-  const bar = node('div','model-bar'); bar.append(fetchModels,modelStatus); review.append(bar,results);
-  function invalidateModels() {
-    requestId++; results.replaceChildren(); modelStatus.textContent = '';
-    primary.oninput = fallback.oninput = null; fetchModels.disabled = checkbox.checked;
-  }
-  endpoint.oninput = key.oninput = invalidateModels;
+  const resetMain = modelPicker(main,'primary','主用');
+  const resetBackup = modelPicker(backup,'fallback','兜底');
   checkbox.onchange = () => {
-    invalidateModels();
+    resetMain(); resetBackup();
     for (const input of keys) input.disabled = checkbox.checked;
   };
-  fields.oninput = () => { checkbox.disabled = Array.from(keys).some(input => input.value); };
-  form.onsubmit = async event => { event.preventDefault(); save.disabled=true;
-    const values = Object.fromEntries(new FormData(form).entries()); const payload = {};
-    for (const key of ['jev_endpoint','jev_model','model_review_endpoint','model_review_model','model_review_fallback_model']) payload[key] = values[key] || '';
-    if (values.jev_api_key) payload.jev_api_key = values.jev_api_key;
-    if (values.model_review_api_key) payload.model_review_api_key = values.model_review_api_key;
-    if (checkbox.checked) { payload.clear_jev_key = true; payload.clear_model_review_key = true; }
+  function updateClear() { checkbox.disabled = Array.from(keys).some(input => input.value); }
+  fields.oninput = updateClear;
+  form.onsubmit = async event => {
+    event.preventDefault(); save.disabled = true;
+    const values = new FormData(form), payload = {};
+    for (const prefix of ['jev','model_review','model_review_fallback']) {
+      for (const suffix of ['_endpoint','_model','_api_key']) {
+        const name = prefix + suffix;
+        if (suffix !== '_api_key' || values.get(name)) payload[name] = values.get(name) || '';
+      }
+      if (checkbox.checked) payload['clear_' + prefix + '_key'] = true;
+      if (clearBackup) payload.clear_model_review_fallback_key = true;
+    }
     try { await api('runtime/config', JSON.stringify(payload)); $('dialog').close(); toast('模型配置已保存；请重启机器人后生效。'); updateStatus(true); }
     catch (error) { feedback.textContent = error.message || '保存失败'; feedback.hidden = false; save.disabled=false; }
   };

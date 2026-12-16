@@ -223,7 +223,7 @@ _RUNTIME_SETTING_KEYS = (
     "interval", "threshold", "context", "target_profile", "scroll", "message_limit",
     "tg_executable", "tg_config", "tg_proxy", "conversation_context_chars",
     "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint",
-    "model_review_model", "model_review_fallback_model", "model_review_target_profile", "model_review_api_key_env",
+    "model_review_model", "model_review_fallback_model", "model_review_fallback_endpoint", "model_review_target_profile", "model_review_api_key_env",
 )
 
 
@@ -2329,6 +2329,11 @@ def main():
             "model review target profile": settings.get("model_review_target_profile") or target_profile,
             "MODEL_REVIEW_API_KEY environment variable": os.environ.get(str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY")),
         }
+        # 旧版只有模型名，不能沿用主供应商的凭据。升级后先保持主模型可用。
+        fallback_endpoint = str(settings.get("model_review_fallback_endpoint") or "").strip()
+        fallback_model = str(settings.get("model_review_fallback_model") or "").strip() if fallback_endpoint else ""
+        if fallback_model:
+            required["MODEL_REVIEW_FALLBACK_API_KEY environment variable"] = os.environ.get("MODEL_REVIEW_FALLBACK_API_KEY")
         missing = [name for name, value in required.items() if not str(value or "").strip()]
         if missing:
             ap.error("runtime is fail-closed; missing local configuration: " + ", ".join(missing))
@@ -2348,7 +2353,8 @@ def main():
             review_model = factory(
                 endpoint=str(settings["model_review_endpoint"]),
                 model=str(settings["model_review_model"]),
-                fallback_model=str(settings.get("model_review_fallback_model") or ""),
+                fallback_model=fallback_model,
+                fallback_endpoint=fallback_endpoint,
                 target_profile=str(settings.get("model_review_target_profile") or target_profile),
                 api_key_env=str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY"))
         except Exception as exc:

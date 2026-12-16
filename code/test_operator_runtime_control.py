@@ -80,7 +80,8 @@ class RuntimeControlTests(unittest.TestCase):
     def test_start_reads_rotated_key_even_when_panel_inherited_old_value(self):
         registry = self.fake_registry({'TYPESAFE_API_KEY': 'new-test-value'})
         with patch.dict('sys.modules', {'winreg': registry}), \
-             patch.dict(control.os.environ, {'TYPESAFE_API_KEY': 'old-test-value'}):
+             patch.dict(control.os.environ, {'TYPESAFE_API_KEY': 'old-test-value'}), \
+             patch.object(control.web_runtime, 'load_runtime_secrets', return_value={}):
             child = control._runtime_environment({}, self.data.config.data.parent)
             self.assertEqual(child['TYPESAFE_API_KEY'], 'new-test-value')
             self.assertEqual(control.os.environ['TYPESAFE_API_KEY'], 'old-test-value')
@@ -92,7 +93,8 @@ class RuntimeControlTests(unittest.TestCase):
 
         launched = {}
         with patch.dict(control.os.environ, {"MODEL_REVIEW_API_KEY": "test-secret"}, clear=False), \
-             patch.dict('sys.modules', {'winreg': self.fake_registry({})}):
+             patch.dict('sys.modules', {'winreg': self.fake_registry({'MODEL_REVIEW_API_KEY': 'test-secret'})}), \
+             patch.object(control.web_runtime, 'load_runtime_secrets', return_value={}):
             def popen(_args, **kwargs):
                 launched.update(kwargs)
                 return Child()

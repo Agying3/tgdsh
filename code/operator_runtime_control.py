@@ -24,7 +24,7 @@ def _runtime_environment(settings, product_data):
     # shell default %LOCALAPPDATA%\DSHTargetBot. Keep worker path validation
     # anchored to the exact private root that owns this panel configuration.
     env["DSHTARGETBOT_HOME"] = str(Path(product_data).resolve())
-    names = {"TYPESAFE_API_KEY", str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY")}
+    names = {"TYPESAFE_API_KEY", str(settings.get("model_review_api_key_env") or "MODEL_REVIEW_API_KEY"), "MODEL_REVIEW_FALLBACK_API_KEY"}
     if os.name == "nt":
         try:
             import winreg

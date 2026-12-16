@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Mapping
 
 from dsh_review import DSHSessionAdapter, DSHUnavailable, ReviewValidationError
@@ -24,6 +25,22 @@ OPERATOR_CAPABILITIES = (
 )
 
 
+def provider_host(url):
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').rstrip('.').encode('idna').decode('ascii').lower()
+    local = parsed.scheme == 'http' and host in {'localhost', '127.0.0.1', '::1'}
+    if ((parsed.scheme != 'https' and not local) or not host or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment or '\\' in url
+            or any(c.isspace() for c in url)):
+        raise ValueError('review endpoint must use HTTPS or loopback HTTP')
+    return host
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 @dataclass(frozen=True)
 class ModelReviewConfig:
     endpoint: str
@@ -32,16 +49,14 @@ class ModelReviewConfig:
     timeout_seconds: float = 60.0
     retries: int = 2
     fallback_model: str = ""
+    fallback_endpoint: str = ""
 
     def validate(self) -> None:
-        endpoint = urlsplit(self.endpoint)
-        local_http = endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (endpoint.scheme != "https" and not local_http) or not endpoint.hostname or endpoint.username or endpoint.password:
-            raise ValueError("review endpoint must use HTTPS or loopback HTTP")
+        primary_host = provider_host(self.endpoint)
         if not self.model.strip() or not self.target_profile.strip():
             raise ValueError("review model and target profile are required")
-        if self.fallback_model and self.fallback_model.strip() == self.model.strip():
-            raise ValueError("fallback must differ from the primary model")
+        if self.fallback_model and provider_host(self.fallback_endpoint) == primary_host:
+            raise ValueError("fallback provider must use a different host")
         if self.timeout_seconds <= 0 or self.retries < 0:
             raise ValueError("invalid review timeout or retries")
 
@@ -70,16 +85,23 @@ def validate_verdict(value: Any, source_text: str) -> dict[str, str]:
 
 class ModelRoute:
     """One shared failure counter for review, chat and auxiliary model calls."""
-    def __init__(self, config, transport, clock=time.monotonic):
+    def __init__(self, config, transport, fallback_transport, clock=time.monotonic):
         self.config, self.transport, self.clock = config, transport, clock
+        self.fallback_transport = fallback_transport
         self.lock = threading.Lock()
         self.failures = 0
         self.resume_at = 0.0
         self.generation = 0
         self.probing = False
 
-    def _call(self, endpoint, payload, timeout, model):
-        result = self.transport(endpoint, dict(payload, model=model), timeout)
+    def _call(self, payload, timeout, *, backup=False):
+        # @ADR-0003 不同供应商可使用同一模型名，地址和凭据按路由绑定，不能按模型名推断。
+        if backup:
+            endpoint, model, send = self.config.fallback_endpoint, self.config.fallback_model, self.fallback_transport
+        else:
+            endpoint, model, send = self.config.endpoint, self.config.model, self.transport
+        url = endpoint.rstrip('/').removesuffix('/chat/completions') + '/chat/completions'
+        result = send(url, dict(payload, model=model), timeout)
         try:
             content = result['choices'][0]['message']['content']
             if isinstance(content, list):
@@ -103,15 +125,8 @@ class ModelRoute:
                 self.probing = True
         if not backup:
             try:
-                result = self._call(endpoint, payload, timeout, self.config.model)
-            except (OSError, http.client.HTTPException, ValueError) as exc:
-                # 两个模型共用密钥，鉴权失败时不向同一服务重复提交。
-                if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
-                    with self.lock:
-                        if generation == self.generation:
-                            self.failures = 0
-                            self.resume_at = 0.0
-                    raise
+                result = self._call(payload, timeout)
+            except (OSError, http.client.HTTPException, ValueError):
                 with self.lock:
                     if generation == self.generation:
                         self.failures += 1
@@ -130,7 +145,7 @@ class ModelRoute:
                 if probe:
                     with self.lock:
                         self.probing = False
-        return self._call(endpoint, payload, timeout, self.config.fallback_model)
+        return self._call(payload, timeout, backup=True)
 
 
 class ModelReviewAdapter(DSHSessionAdapter):
@@ -138,28 +153,31 @@ class ModelReviewAdapter(DSHSessionAdapter):
     name = "direct-model-api"
     interface_verified = True
 
-    def __init__(self, config: ModelReviewConfig, *, api_key: str,
+    def __init__(self, config: ModelReviewConfig, *, api_key: str, fallback_api_key: str = "",
                  transport: Callable[..., Any] | None = None,
                  sleeper: Callable[[float], None] = time.sleep):
         config.validate()
         if not api_key.strip():
             raise ValueError("review API key is required")
-        self.config, self.api_key = config, api_key
-        self.transport = transport or self._post
+        self.config = config
+        self.transport = transport or partial(self._post, key=api_key.strip())
         if config.fallback_model:
-            self.transport = ModelRoute(config, self.transport)
+            if not fallback_api_key.strip() or fallback_api_key.strip() == api_key.strip():
+                raise ValueError('fallback requires an independent API key')
+            backup = transport or partial(self._post, key=fallback_api_key.strip())
+            self.transport = ModelRoute(config, self.transport, backup)
         self.sleeper = sleeper
 
     @property
     def available(self) -> bool:
         return True
 
-    def _post(self, url: str, payload: dict[str, Any], timeout: float) -> Any:
+    def _post(self, url: str, payload: dict[str, Any], timeout: float, *, key: str) -> Any:
         request = urllib.request.Request(url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
             method="POST")
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def review(self, candidate: dict[str, Any]) -> dict[str, str]:
@@ -520,10 +538,15 @@ class ModelReviewAdapter(DSHSessionAdapter):
 
 def create_configured_adapter(*, endpoint: str, model: str, target_profile: str,
                               api_key_env: str = "MODEL_REVIEW_API_KEY", fallback_model: str = "",
+                              fallback_endpoint: str = "", fallback_api_key_env: str = "MODEL_REVIEW_FALLBACK_API_KEY",
                               env: Mapping[str, str] | None = None) -> ModelReviewAdapter | None:
     settings = os.environ if env is None else env
     key = settings.get(api_key_env, "")
+    fallback_key = settings.get(fallback_api_key_env, "")
     if not endpoint.strip() or not model.strip() or not target_profile.strip() or not key.strip():
         return None
-    config = ModelReviewConfig(endpoint, model, target_profile, fallback_model=fallback_model.strip())
-    return ModelReviewAdapter(config, api_key=key)
+    if fallback_model.strip() and (not fallback_endpoint.strip() or not fallback_key.strip()):
+        return None
+    config = ModelReviewConfig(endpoint, model, target_profile, fallback_model=fallback_model.strip(),
+                              fallback_endpoint=fallback_endpoint.strip())
+    return ModelReviewAdapter(config, api_key=key, fallback_api_key=fallback_key)

@@ -1,6 +1,7 @@
 import json
 import urllib.error
 import unittest
+from unittest.mock import patch, MagicMock
 
 from dsh_review import DSHUnavailable, ReviewValidationError
 from model_review_adapter import (ModelReviewAdapter, ModelReviewConfig,
@@ -18,8 +19,8 @@ class ModelReviewAdapterTests(unittest.TestCase):
                     raise value
                 return value
             return response
-        config = ModelReviewConfig("https://api.example/v1", "deepseekv4flash", "CCmax API buyers", retries=retries, fallback_model=fallback)
-        return ModelReviewAdapter(config, api_key="local-test-key", transport=transport, sleeper=sleeper), calls
+        config = ModelReviewConfig("https://api.example/v1", "deepseekv4flash", "CCmax API buyers", retries=retries, fallback_model=fallback, fallback_endpoint="https://backup.example/v1" if fallback else "")
+        return ModelReviewAdapter(config, api_key="primary-test-key", fallback_api_key="backup-test-key" if fallback else "", transport=transport, sleeper=sleeper), calls
 
     @staticmethod
     def response(verdict):
@@ -98,13 +99,50 @@ class ModelReviewAdapterTests(unittest.TestCase):
                 adapter.review({"text":"buy"})
         self.assertEqual([p['model'] for _,p,_ in calls][-2:], ['spare','spare'])
 
-    def test_shared_key_auth_error_does_not_trigger_fallback(self):
-        errors = [urllib.error.HTTPError('url', 401, 'unauthorized', {}, None) for _ in range(3)]
-        adapter, calls = self.make(errors, fallback="spare")
+    def test_auth_error_can_fail_over_to_different_provider(self):
+        errors = [urllib.error.HTTPError('url', 401, 'unauthorized', {}, None) for _ in range(4)]
+        adapter, calls = self.make(errors.copy(), fallback="spare")
         for _ in range(3):
             with self.assertRaises(DSHUnavailable):
-                adapter.review({"text":"buy"})
-        self.assertEqual([p['model'] for _,p,_ in calls], [adapter.config.model]*3)
+                adapter.review({"text": "buy"})
+        self.assertEqual([p['model'] for _, p, _ in calls], [adapter.config.model] * 2 + ['spare'] * 2)
+        for error in errors:
+            error.close()
+
+    def test_same_model_name_routes_credentials_and_probes_primary(self):
+        args = dict(endpoint='https://api.example/v1', model='same', target_profile='buyers',
+                    fallback_model='same', fallback_endpoint='https://backup.example/v2/chat/completions')
+        env = {'MODEL_REVIEW_API_KEY': 'main-test', 'MODEL_REVIEW_FALLBACK_API_KEY': 'backup-test'}
+        adapter = create_configured_adapter(**args, env=env)
+        now = 1
+        adapter.transport.clock = lambda: now
+        success = MagicMock()
+        success.__enter__.return_value.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+        with patch('model_review_adapter.urllib.request.build_opener') as opener:
+            send = opener.return_value.open
+            send.side_effect = [TimeoutError(), TimeoutError(), success, success, success]
+            with self.assertRaises(DSHUnavailable):
+                adapter.converse('hi', history=[], facts={})
+            for now in (2, 601, 602):
+                self.assertEqual(adapter.converse('hi', history=[], facts={}), 'ok')
+            requests = [call.args[0] for call in send.call_args_list]
+            main = ('https://api.example/v1/chat/completions', 'Bearer main-test')
+            other = ('https://backup.example/v2/chat/completions', 'Bearer backup-test')
+            self.assertEqual([(req.full_url, req.get_header('Authorization')) for req in requests],
+                             [main, main, other, other, main])
+            self.assertEqual(requests[1].data, requests[2].data)
+
+    def test_optional_fallback_requires_separate_provider_when_enabled(self):
+        args = dict(endpoint='https://api.example/v1', model='m', target_profile='buyers')
+        env = {'MODEL_REVIEW_API_KEY': 'main-test'}
+        self.assertIsNotNone(create_configured_adapter(**args, env=env))
+        args.update(fallback_model='x', fallback_endpoint='https://backup.example/v1')
+        self.assertIsNone(create_configured_adapter(**args, env=env))
+        with self.assertRaises(ValueError):
+            create_configured_adapter(**args, env=env | {'MODEL_REVIEW_FALLBACK_API_KEY':'main-test'})
+        args['fallback_endpoint'] = 'https://API.EXAMPLE.:8443/v2'
+        with self.assertRaises(ValueError):
+            create_configured_adapter(**args, env=env | {'MODEL_REVIEW_FALLBACK_API_KEY':'backup-test'})
 
     def test_nonretryable_http_error_does_not_retry(self):
         err = urllib.error.HTTPError("url", 401, "unauthorized", {}, None)

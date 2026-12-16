@@ -8,6 +8,9 @@
 }
 body {
   --ink: #392d54;
+  --body-ink: #514565;
+  --heading: #5b3d76;
+  --meta-ink: #786b8e;
   --edge: #59426f;
   --muted: #786b8e;
   --line: #e5dbef;
@@ -33,8 +36,8 @@ body {
   --cta: #ffbad9;
   --mono: Consolas,'Courier New',monospace;
   margin: 0;
-  color: var(--ink);
-  font: 14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif;
+  color: var(--body-ink);
+  font: 14px/1.62 'Segoe UI','Microsoft YaHei UI',sans-serif;
   background:
     radial-gradient(circle at 1px 1px,var(--dot) .75px,transparent 1px) 0 0/4px 4px,
     linear-gradient(var(--grid) 1px,transparent 1px) 0 0/24px 24px,
@@ -47,6 +50,9 @@ body {
 body.night {
   color-scheme: dark;
   --ink: #f3eaff;
+  --body-ink: #e5d9f1;
+  --heading: #ffd7eb;
+  --meta-ink: #c0afd4;
   --edge: #ad94ca;
   --muted: #c0afd4;
   --line: #4a3a60;
@@ -126,15 +132,20 @@ h1,h2,p {
   overflow-wrap: anywhere;
 }
 h1 {
+  color: var(--heading);
   font-size: 26px;
-  line-height: 1.35;
+  font-weight: 750;
+  line-height: 1.3;
+  letter-spacing: .01em;
 }
 h2 {
+  color: var(--ink);
   font-size: 18px;
-  line-height: 1.55;
+  font-weight: 700;
+  line-height: 1.45;
 }
 time,small,.muted {
-  color: var(--muted);
+  color: var(--meta-ink);
 }
 time {
   font: 13px var(--mono);
@@ -476,7 +487,9 @@ aside {
 .personMain strong {min-width:0}
 .personMain:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
 .person time {
-  font-size: 12px;
+  color: var(--meta-ink);
+  font-size: 11px;
+  letter-spacing: .015em;
 }
 .person strong,.preview {
   white-space: nowrap;
@@ -484,7 +497,9 @@ aside {
   overflow: hidden;
 }
 .person strong {
+  color: var(--ink);
   font-size: 15px;
+  font-weight: 700;
 }
 .preview {
   grid-column: 2/4;
@@ -550,6 +565,8 @@ body[data-role="readonly"] .personMain {grid-column:1/3}
 }
 .personHead time {
   margin-left: auto;
+  color: var(--meta-ink);
+  font-size: 11px;
 }
 .tag {
   font-size: 12px;
@@ -572,10 +589,12 @@ body[data-role="readonly"] .personMain {grid-column:1/3}
 }
 .identity>span:first-child {
   min-width: 50px;
+  font-weight: 600;
   color: var(--muted);
   font-size: 13px;
 }
 .copy {
+  color: var(--body-ink);
   gap: 10px;
   text-align: left;
   justify-content: start;
@@ -625,7 +644,7 @@ body[data-role="readonly"] .personMain {grid-column:1/3}
   margin: 7px 0 6px;
 }
 .focus p,.facts,.other {
-  color: var(--muted);
+  color: var(--meta-ink);
   font-size: 13px;
   line-height: 1.8;
 }
@@ -654,6 +673,7 @@ body[data-role="readonly"] .personMain {grid-column:1/3}
   transform: translateY(4px);
 }
 .quote p {
+  color: var(--body-ink);
   white-space: pre-wrap;
   grid-column: 1/-1;
   line-height: 1.8;
@@ -1362,9 +1382,9 @@ dialog::backdrop {
 .config-field input:disabled,.config-check:has(:disabled) {opacity:.55;cursor:not-allowed}
 .config-group {border:1px solid var(--line);padding:12px; margin:0; background:var(--wash); gap:9px}
 .config-group legend {font-weight:700;color:var(--accent);padding:0 6px}
-.config-field {gap:4px;font-size:13px;font-weight:600}
+.config-field {gap:4px;font-size:13px;font-weight:700;color:var(--ink)}
 .config-field input {
-  width:100%; border:1px solid var(--edge); border-radius:3px; padding:8px 10px;
+  color:var(--body-ink);width:100%; border:1px solid var(--edge); border-radius:8px; padding:8px 10px;
   background:var(--paper); box-shadow:var(--recessed); font:14px/1.5 var(--mono);
 }
 .config-field input:focus {outline:2px solid var(--accent);outline-offset:1px}
@@ -1394,7 +1414,7 @@ dialog::backdrop {
 }
 
 .model-bar,.model-row {display:flex;align-items:center;gap:8px;min-width:0}
-.model-bar small,.model-row code {overflow-wrap:anywhere;min-width:0;font-size:12px}
+.model-bar small,.model-row code {overflow-wrap:anywhere;min-width:0;font-size:12px}.model-row code {color:var(--body-ink)}
 .model-row code {flex:1;font-family:var(--mono)}
 .model-fetch,.model-pick,.stat-periods button {flex:none;min-height:34px;padding:5px 10px;border:1px solid var(--edge);border-radius:5px;background:var(--paper);box-shadow:var(--raised),2px 2px var(--hard);font-size:13px}
 .model-pick[aria-pressed=true],.stat-periods [aria-pressed=true] {background:var(--lilac);box-shadow:var(--recessed);color:var(--accent);font-weight:700}

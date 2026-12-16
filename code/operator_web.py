@@ -20,6 +20,7 @@ from http import HTTPStatus
 from urllib.parse import urlsplit
 from pathlib import Path
 
+from model_review_adapter import provider_host
 import operator_list as roster
 import operator_audit
 import operator_auth
@@ -62,9 +63,9 @@ def body(value, limit=16384):
 _MODEL_CONFIG_FIELDS = {
     'jev_endpoint': 'JEV 地址', 'jev_model': 'JEV 模型',
     'model_review_endpoint': '复核模型地址', 'model_review_model': '复核模型',
-    'model_review_fallback_model': '兜底模型',
+    'model_review_fallback_endpoint': '兜底模型地址', 'model_review_fallback_model': '兜底模型',
 }
-_SECRET_FIELDS = {'jev_api_key': 'TYPESAFE_API_KEY', 'model_review_api_key': 'MODEL_REVIEW_API_KEY'}
+_SECRET_FIELDS = {'jev_api_key': 'TYPESAFE_API_KEY', 'model_review_api_key': 'MODEL_REVIEW_API_KEY', 'model_review_fallback_api_key': 'MODEL_REVIEW_FALLBACK_API_KEY'}
 
 
 def _valid_endpoint(value, label):
@@ -85,8 +86,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def available_models(directory, payload):
-    if not isinstance(payload, dict) or set(payload) - {'endpoint', 'api_key'}:
+    if not isinstance(payload, dict) or set(payload) - {'endpoint', 'api_key', 'provider'}:
         raise ValueError('模型列表请求格式无效')
+    provider = payload.get('provider', 'primary')
+    if provider not in ('primary', 'fallback'):
+        raise ValueError('模型服务类型无效')
     endpoint = _valid_endpoint(payload.get('endpoint'), '复核模型地址')
     key = payload.get('api_key', '')
     if not isinstance(key, str) or len(key) > 1000:
@@ -94,12 +98,15 @@ def available_models(directory, payload):
     key = key.strip()
     if not key:
         config = directory.config
-        settings = runtime.load_runtime_settings(config.data, config.groups)
-        # 未保存的地址不能借用原地址的密钥，模型服务也不能重定向带凭据的请求。
-        if endpoint != str(settings.get('model_review_endpoint') or '').rstrip('/'):
-            raise ValueError('使用新地址拉取时，请填写对应的 API Key')
-        env = operator_runtime_control._runtime_environment(settings, config.data.parent)
-        key = env.get(str(settings.get('model_review_api_key_env') or 'MODEL_REVIEW_API_KEY'), '').strip()
+        with directory.lock:
+            settings = runtime.load_runtime_settings(config.data, config.groups)
+            env = operator_runtime_control._runtime_environment(settings, config.data.parent)
+        endpoint_field = 'model_review_endpoint' if provider == 'primary' else 'model_review_fallback_endpoint'
+        secret_name = str(settings.get('model_review_api_key_env') or 'MODEL_REVIEW_API_KEY') if provider == 'primary' else 'MODEL_REVIEW_FALLBACK_API_KEY'
+        # 只允许复用相同供应商已保存的密钥，绝不跨地址借用。
+        if endpoint != str(settings.get(endpoint_field) or '').rstrip('/'):
+            raise ValueError('使用新地址拉取时，请填写该供应商对应的 API Key')
+        key = env.get(secret_name, '').strip()
     if not key or not key.isascii() or not key.isprintable():
         raise ValueError('请填写有效的复核模型 API Key')
     url = endpoint.removesuffix('/chat/completions').rstrip('/') + '/models'
@@ -126,13 +133,17 @@ def available_models(directory, payload):
 def _config_secret_view(value):
     if not value:
         return {'configured': False, 'tail': ''}
-    return {'configured': True, 'tail': value[-4:]}
+    return {'configured': True, 'tail': value[-4:] if len(value) > 4 else ''}
 
 
 def runtime_config_view(directory):
     settings = runtime.load_runtime_settings(directory.config.data, directory.config.groups)
     secrets = runtime.load_runtime_secrets(directory.config.data.parent)
+    legacy = bool(settings.get('model_review_fallback_model') and not settings.get('model_review_fallback_endpoint'))
+    if legacy:
+        settings = settings | {'model_review_fallback_model': ''}
     return {
+        'legacyFallbackDisabled': legacy,
         'settings': {key: settings.get(key, '') for key in _MODEL_CONFIG_FIELDS},
         'secrets': {key: _config_secret_view(secrets.get(env_name, '')) for key, env_name in _SECRET_FIELDS.items()},
         'restartRequired': False,
@@ -142,14 +153,14 @@ def runtime_config_view(directory):
 def save_runtime_config(directory, payload):
     if not isinstance(payload, dict):
         raise ValueError('配置格式无效')
-    allowed = set(_MODEL_CONFIG_FIELDS) | set(_SECRET_FIELDS) | {'clear_jev_key', 'clear_model_review_key'}
+    allowed = set(_MODEL_CONFIG_FIELDS) | set(_SECRET_FIELDS) | {'clear_jev_key', 'clear_model_review_key', 'clear_model_review_fallback_key'}
     if any(key not in allowed for key in payload):
         raise ValueError('包含不支持的配置字段')
     settings = {}
     for key, label in _MODEL_CONFIG_FIELDS.items():
         if key in payload:
             value = payload[key]
-            if key == 'model_review_fallback_model' and isinstance(value, str) and not value.strip():
+            if key.startswith('model_review_fallback_') and isinstance(value, str) and not value.strip():
                 settings[key] = ''
                 continue
             if not isinstance(value, str) or not value.strip() or len(value.strip()) > 300:
@@ -158,9 +169,8 @@ def save_runtime_config(directory, payload):
             if not key.endswith('endpoint') and ('\n' in settings[key] or '\r' in settings[key]):
                 raise ValueError(label + '不能包含换行')
     current = runtime.load_runtime_settings(directory.config.data, directory.config.groups)
-    merged = current | settings
-    if merged.get('model_review_model') and merged.get('model_review_model') == merged.get('model_review_fallback_model'):
-        raise ValueError('兜底模型必须与主模型不同')
+    if current.get('model_review_fallback_model') and not current.get('model_review_fallback_endpoint'):
+        settings.setdefault('model_review_fallback_model', '')
     secrets = {}
     for field, env_name in _SECRET_FIELDS.items():
         value = payload.get(field)
@@ -173,10 +183,32 @@ def save_runtime_config(directory, payload):
         secrets['TYPESAFE_API_KEY'] = ''
     if payload.get('clear_model_review_key'):
         secrets['MODEL_REVIEW_API_KEY'] = ''
+    if payload.get('clear_model_review_fallback_key'):
+        secrets['MODEL_REVIEW_FALLBACK_API_KEY'] = ''
+        settings.update(model_review_fallback_model='', model_review_fallback_endpoint='')
+    merged = current | settings
+    fallback_url = merged.get('model_review_fallback_endpoint', '')
+    fallback_name = merged.get('model_review_fallback_model', '')
+    if bool(fallback_url) != bool(fallback_name):
+        raise ValueError('请同时填写兜底地址和模型，或同时留空关闭兜底')
+    if fallback_url:
+        if provider_host(fallback_url) == provider_host(merged.get('model_review_endpoint', '')):
+            raise ValueError('请使用不同供应商的 API 主机地址')
+        env = operator_runtime_control._runtime_environment(current, directory.config.data.parent)
+        backup = secrets.get('MODEL_REVIEW_FALLBACK_API_KEY', env.get('MODEL_REVIEW_FALLBACK_API_KEY', '')).strip()
+        primary = secrets.get('MODEL_REVIEW_API_KEY', env.get(current.get('model_review_api_key_env') or 'MODEL_REVIEW_API_KEY', '')).strip()
+        if not backup or primary == backup:
+            raise ValueError('请填写兜底供应商独立的 API Key')
+    elif secrets.get('MODEL_REVIEW_FALLBACK_API_KEY'):
+        raise ValueError('请同时填写兜底地址和模型')
+    elif current.get('model_review_fallback_endpoint'):
+        secrets['MODEL_REVIEW_FALLBACK_API_KEY'] = ''
+    if 'MODEL_REVIEW_API_KEY' in secrets and current.get('model_review_api_key_env'):
+        settings['model_review_api_key_env'] = 'MODEL_REVIEW_API_KEY'
     if settings:
-        for prefix, name in [('model_review', 'MODEL_REVIEW_API_KEY'), ('jev', 'TYPESAFE_API_KEY')]:
-            field = prefix + '_endpoint'
-            if field in settings and current.get(field) and settings[field] != current[field].rstrip('/') and not secrets.get(name):
+        for field, name in _SECRET_FIELDS.items():
+            address = field.removesuffix('_api_key') + '_endpoint'
+            if settings.get(address) and settings[address] != str(current.get(address) or '').rstrip('/') and not secrets.get(name):
                 raise ValueError('更换 API 地址时请同时填写该服务的密钥')
         runtime.save_runtime_settings(directory.config.data, directory.config.groups, settings)
     if secrets:

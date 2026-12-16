@@ -40,14 +40,16 @@ class BrowserTests(unittest.TestCase):
                     writes.append(alerts['mode'])
                 return route.fulfill(json=alerts)
             if path == 'api/runtime/models':
-                self.assertEqual(route.request.post_data_json, {'endpoint':'https://api.tccxy.top/v1', 'api_key':''})
+                request = route.request.post_data_json
+                expected = {'provider':'primary','endpoint':'https://api.tccxy.top/v1','api_key':''} if request.get('provider') == 'primary' else {'provider':'fallback','endpoint':'https://backup.example/v1','api_key':''}
+                self.assertEqual(request, expected)
                 return route.fulfill(json={'models':['updated-model','spare-model','x'*160]})
             if path == 'api/runtime/config':
                 if route.request.method == 'POST':
                     writes.append(route.request.post_data_json)
                     return route.fulfill(json={'restartRequired': True})
-                return route.fulfill(json={'settings': {'model_review_model': 'demo-model'},
-                    'secrets': {'jev_api_key': {'configured': True, 'tail': 'TEST'}}})
+                return route.fulfill(json={'settings': {'model_review_endpoint':'https://api.tccxy.top/v1','model_review_model': 'demo-model','model_review_fallback_endpoint':'https://backup.example/v1'},
+                    'secrets': {'jev_api_key': {'configured': True, 'tail': 'TEST'},'model_review_api_key':{'configured':True,'tail':'MAIN'},'model_review_fallback_api_key':{'configured':True,'tail':'BACK'}}})
             if path.startswith('api/'):
                 return route.fulfill(status=503, json={})
             return route.fulfill(path=static / (path or 'index.html'))
@@ -78,6 +80,11 @@ class BrowserTests(unittest.TestCase):
                     page.goto('http://panel.test/')
                     page.wait_for_selector('#noticeTab')
                     page.evaluate("night => document.body.classList.toggle('night',night)", theme == 'night')
+                    colors = page.evaluate("""() => {
+                        const style = getComputedStyle(document.body);
+                        return ['--body-ink','--heading','--meta-ink'].map(name => style.getPropertyValue(name).trim());
+                    }""")
+                    self.assertEqual(len(set(colors)), 3, (theme, colors))
                     press('#noticeTab')
                     trigger = '.delivery .choiceTrigger'
                     press(trigger)
@@ -128,38 +135,42 @@ class BrowserTests(unittest.TestCase):
                     press('#statusTab')
                     press('#runtimeConfig')
                     check_layout('.config-fields', 'config')
+                    expect(page.locator('[name=jev_endpoint]')).to_have_css('border-radius', '8px')
                     expect(page.locator('.config-actions')).to_be_in_viewport(ratio=1)
                     self.assertTrue(page.eval_on_selector_all('.config-field input,.config-actions button',
-                        '''items => items.length === 9 && items.every(el => {
+                        '''items => items.length === 11 && items.every(el => {
                             const box = el.getBoundingClientRect(), form = el.form.getBoundingClientRect();
                             return box.left >= form.left && box.right <= form.right + 1;
                         })'''))
                     press('.config-check input')
                     expect(page.locator('[name=jev_api_key]')).to_be_disabled()
-                    expect(page.locator('.model-fetch')).to_be_disabled()
+                    self.assertTrue(page.locator('.model-fetch').evaluate_all('items => items.length === 2 && items.every(item => item.disabled)'))
                     press('.config-actions .secondary')
                     self.assertEqual(writes, ['web'])
                     press('#runtimeConfig')
                     page.fill('[name=jev_api_key]', 'test-only')
                     expect(page.locator('.config-check input')).to_be_disabled()
                     page.fill('[name=jev_api_key]', '')
-                    press('.model-fetch')
+                    press('.config-group[data-provider=primary] .model-fetch')
                     expect(page.locator('.model-row')).to_have_count(3)
                     check_layout('.config-fields', 'models')
-                    press('.model-row:first-child .model-pick:first-of-type')
-                    page.fill('.model-results input','SPARE')
-                    expect(page.locator('.model-row')).to_have_count(1)
-                    page.press('.model-results input','Enter')
-                    press('.model-row .model-pick:last-child')
+                    press('.model-results .model-row:first-child .model-pick')
+                    expect(page.locator('[name=model_review_model]')).to_have_value('updated-model')
+                    press('.config-group[data-provider=fallback] .model-fetch')
+                    expect(page.locator('.config-group[data-provider=fallback] .model-row')).to_have_count(3)
+                    page.fill('.config-group[data-provider=fallback] .model-results input','SPARE')
+                    expect(page.locator('.config-group[data-provider=fallback] .model-row')).to_have_count(1)
+                    press('.config-group[data-provider=fallback] .model-results .model-row .model-pick')
                     expect(page.locator('[name=model_review_fallback_model]')).to_have_value('spare-model')
-                    page.fill('[name=model_review_api_key]', 'new-test-key')
-                    expect(page.locator('.model-row')).to_have_count(0)
-                    page.fill('[name=model_review_api_key]', '')
+                    page.fill('[name=model_review_fallback_api_key]', 'backup-test-key')
+                    expect(page.locator('.config-group[data-provider=fallback] .model-row')).to_have_count(0)
                     press('.config-actions [type=submit]')
                     expect(page.locator('#dialog')).to_be_hidden()
                     self.assertEqual(writes[1]['model_review_model'], 'updated-model')
                     self.assertEqual(writes[1]['model_review_fallback_model'], 'spare-model')
-                    self.assertFalse(any('key' in key for key in writes[1]))
+                    self.assertEqual(writes[1]['model_review_fallback_endpoint'], 'https://backup.example/v1')
+                    self.assertEqual(writes[1]['model_review_fallback_api_key'], 'backup-test-key')
+                    self.assertNotIn('new-test-key', str(writes[1]))
                 page.close()
             account['role'] = 'readonly'
             page = browser.new_page()

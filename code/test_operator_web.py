@@ -98,17 +98,24 @@ class PanelTests(unittest.TestCase):
     def test_admin_model_listing_and_fallback_configuration(self):
         self.login()
         endpoint = 'https://review.example/v1/chat/completions'
-        payload = json.dumps({'endpoint':endpoint}).encode()
+        payload = json.dumps({'endpoint':endpoint, 'provider':'primary'}).encode()
         self.request('runtime/models', 403, body=payload, HTTP_X_CSRF='bad')
         self.request('runtime/models', 400, body=payload)
-        settings = {'model_review_endpoint':endpoint, 'model_review_model':'primary', 'model_review_fallback_model':'spare'}
+        settings = {'model_review_endpoint':endpoint, 'model_review_model':'primary', 'model_review_fallback_endpoint':'https://backup.example/v1', 'model_review_fallback_model':'spare'}
         with patch.object(web.runtime, 'runtime_secrets_path', return_value=self.data.config.data / 'secrets.json'):
-            self.request('runtime/config', body=json.dumps(settings | {'model_review_api_key':'demo-secret'}).encode())
+            self.request('runtime/config', body=json.dumps(settings | {'model_review_api_key':'demo-secret','model_review_fallback_api_key':'backup-secret'}).encode())
             self.assertEqual(self.request('runtime/config')['settings']['model_review_fallback_model'], 'spare')
-            self.request('runtime/config', 400, body=b'{"model_review_model":"spare"}')
+            view = self.request('runtime/config', body=b'{"model_review_model":"spare"}')
+            self.assertNotIn('backup-secret', str(view))
+            self.assertEqual(view['secrets']['model_review_fallback_api_key']['tail'], 'cret')
+            self.request('runtime/config', 400, body=b'{"model_review_fallback_endpoint":"https://other.example"}')
+            self.request('runtime/config', 400, body=b'{"model_review_fallback_api_key":"demo-secret"}')
+            self.request('runtime/config', 400, body=b'{"model_review_fallback_endpoint":"https://REVIEW.example/v2","model_review_fallback_api_key":"new-key"}')
             self.request('runtime/config', 400, body=b'{"model_review_endpoint":"https://new.example"}')
             with patch.object(web.urllib.request, 'build_opener') as build:
-                self.request('runtime/models', 400, body=b'{"endpoint":"https://new.example"}')
+                self.request('runtime/models', 400, body=b'{"endpoint":"https://new.example","provider":"primary"}')
+                self.request('runtime/models', 400, body=json.dumps({'provider':'fallback','endpoint':endpoint}).encode())
+                self.request('runtime/models', 400, body=b'{"endpoint":"https://backup.example/v1"}')
                 build.assert_not_called()
                 opener = build.return_value.open
                 opener.return_value.__enter__.return_value.read.return_value = b'{"data":[{"id":"z"},{"id":"a"},{"id":"z"},{"id":"demo-secret"}]}'
@@ -116,10 +123,17 @@ class PanelTests(unittest.TestCase):
                 request = opener.call_args.args[0]
                 self.assertEqual(request.full_url, 'https://review.example/v1/models')
                 self.assertEqual(request.get_header('Authorization'), 'Bearer demo-secret')
+                opener.return_value.__enter__.return_value.read.return_value = b'{"data":[{"id":"spare"},{"id":"backup-secret"}]}'
+                backup = b'{"provider":"fallback","endpoint":"https://backup.example/v1"}'
+                self.assertEqual(self.request('runtime/models', body=backup), {'models':['spare']})
+                request = opener.call_args.args[0]
+                self.assertEqual(request.full_url, 'https://backup.example/v1/models')
+                self.assertEqual(request.get_header('Authorization'), 'Bearer backup-secret')
                 opener.side_effect = OSError('demo-secret')
                 failed = self.request('runtime/models', 400, body=payload)
                 self.assertNotIn('demo-secret', str(failed))
-            self.request('runtime/config', body=b'{"model_review_fallback_model":""}')
+            self.request('runtime/config', body=b'{"model_review_fallback_model":"","model_review_fallback_endpoint":""}')
+            self.assertNotIn('MODEL_REVIEW_FALLBACK_API_KEY', web.runtime.load_runtime_secrets(self.data.config.data.parent))
             self.assertEqual(self.request('runtime/config')['settings']['model_review_fallback_model'], '')
 
     def test_runtime_policy_is_readonly_and_redacts_credentials(self):
