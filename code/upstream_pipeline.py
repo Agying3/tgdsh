@@ -4,6 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import os
+import jev_prefilter
 import hashlib
 import html
 import re
@@ -58,7 +60,9 @@ FIELD_LABELS = {"zero_injection": "0 注入", "signature_reuse": "签名复用",
                 "traceability": "溯源能力", "pool_management": "号池管理", "postpaid": "先用后付",
                 "price": "价格", "unit": "计费单位", "minimum": "最低采购量", "settlement": "结算方式"}
 
-SCHEMA = """
+SCHEMA = jev_prefilter.SCHEMA + """
+CREATE TABLE IF NOT EXISTS upstream_jev_cache (
+ cache_key TEXT PRIMARY KEY, score REAL NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS upstream_review_queue (
  group_peer TEXT NOT NULL, message_id TEXT NOT NULL, sender_peer TEXT NOT NULL,
  score REAL, screened_at TEXT, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
@@ -377,6 +381,7 @@ class UpstreamPipeline:
         rows = self.db.execute("SELECT status,COUNT(*) AS n FROM upstream_review_queue GROUP BY status").fetchall()
         counts = {"pending": 0, "screened": 0, "reviewed": 0}
         counts.update({row["status"]: row["n"] for row in rows})
+        counts["priority_mode"] = jev_prefilter.enabled(self.db, "upstream")
         counts["profiles"] = self.db.execute("SELECT COUNT(*) FROM upstream_profiles").fetchone()[0]
         counts["failed"] = self.db.execute("SELECT COUNT(*) FROM upstream_review_queue WHERE status='pending' AND last_error<>''").fetchone()[0]
         counts["suppliers"] = self.db.execute("SELECT COUNT(*) FROM upstream_profiles WHERE decision='supplier'").fetchone()[0]
@@ -457,24 +462,33 @@ class UpstreamPipeline:
         limit = max(0, int(limit))
         pending = ("SELECT q.* FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) "
                    "WHERE q.status='pending' " + scope)
+        depth = self.db.execute("SELECT count(*) FROM (" + pending.replace('SELECT q.*', 'SELECT 1') +
+                                " AND q.score IS NULL AND (q.last_error='' OR q.updated_at<=datetime('now','-60 seconds')) LIMIT ?)",
+                                (*params, jev_prefilter.HIGH_WATER)).fetchone()[0]
+        priority = jev_prefilter.priority_mode(self.db, 'upstream', depth)
         fresh = self.db.execute(pending + " AND q.last_error='' ORDER BY q.created_at,q.rowid LIMIT ?",
                                 (*params, limit)).fetchall()
         retry_limit = max(limit - len(fresh), limit // 5)
         retries = self.db.execute(pending + " AND q.last_error<>'' AND q.updated_at<=datetime('now','-60 seconds') "
                                   "ORDER BY q.updated_at,q.rowid LIMIT ?", (*params, retry_limit)).fetchall()
-        rows = retries + fresh[:limit - len(retries)]
+        available = limit - len(retries)
+        if priority and available:
+            recent = self.db.execute(pending + " AND q.last_error='' ORDER BY q.rowid DESC LIMIT ?",
+                                     (*params, jev_prefilter.WINDOW)).fetchall()
+            fresh = jev_prefilter.prioritize(fresh, recent, available,
+                                              lambda r: json.loads(r['payload_json'])['text'])
+        rows = retries + fresh[:available]
         completed = []
         failed = 0
 
         # @ADR-0006：联网时不占共享库写锁；并行请求只返回结果，按消息顺序串行保存档案。
-        def evaluate(row):
-            item = json.loads(row["payload_json"])
-            score = row["score"]
+        def evaluate(task):
+            item, score, future = task
             try:
-                if score is None:
-                    score = _score(classify(item))
+                if future is not None:
+                    score = _score(future.result())
                 verdict = None
-                if score > self.threshold:
+                if score is not None and score > self.threshold:
                     if not item.get("context_before") and not item.get("context_after"):
                         # 仅复核时读取邻近消息，不为每条闲聊重复保存 40 条上下文。
                         with closing(sqlite3.connect(self.db_path, timeout=10)) as reader:
@@ -490,9 +504,37 @@ class UpstreamPipeline:
             except Exception as exc:
                 return item, score, None, strip_credentials(f"{type(exc).__name__}: {exc}")[:500]
 
+        tasks, keys, futures = [], [], {}
+        skipped = reused = 0
+        model = os.getenv('TYPESAFE_MODEL', 'jev-latest')
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            outcomes = list(pool.map(evaluate, rows))
+            for row in rows:
+                item = json.loads(row['payload_json'])
+                score = row['score']
+                key = future = None
+                if score is None and jev_prefilter.noise(item['text']):
+                    skipped += 1
+                elif score is None:
+                    day = str(item.get('time') or row['created_at'])[:10]
+                    key = jev_prefilter.repeat_key(item, 'upstream', model, day)
+                    cached = key and self.db.execute(
+                        'SELECT score FROM upstream_jev_cache WHERE cache_key=?', (key,)).fetchone()
+                    if cached:
+                        score = cached[0]
+                        reused += 1
+                    elif key in futures:
+                        future = futures[key]
+                        reused += 1
+                    else:
+                        future = pool.submit(classify, item)
+                        if key:
+                            futures[key] = future
+                tasks.append((item, score, future))
+                keys.append(key)
+            outcomes = list(pool.map(evaluate, tasks))
         with self.db:
+            self.db.executemany('INSERT OR IGNORE INTO upstream_jev_cache(cache_key, score) VALUES(?,?)',
+                                [(k, result[1]) for k, result in zip(keys, outcomes) if k and result[1] is not None])
             for row, (item, score, verdict, error) in zip(rows, outcomes):
                 key = (row["group_peer"], row["message_id"], row["sender_peer"])
                 self.db.execute("UPDATE upstream_review_queue SET attempts=attempts+1,score=?,last_error=?,"
@@ -520,7 +562,7 @@ class UpstreamPipeline:
             failed += len(completed)
             queued = 0
         return {"screened": len(rows), "reviewed": len(completed), "failed": failed,
-                "queued": queued, "status": self.status()}
+                "local_skipped": skipped, "jev_reused": reused, "queued": queued, "status": self.status()}
 
     def _scope(self, peer, handle):
         if self.allowed_groups is None:

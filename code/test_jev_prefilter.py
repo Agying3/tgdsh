@@ -1,0 +1,122 @@
+"""Offline checks for local screening across both production lanes."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import jev_classify
+import jev_prefilter as pf
+import observer
+import web_runtime as wr
+from telegram_store import TelegramStore, open_store
+from upstream_pipeline import UpstreamPipeline
+
+
+AD = '稳定提供 CCmax 中转，现签、自营号池，支持先用后付，单模型 3000 RPM'
+
+
+def msg(mid, text=AD, **fields):
+    return dict({'group_peer': 'g', 'sender_peer': '88', 'message_id': str(mid),
+                 'sender': 'seller', 'text': text, 'time': '2026-12-16T10:00:00+00:00'}, **fields)
+
+
+class PrefilterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = wr.Config(self.root, self.root / 'groups.json')
+        self.store = TelegramStore(self.cfg.database)
+        self.addCleanup(self.store.close)
+        self.up = UpstreamPipeline(self.cfg.database, self.cfg.outbox)
+        self.addCleanup(self.up.close)
+
+    def test_runtime_noise_preserved_without_fake_jev_answers(self):
+        for text in ['有吗？', '？', '0.65', '收', '出', '收到，求个渠道', '👍 可以接吗', '价格？']:
+            self.assertFalse(pf.noise(text))
+        rows = [msg(i, text) for i, text in enumerate(['😂', '哈哈哈', '收到', '谢谢！', '有吗？'])]
+        seen = []
+        def classify(items, **kwargs):
+            seen.extend(i['text'] for i in items)
+            return [{'item': i, 'error': 'temporary failure'} for i in items]
+        runtime = wr.WebRuntime(self.cfg, collector=lambda cfg: (rows, []), jev=classify)
+        runtime._upstream_thread = object()
+        with patch.object(runtime, 'review_pending', return_value={}):
+            result = runtime.scan()
+        self.assertEqual((seen, result['local_skipped']), (['有吗？'], 4))
+        db = self.store.conn
+        self.assertEqual(tuple(db.execute('SELECT COUNT(*),SUM(processed),SUM(retry_count) FROM messages').fetchone()), (5, 4, 1))
+        self.assertEqual(db.execute('SELECT count(*) FROM jev_results').fetchone()[0], 0)
+        check = Mock(return_value=.5)
+        result = self.up.process_batch(rows, classify=check, review=self.fail)
+        self.assertEqual((check.call_count, result['local_skipped'], result['status']['pending']), (1, 4, 0))
+        self.assertEqual(self.up.db.execute('SELECT count(score) FROM upstream_review_queue').fetchone()[0], 1)
+
+    def test_priority_is_scoped_persistent_and_keeps_oldest(self):
+        self.store.insert_messages([msg(i, '普通讨论' if i <= 450 else '找个渠道') for i in range(1, 501)])
+        self.store.insert_messages([msg(9999, group_peer='different')])
+        self.assertEqual(self.store.pending_batch(10, ['different'])[0]['message_id'], '9999')
+        self.assertFalse(pf.enabled(self.store.conn, 'downstream'))
+        batch = self.store.pending_batch(10, ['g'])
+        self.assertEqual([i['message_id'] for i in batch], list(map(str, [500,499,498,497,496,495,494,1,2,3])))
+        self.assertFalse(pf.enabled(self.up.db, 'upstream'))
+        self.store.mark_processed(('g',str(i),'88') for i in range(1,300))
+        with open_store(self.cfg.database) as reopened:
+            self.assertEqual(reopened.pending_batch(10, ['g'])[0]['message_id'], '500')
+            reopened.mark_processed([('g','300','88')])
+            self.assertEqual(reopened.pending_batch(10, ['g'])[0]['message_id'], '301')
+            self.assertFalse(pf.enabled(reopened.conn, 'downstream'))
+
+    def test_upstream_priority_respects_retry_and_original_order_after_recovery(self):
+        rows = [msg(i, '普通讨论' if i <= 490 else '还有吗') for i in range(1,501)]
+        seen = []
+        def classify(i):
+            seen.append(i['message_id'])
+            return .3
+        run = lambda items: self.up.process_batch(items, classify=classify, review=self.fail, limit=10)
+        run(rows)
+        self.assertEqual(seen, list(map(str,[500,499,498,497,496,495,494,1,2,3])))
+        self.up.db.execute("UPDATE upstream_review_queue SET last_error='failed', updated_at=datetime('now','-2 minutes') WHERE message_id='4'")
+        self.up.db.commit()
+        seen.clear()
+        run([])
+        self.assertIn('4', seen)
+        self.assertIn('5', seen)
+        self.assertIn('493', seen)
+        self.up.db.execute("UPDATE upstream_review_queue SET status='screened' WHERE cast(message_id as integer)<=300")
+        self.up.db.commit()
+        self.assertFalse(run([msg(600)])['status']['priority_mode'])
+        self.assertNotIn('600', seen)
+
+    def test_downstream_reuses_only_compatible_long_text(self):
+        a = msg(1, screen_day='2026-12-16')
+        b = dict(a, message_id='2')
+        raw = {'answers': {'lead_type':'buyer','fit':'compatible','product_need':'ccmax'}}
+        with patch.object(jev_classify, 'classify_public', return_value=raw) as call:
+            out = observer.run_jev([a,b], store=self.store)
+            self.assertEqual([r['usage_owner'] for r in out], [True,False])
+            self.assertTrue(observer.run_jev([dict(b,message_id='3')], store=self.store)[0]['cached'])
+            self.assertEqual(call.call_count, 1)
+        for changes in [dict(text=AD+' 0.8'),dict(sender_peer='99'),dict(group_peer='other'),
+                        dict(context=['另一条']),dict(target_profile='changed'),dict(screen_day='2026-12-17')]:
+            self.assertNotEqual(observer.cache_key(a,'m'), observer.cache_key(dict(b,**changes),'m'))
+        for changes in [dict(text='多少钱'),dict(sender_peer='unknown'),dict(text=AD+' [telegram-handle]')]:
+            self.assertNotEqual(observer.cache_key(dict(a,**changes),'m'), observer.cache_key(dict(b,**changes),'m'))
+
+    def test_upstream_retries_and_reviews_each_source_after_one_success(self):
+        classify = Mock(side_effect=[RuntimeError('offline'),.9,.4])
+        review = Mock(return_value={'decision':'supplier','relation':'direct','reason':'明确供货','evidence':'CCmax 中转'})
+        def run(items):
+            return self.up.process_batch(items, classify=classify, review=review, workers=3)
+        self.assertEqual(run([msg(1),msg(2)])['failed'],2)
+        self.up.db.execute("UPDATE upstream_review_queue SET updated_at=datetime('now','-2 minutes')")
+        self.up.db.commit()
+        self.assertEqual(run([])['reviewed'],2)
+        self.assertEqual(run([msg(3),msg(4,AD+' 价格0.8')])['reviewed'],1)
+        self.assertEqual(classify.call_count,3)
+
+        self.assertCountEqual([c.args[0]['message_id'] for c in review.call_args_list], ['1','2','3'])
+
+
+if __name__ == '__main__':
+    unittest.main()

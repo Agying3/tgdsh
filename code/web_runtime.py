@@ -24,6 +24,7 @@ import urllib.error
 
 import command_entry as commands
 import observer
+import jev_prefilter
 import review_round
 import gotd_collector
 import jev_classify
@@ -962,6 +963,11 @@ class WebRuntime:
             stored = max(inserted, sum(int(r.get("messages") or 0) for r in report if r.get("status") == "ok"))
             group_filter = self._pipeline_groups("downstream") if downstream_enabled else set()
             pending = store.pending_batch(MAX_BATCH, group_filter) if process and downstream_enabled else []
+            skipped = [i for i in pending if jev_prefilter.noise(i['text'])]
+            if skipped:
+                store.mark_processed((i['group_peer'], i['message_id'], i['sender_peer']) for i in skipped)
+                pending = [i for i in pending if not jev_prefilter.noise(i['text'])]
+            priority = jev_prefilter.enabled(store.conn, 'downstream') if downstream_enabled else False
             if pending and not callable(self.jev):
                 raise RuntimeError("JEV is not configured")
             for item in pending:
@@ -983,7 +989,8 @@ class WebRuntime:
             store.close()
         result = {"stored": stored, "groups": len(report), "collector_error": collector_error,
                   "failed_groups": sum(1 for row in report if row.get("status") == "failed"),
-                  "batch_size": len(pending),
+                  "batch_size": len(pending), "local_skipped": len(skipped), "priority_mode": priority,
+                  "jev_reused": sum(1 for row in results if not row.get('error') and not row.get('usage_owner', True)),
                   "jev_errors": sum(1 for row in results if row.get("error"))}
         if process and upstream_enabled and self._upstream_thread is None:
             result["upstream"] = self.process_upstream_batch()

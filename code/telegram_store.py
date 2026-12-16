@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import jev_prefilter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -200,7 +201,7 @@ class TelegramStore:
                 __import__("os").umask(previous_umask)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=DELETE")
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + jev_prefilter.SCHEMA)
         if not memory_db and self.path.exists():
             self.path.chmod(0o600)
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")}
@@ -443,12 +444,18 @@ class TelegramStore:
                 return []
             where += " AND lower(ltrim(group_peer,'@')) IN (" + ",".join("?" for _ in peers) + ")"
             params.extend(peers)
-        params.append(int(limit))
+        count = self.conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM messages WHERE {where} LIMIT ?)",
+                                  [*params, jev_prefilter.HIGH_WATER]).fetchone()[0]
+        priority = jev_prefilter.priority_mode(self.conn, 'downstream', count)
         rows = self.conn.execute(f"""SELECT * FROM messages WHERE {where}
-            ORDER BY collected_at, group_peer, CAST(message_id AS INTEGER) LIMIT ?""", params).fetchall()
+            ORDER BY collected_at, group_peer, CAST(message_id AS INTEGER) LIMIT ?""", [*params, int(limit)]).fetchall()
+        if priority:
+            recent = self.conn.execute(f"SELECT * FROM messages WHERE {where} ORDER BY rowid DESC LIMIT ?",
+                                       [*params, jev_prefilter.WINDOW]).fetchall()
+            rows = jev_prefilter.prioritize(rows, recent, limit, lambda r: r['text'])
         return [{"group_peer": row["group_peer"], "message_id": row["message_id"],
                  "sender_peer": row["sender_peer"], "sender": row["sender"],
-                 "time": row["message_time"], "text": row["text"],
+                 "time": row["message_time"], "text": row["text"], "screen_day": row["collected_at"][:10],
                  "mentions": json.loads(row["mentions_json"]),
                  "context": json.loads(row["context_json"]),
                  "source_file": row["source_file"]} for row in rows]
