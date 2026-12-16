@@ -78,16 +78,18 @@ async function compareSuppliers(ids) {
 // Searches stay on this page. Missing or ambiguous quantities never satisfy a numeric filter.
 const recentQueries = [];
 function compileSearch(query) {
-  const tests = [], original = query;
+  const tests = [], tokens = [], original = query;
   const direct = p => [p.name,p.username,...p.groups].some(x => x?.toLowerCase().includes(original));
   query = query.normalize('NFKC').replace(/\s+/g,' ');
   query = query.replace(/(?:最近|近|过去)\s*([一二两三四五六七八九十]|\d+)\s*天|今天/g, (s,d) => {
     const days = s === '今天' ? 1 : Number(d) || ' 一二三四五六七八九十'.indexOf(d.replace('两','二'));
     const start = new Date(); start.setHours(0,0,0,0); start.setDate(start.getDate()-days+1);
+    tokens.push(s);
     tests.push(p => Date.parse(p.time) >= +start); return ' ';
   });
   const comparisons = {'低于':'<','小于':'<','高于':'>','超过':'>','至少':'>=','不低于':'>=','不超过':'<=','至多':'<=','≥':'>=','≤':'<='};
   query = query.replace(/(价格|报价|单价|并发|rpm)\s*(不低于|不超过|低于|小于|高于|超过|至少|至多|[<>]=?|[≥≤=])\s*(\d+(?:\.\d+)?)/g,(_,label,op,n) => {
+    tokens.push(_);
     const key = label==='rpm' ? 'rpm' : label==='并发' ? 'concurrency' : 'price';
     tests.push(p => {
       const text = (p.facts[key] || '').replace(/(\d),(?=\d{3}\b)/g,'$1');
@@ -105,15 +107,36 @@ function compileSearch(query) {
     [/不限客户端/g,p=>/^(不限|无限制|不限制)/.test(p.facts.client_limits)],
     [/先用后付/g,p=>/^(支持|是|先用后付|后付|true|yes)/i.test(p.facts.postpaid)]
   ];
-  for (const [re,test] of rules) query = query.replace(re,()=>{tests.push(test);return ' ';});
-  if (tests.length) query = query.replace(/帮我|找一下|找出|找|支持|且|并且|同时|的|有|和|[、,]/g,' ');
+  for (const [re,test] of rules) query = query.replace(re,token=>{tokens.push(token);tests.push(test);return ' ';});
+  if (tests.length) query = query.replace(/帮我|找一下|找出|找|支持|并且|且|同时|的|有|和|[、,]/g,' ');
   const terms = query.trim().split(/\s+/).filter(Boolean);
-  return p => {
-    if (!original || direct(p)) return true;
+  const match = p => {
+    if (!original || (!tests.length && direct(p))) return true;
     if (!tests.every(test => test(p))) return false;
     const haystack = [p.name,p.username,...p.groups,p.upSummary,p.downSummary,...Object.values(p.facts)].join(' ').toLowerCase();
     return terms.every(term => haystack.includes(term));
   };
+  return {match,terms,tokens:[...new Set([...tokens,...terms])]};
+}
+function searchChips(tokens) {
+  const bar = $('filters');
+  bar.hidden = !tokens.length;
+  bar.replaceChildren(...tokens.map((token,index) => {
+    const remove = button(token + ' ×', () => {
+      $('query').value = tokens.filter(t => t !== token).join(' ');
+      filter();
+      (bar.children[Math.min(index,bar.children.length-1)] || $('query')).focus();
+    },'chip');
+    remove.setAttribute('aria-label','移除条件 '+token); return remove;
+  }));
+}
+function highlightTerms(el,terms) {
+  if (!terms.length) return el;
+  const text = el.textContent;
+  const literal = terms.map(term=>term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|');
+  const pieces = text.split(new RegExp('('+literal+')','iu'));
+  if (pieces.length > 1) el.replaceChildren(...pieces.map((part,i)=>i%2 ? node('mark','',part) : part));
+  return el;
 }
 function rememberQuery() {
   const q = $('query').value.trim();

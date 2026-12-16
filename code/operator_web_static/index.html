@@ -78,6 +78,10 @@
     </div>
     <small id="directionHint" role="status"></small>
   </div>
+  <section id="pipeline" aria-label="筛选流水线">
+    <div class="flowHead"><b>筛选流水线</b><small id="flowScope">正在读取…</small></div>
+    <div id="stages"></div><div id="stageInfo" hidden></div>
+  </section>
   <section id="policyPanel" class="policyPanel" aria-label="当前筛选策略" hidden>
     <div class="policyHead"><b>筛选策略</b><span id="policyVersion"></span><small>只读 · 按配置展示</small></div>
     <div id="policyCards"></div>
@@ -97,11 +101,13 @@
 <button type="button" role="option" aria-selected="false" data-identity="nickname">仅昵称</button>
 </div></details><button id="smart" title="组合筛选与搜索历史" aria-label="组合筛选与搜索历史" data-icon="filter"></button></div>
 <button id="refresh" title="刷新名单和状态" aria-label="刷新名单和状态" data-icon="refresh"></button></div>
+<div id="filters" role="group" aria-label="当前搜索条件" hidden></div>
 <div class="split"><aside><div id="lanes" role="group" aria-label="线索方向"><button data-lane="all">全部</button><button data-lane="up">上游</button><button data-lane="down">下游</button></div><div id="bulkToolbar"><label><input id="selectVisible" type="checkbox"><span id="selectLabel">选择当前结果</span></label><span id="selectionCount">已选 0 位</span><small id="relayNote" hidden></small><button id="bulkAction" class="primary" disabled>批量标记已联系</button></div><div id="rows"></div></aside>
 <section id="reader" aria-label="线索详情"><button id="back"><i data-icon="left"></i>返回名单</button><div id="detail"></div><div class="actions" hidden><span id="position"></span><button id="next">下一位 <i data-icon="right"></i></button><button id="mark" class="primary"></button></div></section></div></div>
 <footer><button id="bot" title="查看运行状态">正在读取…</button><span id="groups"></span><div class="spacer"></div><span id="sync"></span><i class="grip"></i></footer></div>
 </main>
 <dialog id="dialog" aria-labelledby="dialogTitle"><div class="title"><span id="dialogTitle"></span><div class="spacer"></div><button id="dismiss" aria-label="关闭对话框">×</button></div><div id="content"></div></dialog>
+<div id="petNote" role="status" hidden></div>
 <div id="toast" role="status" hidden></div>
 <template id="envelope"><svg class="pixel" viewBox="0 0 22 17" aria-hidden="true"><path fill="#55396d" d="M0 1h22v16H0z"/><path fill="#fffcf8" d="M1 2h20v14H1z"/><path fill="#ffd2e5" d="M1 4h2v2h3v2h3v2h4V8h3V6h3V4h2v12H1z"/><path fill="#765281" d="M1 3h2v2h3v2h3v2h4V7h3V5h3V3h2v2h-2v1h-2v2h-3v2H8V8H5V6H3V5H1z"/><path fill="#ee609e" d="M8 8h2v1h2V8h2v3h-1v1h-1v1h-2v-1H9v-1H8z"/></svg></template>
 </body></html>

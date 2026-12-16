@@ -78,6 +78,7 @@ function choicePicker(label, entries, value, onChange) {
     const rect = trigger.getBoundingClientRect();
     const below = innerHeight - rect.bottom - 14, above = rect.top - 14;
     const up = above > below && below < 280;
+    menu.dataset.side = up ? 'above' : 'below';
     menu.style.width = rect.width + 'px';
     menu.style.left = rect.left + 'px';
     menu.style.maxHeight = Math.min(280,Math.max(above,below)) + 'px';
@@ -227,6 +228,51 @@ function renderPolicy(p) {
   $('policyRelay').textContent = `代发规则：${p.relay || ''} · JEV：${p.models?.jev || '未知'} · 复核：${p.models?.review || '未知'}`;
 }
 
+// 上游目前只上报整条队列，不能将它当作 JEV 积压，也不能将复核次数当作新增人数。
+let activeStage = -1;
+function renderPipeline(s, scope) {
+  const fmt = (n,unit=' 条') => Number.isSafeInteger(n) ? n.toLocaleString('zh-CN') + unit : '未记录';
+  const users = people.filter(p => !p.contacted);
+  const stages = [
+    ['JEV 初筛', '下游待筛',fmt(s?.jevPending), `下游最近一批：${fmt(s?.batch)}。上游队列待处理：${fmt(s?.upPending)}（含初筛与复核，未单列）。`],
+    ['LLM 复核','下游待复核',fmt(s?.reviewPending), `上游近 24 小时复核：${fmt(s?.upReviewed)}。上游处理失败：${fmt(s?.upFailed)}。`],
+    ['目标名单','未联系',fmt(users.length,' 人'), `当前名单：上游 ${users.filter(p=>p.up).length} 人，下游 ${users.filter(p=>p.down).length} 人，双向账号只计一次。下游上批新增通知：${fmt(s?.leads)}。`]
+  ];
+  $('flowScope').textContent = scope;
+  const box = $('stages'), info = $('stageInfo');
+  stages.forEach(([title,caption,value,detail],i) => {
+    let stage = box.children[i];
+    if (!stage) {
+      stage = button('', () => {
+        activeStage = activeStage === i ? -1 : i;
+        renderPipeline(lastStatus,$('flowScope').textContent);
+      },'stage');
+      stage.setAttribute('aria-controls','stageInfo');
+      stage.append(node('strong','',title),node('span','',caption),node('b'));
+      box.append(stage);
+    }
+    changeNumber(stage.lastChild,value);
+    stage.setAttribute('aria-expanded',i === activeStage);
+    if (i === activeStage) {
+      let text = info.firstElementChild;
+      if (!text) {
+        text = node('span');
+        info.append(text,button('查看筛选策略', () => {
+          const policy = $('policyPanel');
+          if (policy.hidden) { updatePolicy(true); return; }
+          policy.tabIndex = -1; policy.focus({preventScroll:true}); policy.scrollIntoView({block:'nearest'});
+        }));
+      }
+      text.textContent = detail;
+    }
+  });
+  info.hidden = activeStage === -1;
+}
+function changeNumber(el,value) {
+  if (el.textContent === String(value)) return;
+  if (el.textContent && !reduced.matches) el.animate([{transform:'rotateX(-60deg)',opacity:.5},{transform:'none',opacity:1}],{duration:230});
+  el.textContent = value;
+}
 function renderMonitor(s) {
   const [label, reason, tone] = modes[s.state];
   $('reconnect').hidden = true;
@@ -253,11 +299,13 @@ function renderMonitor(s) {
   $('pet').title = label + ' · 查看运行状态';
   $('groups').textContent = s.groups == null ? '群数未知' : `${historical ? '上次 ' : ''}${s.groups} 个群`;
   updatePet(['paused','offline','stopped','stopping'].includes(s.state) ? 'sleep' :
-    ['danger','warn'].includes(tone) ? 'error' : s.upstreamBusy || /初筛|复核/.test(s.phase) ? 'work' : 'awake');
+    ['danger','warn'].includes(tone) ? 'error' : s.state === 'starting' ? 'starting' :
+    /学习|回放/.test(s.phase) ? 'learn' : s.upstreamBusy || /初筛|复核/.test(s.phase) ? 'work' : 'awake');
   $('monitor').dataset.tone = $('bot').dataset.tone = tone;
   $('checked').textContent = '检查于 ' + formatTime(s.checked).split(' ').pop();
   $('activity').textContent = reason || (s.phase + (s.upstreamBusy ? ' · 上游正在检查队列' : ''));
   $('heartbeat').textContent = '最近心跳　' + formatTime(s.heartbeat);
+  renderPipeline(s,historical ? '上次运行记录 · 名单按当前统计' : '队列快照 · 名单按当前统计');
   $('readings').hidden = !s.heartbeat;
   if (!s.heartbeat) return;
   $('scope').textContent = historical ? '最后一次运行记录' : '任务概览';
@@ -364,6 +412,7 @@ async function updateStatus(force = false) {
     $('activity').textContent = lastStatus ? '下方是上次记录，当前运行状态待核实。' : '正在自动重试，暂时无法确认机器人是否运行。';
     $('groups').textContent = lastStatus?.groups == null ? '群数未知' : `上次 ${lastStatus.groups} 个群`;
     $('scope').textContent = '上次记录 · 暂未同步';
+    renderPipeline(lastStatus,lastStatus ? '连接中断 · 上次记录' : '状态暂不可用');
     $('runtimeSync').hidden = true;
     $('reconnect').hidden = false;
     releaseStartLock();
@@ -393,19 +442,22 @@ let csrf = '', epoch = 0, timer, refreshing = false, saving = false;
 let people = [], matches = [], selected, lane = 'all', state = 'todo', readVersion = 0;
 let role = 'admin', username = 'operator', identityMode = 'all';
 const selectedNumbers = new Set();
+const newNumbers = new Set();
 let petMode = 'sleep', newsTimer, news = false, startRequested = false;
 function updatePet(mode) {
   petMode = mode;
-  const current = news ? 'new' : mode;
+  const current = news && ['work','awake','learn'].includes(mode) ? 'new' : mode;
   $('pet').dataset.mode = current;
-  $('mood').textContent = ({sleep:'z', error:'?', new:'!'})[current] || '';
+  $('mood').textContent = ({sleep:'z', error:'?', new:'!', learn:'✎', starting:'…'})[current] || '';
 }
 function tick() { $('clock').textContent = new Date().toTimeString().slice(0, 5); }
 tick(); setInterval(tick, 1000);
 function showLogin(message = '') {
   epoch++; readVersion++; recentQueries.length = 0; setBadge(0);
   csrf = ''; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
-  resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
+  newNumbers.clear(); resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
+  activeStage = -1; $('petNote').hidden = $('stageInfo').hidden = true;
+  for (const id of ['stages','stageInfo','filters']) $(id).replaceChildren();
   $('dialog').close();
   for (const id of ['rows','detail','content','groups','sync','toast','position']) $(id).replaceChildren();
   identityMode = 'all'; updateIdentityPicker(); $('selectVisible').checked = false; $('relayNote').hidden = true;
@@ -429,7 +481,24 @@ function view(status) {
   location.hash = status ? 'status' : 'contacts'; selectView(status);
   if (status) updateStatus(true);
 }
-$('statusTab').onclick = $('pet').onclick = $('bot').onclick = () => view(true);
+$('statusTab').onclick = $('bot').onclick = () => view(true);
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+let noteTimer;
+$('pet').onclick = () => {
+  view(true);
+  const note = $('petNote');
+  note.textContent = $('condition').textContent + ($('activity').textContent ? ' · ' + $('activity').textContent : '');
+  note.hidden = false; clearTimeout(noteTimer); noteTimer = setTimeout(() => note.hidden = true,3600);
+};
+const eyes = $('pet').querySelector('.eyes');
+function restEyes() { eyes.style.translate = ''; }
+$('pet').onpointermove = e => {
+  if (e.pointerType !== 'mouse' || reduced.matches || petMode === 'sleep') return restEyes();
+  const r = $('pet').getBoundingClientRect();
+  eyes.style.translate = `${2*(e.clientX-r.left)/r.width-1}px ${2*(e.clientY-r.top)/r.height-1}px`;
+};
+$('pet').onpointerleave = restEyes;
+reduced.addEventListener('change',restEyes);
 function confirmAction(title, heading, description, note, actionLabel) {
   return new Promise(resolve => {
     const card = node('section','confirmPanel');
@@ -597,13 +666,14 @@ async function refresh(auto = false) {
       selectView(location.hash === '#status');
     } else {
       const known = new Set(people.map(p => p.number));
-      const added = result.people.filter(p => !known.has(p.number) && !p.contacted).length;
+      for (const p of result.people) if (!known.has(p.number) && !p.contacted) newNumbers.add(p.number);
+      const added = newNumbers.size;
       if (added) {
         news = true; updatePet(petMode); $('desk').classList.add('news');
         clearTimeout(newsTimer); newsTimer = setTimeout(() => {
           news = false; updatePet(petMode); $('desk').classList.remove('news');
         }, 5000);
-        toast(`收到 ${added} 位新线索`);
+        if ($('toast').hidden || $('toast').textContent.startsWith('收到')) toast(`收到 ${added} 位新线索`);
       }
     }
     $('sync').textContent = '名单同步 ' + new Date().toTimeString().slice(0, 8);
@@ -613,14 +683,15 @@ async function refresh(auto = false) {
     if (auto && JSON.stringify(people) === JSON.stringify(result.people)) {
       // 供货条件、补充材料可单独变化。相同内容不重绘，避免打断阅读或切换来源。
       const version = readVersion, person = matches.find(p => p.number === selected);
-      if (person && !$('contacts').hidden && !$('desk').hidden) {
+      if (person && !$('dialog').open && !$('contacts').hidden && !$('desk').hidden) {
         const data = await api('people/' + selected);
         if (version === readVersion && JSON.stringify(data) !== displayed) renderDetail(person, data);
       }
       return;
     }
     people = result.people;
-    render(selected);
+    if (lastStatus) renderPipeline(lastStatus,$('flowScope').textContent);
+    render(selected,false,auto); newNumbers.clear();
   } catch (e) {
     if (version !== epoch) return;
     if (csrf) { $('sync').textContent = '名单同步失败'; if (!auto) toast(e.message); }
@@ -782,6 +853,10 @@ $('settingsTab').onclick = () => {
     const row = node('label','setting',label), input = node('input'); input.type = 'checkbox';
     input.checked = document.body.classList.contains(key);
     input.onchange = () => {
+      if (key === 'night' && !reduced.matches) {
+        const ripple = node('i','themeRipple'); row.append(ripple);
+        setTimeout(() => ripple.remove(),450);
+      }
       document.body.classList.toggle(key, input.checked); localStorage.setItem(key, input.checked ? '1' : '0');
     };
     row.append(input); return row;
@@ -814,6 +889,7 @@ function stamp(time, full = false) {
 function filter() {
   selectedNumbers.clear();
   $('desk').classList.remove('reading'); $('rows').scrollTop = 0; render(null);
+  if (!reduced.matches) $('rows').animate([{transform:'translateY(5px)',opacity:.7},{transform:'none',opacity:1}],{duration:150});
 }
 lanes.forEach(el => el.onclick = () => { lane = el.dataset.lane; filter(); });
 tabs.forEach(el => el.onclick = () => { state = el.dataset.state; filter(); });
@@ -865,20 +941,21 @@ function updateBulkToolbar() {
     input.disabled = saving || (!input.checked && count >= maxSelected);
   }
 }
-function render(preferred, open = false) {
+function render(preferred, open = false, preserve = false) {
   const query = $('query').value.trim().replace(/^@/, '').toLowerCase();
-  const searchMatch = compileSearch(query);
+  const {match:searchMatch,tokens,terms} = compileSearch(query);
+  searchChips(tokens);
 
   const pool = people.filter(p => (identityMode === 'all' || (identityMode === 'username') === Boolean(p.username)) && searchMatch(p));
   const subset = pool.filter(p => p.contacted === (state === 'done'));
   for (const el of tabs) {
     el.setAttribute('aria-pressed', el.dataset.state === state);
-    el.querySelector('small').textContent = pool.filter(p => p.contacted === (el.dataset.state === 'done')).length;
+    changeNumber(el.querySelector('small'),pool.filter(p => p.contacted === (el.dataset.state === 'done')).length);
   }
   const inLane = key => subset.filter(p => key === 'all' || p[key]);
   for (const el of lanes) {
     el.setAttribute('aria-pressed', el.dataset.lane === lane);
-    el.querySelector('small').textContent = inLane(el.dataset.lane).length;
+    changeNumber(el.querySelector('small'),inLane(el.dataset.lane).length);
   }
   matches = inLane(lane);
   const visible = new Set(matches.map(p => p.number));
@@ -891,7 +968,9 @@ function render(preferred, open = false) {
     const main = button('',() => choose(p.number,true),'personMain'); main.dataset.number = p.number;
     const summary = lane === 'down' ? p.downSummary : p.upSummary || p.downSummary;
     const avatar = node('span','avatar c' + (p.number % 6),Array.from(p.name)[0]);
-    main.append(avatar,node('strong','',p.name),node('span','preview',summary || '暂无摘要'));
+    const hit = [p.username && '@'+p.username,...p.groups].find(x => x && terms.some(t=>x.toLowerCase().includes(t)));
+    main.append(avatar,highlightTerms(node('strong','',p.name),terms),highlightTerms(node('span','preview',hit || summary || '暂无摘要'),terms));
+    if (newNumbers.has(p.number)) row.classList.add('fresh');
     if (role === 'admin') row.append(check);
     row.append(main,node('time','',stamp(p.time)));
     return row;
@@ -899,27 +978,30 @@ function render(preferred, open = false) {
   $('rows').replaceChildren(...rows);
   if (!matches.length) {
     const empty = node('div','empty',query ? '没找到匹配的线索' : state === 'done' ? '暂无已联系记录' : '暂无未联系线索');
+    const cat = $('pet').querySelector('svg').cloneNode(true); cat.classList.add('emptyCat'); empty.prepend(cat);
     if (query) empty.append(button('清除搜索', () => { $('query').value = ''; filter(); }));
     $('rows').append(empty); $('desk').classList.remove('reading');
   }
   updateBulkToolbar();
-  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open);
+  choose(matches.some(p => p.number === preferred) ? preferred : matches[0]?.number, open, preserve);
 }
-function choose(number, open = false) {
+function choose(number, open = false, preserve = false) {
+  const keep = preserve && selected === number && displayed;
   const version = ++readVersion;
-  selected = number; displayed = '';
+  selected = number; if (!keep) displayed = '';
   const index = matches.findIndex(p => p.number === number), p = matches[index];
   actions.hidden = !p;
   for (const row of $('rows').querySelectorAll('.personMain')) row.setAttribute('aria-pressed', +row.dataset.number === number);
   if (!p) { $('detail').replaceChildren(node('div','empty','暂无可展示的线索')); return; }
-  $('rows').children[index].scrollIntoView({block:'nearest'});
+  if (!keep) $('rows').children[index].scrollIntoView({block:'nearest'});
   if (open) $('desk').classList.add('reading');
   $('position').textContent = `${index+1} / ${matches.length}`;
   $('next').disabled = matches.length < 2;
   $('mark').hidden = role !== 'admin';
   $('mark').replaceChildren(icon(p.contacted ? 'refresh' : 'check'), p.contacted ? '恢复未联系' : '标为已联系');
+  if (keep) return;
   $('detail').scrollTop = 0;
-  $('detail').replaceChildren(node('div','empty','正在读取线索…'));
+  $('detail').replaceChildren(node('div','empty loadingPixels','正在读取线索…'));
   api('people/' + number, undefined, !open).then(data => {
     if (version === readVersion) renderDetail(p, data);
   }).catch(e => {
@@ -927,6 +1009,35 @@ function choose(number, open = false) {
   });
 }
 $('back').onclick = () => { $('desk').classList.remove('reading'); $('rows').querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'}); };
+// 保留系统边缘返回、纵向滚动、缩放和长按选字；滑动始终绑定按下时的账号。
+function mobileSwipe(container, list) {
+  let start;
+  container.addEventListener('pointerdown', e => {
+    start = null;
+    if (e.pointerType !== 'touch' || !e.isPrimary || innerWidth > 720 ||
+        e.clientX < 32 || e.clientX > innerWidth-32 || saving || refreshing ||
+        e.target.closest('a,input,summary,.picker,button:not(.personMain)')) return;
+    const row = e.target.closest('.personMain');
+    if (list && (!row || role !== 'admin' || state !== 'todo')) return;
+    start = {id:e.pointerId,x:e.clientX,y:e.clientY,time:e.timeStamp,number:list ? +row.dataset.number : selected};
+  });
+  container.addEventListener('pointercancel', () => { start = null; });
+  container.addEventListener('pointermove', e => {
+    if (start && Math.abs(e.clientY-start.y) > 34) start = null;
+  });
+  container.addEventListener('pointerup', e => {
+    const from = start; start = null;
+    if (!from || from.id !== e.pointerId || e.timeStamp-from.time > 650 || !window.getSelection().isCollapsed ||
+        Math.abs(e.clientY-from.y) > 34 || saving || refreshing || innerWidth > 720) return;
+    const dx = e.clientX-from.x;
+    if (!list && dx > 90) { $('back').click(); return; }
+    if (dx >= -90 || role !== 'admin' || state !== 'todo' || (!list && selected !== from.number) ||
+        !matches.some(p => p.number === from.number && !p.contacted)) return;
+    mark(from.number,true);
+  });
+}
+mobileSwipe($('rows'),true);
+mobileSwipe($('detail'),false);
 function nextNumber() { return matches[(matches.findIndex(p => p.number === selected)+1) % matches.length]?.number; }
 $('next').onclick = () => choose(nextNumber(), true);
 async function bulkContact() {
@@ -945,6 +1056,7 @@ async function bulkContact() {
       selectedNumbers.delete(number);
     }
     render(selected);
+    renderPipeline(lastStatus,$('flowScope').textContent);
     toast(`已批量${contacted ? '标记' : '恢复'} ${result.numbers.length} 位`);
   } catch (e) { if (version === epoch) toast(e.message); }
   finally { saving = false; busy(); }
@@ -957,7 +1069,17 @@ async function mark(number, contacted, undo = false) {
     const result = await api(`people/${number}/${contacted ? 'contact' : 'restore'}`, '');
     if (version !== epoch) return;
     const p = people.find(x => x.number === number);
+    if (contacted && !undo && !reduced.matches) {
+      const stamp = node('span','contactStamp','已联系 ✓');
+      const inList = innerWidth <= 720 && !$('desk').classList.contains('reading');
+      const sheet = inList ? $('rows').querySelector(`[data-number="${number}"]`)?.parentElement : $('detail').querySelector('.sheet');
+      (inList ? $('rows') : $('reader')).append(stamp);
+      sheet?.classList.add('filing');
+      await new Promise(resolve => setTimeout(resolve,300)); stamp.remove(); sheet?.classList.remove('filing');
+      if (version !== epoch) return;
+    }
     p.contacted = result.contacted;
+    renderPipeline(lastStatus,$('flowScope').textContent);
     render(undo ? number : selected === number ? nextNumber() : selected);
     toast(undo ? '已撤销' : (contacted ? '已标为已联系' : '已恢复未联系'), undo ? null : () => mark(number, !contacted, true));
   } catch (e) { if (version === epoch) toast(e.message); }
@@ -967,8 +1089,16 @@ $('mark').onclick = () => mark(selected, state === 'todo');
 function copyRow(label, value, fallback) {
   const line = node('div','identity'); line.append(node('span','',label));
   if (!value) { line.append(node('span','muted',fallback)); return line; }
+  let reset;
   const copy = button(value, async () => {
-    try { await navigator.clipboard.writeText(value); toast('已复制' + label); }
+    try {
+      await navigator.clipboard.writeText(value);
+      copy.classList.add('copied'); copy.lastChild.replaceWith(icon('check'));
+      copy.setAttribute('aria-label','已复制'+label+' '+value);
+      clearTimeout(reset); reset = setTimeout(() => {
+        copy.classList.remove('copied'); copy.lastChild.replaceWith(icon('copy')); copy.removeAttribute('aria-label');
+      },1400);
+    }
     catch { window.prompt('请手动复制' + label, value); }
   },'copy');
   copy.title = '复制' + label; copy.append(icon('copy')); line.append(copy); return line;
@@ -977,8 +1107,21 @@ function external(text, href) {
   const link = node('a','link',text); link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
   link.append(icon('external')); return link;
 }
-async function showContext(p, item) {
-  const box = node('div','context','正在读取…'); popup('群聊上下文', box);
+function evidencePopup(trigger,title,box) {
+  const scroll = $('detail').scrollTop, dialog = $('dialog');
+  const from = trigger.getBoundingClientRect();
+  popup(title,box);
+  if (!reduced.matches) {
+    const to = dialog.getBoundingClientRect();
+    dialog.animate([{transform:`translate(${(from.x-to.x)*.2}px,${(from.y-to.y)*.2}px) scale(.94)`,opacity:.5},
+      {transform:'none',opacity:1}],{duration:190,easing:'ease-out'});
+  }
+  dialog.addEventListener('close', () => {
+    if (trigger.isConnected) { trigger.focus({preventScroll:true}); $('detail').scrollTop = scroll; }
+  },{once:true});
+}
+async function showContext(p, item, trigger) {
+  const box = node('div','context','正在读取…'); evidencePopup(trigger,'群聊上下文', box);
   try {
     const data = await api(`people/${p.number}/context/${item.ref}`);
     const message = (r, active = false) => {
@@ -988,7 +1131,7 @@ async function showContext(p, item) {
     const original = message({sender:p.name,time:item.time,text:item.full},true);
     box.replaceChildren(...data.before.map(r=>message(r)),original,...data.after.map(r=>message(r)));
     if (!data.before.length && !data.after.length) box.append('没有留存相邻群消息');
-    if (box.isConnected) original.scrollIntoView({block:'center'});
+    if (box.isConnected && $('dialog').open) original.scrollIntoView({block:'center'});
   } catch (e) { box.textContent = e.message; }
 }
 let displayed = '';
@@ -1026,13 +1169,13 @@ function renderDetail(p, data) {
     if (item) {
       const quote = node('div','quote');
       const label = node('strong','','原话'); label.prepend(node('span','','“'));
-      const full = button('查看全文', () => popup('消息全文',node('p','full',item.full)));
+      const full = button('查看全文', () => evidencePopup(full,'消息全文',node('p','full',item.full)));
       quote.append(label); if (item.full) quote.append(full);
       quote.append(node('p','',item.quote || '暂无可展示的原话')); pane.append(quote);
       const links = node('div','links');
       if (/^https:\/\/t\.me\/[a-zA-Z0-9_]+\/\d+$/.test(item.link)) links.append(external('打开原消息',item.link));
       if (item.ref) {
-        const context = button('查看上下文', () => showContext(p,item)); context.prepend(icon('chat')); links.append(context);
+        const context = button('查看上下文', () => showContext(p,item,context)); context.prepend(icon('chat')); links.append(context);
       }
       pane.append(links);
     }

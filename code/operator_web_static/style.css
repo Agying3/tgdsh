@@ -212,7 +212,7 @@ nav [aria-pressed=true] {
 }
 [data-mode=work] .keyboard {
   display: block;
-  animation: type .34s steps(2) infinite;
+  animation: type .44s steps(2) 3;
 }
 .eyes,.head {
   transform-origin: 50% 70%;
@@ -831,7 +831,9 @@ footer {
   box-shadow: 3px 3px var(--hard);
 }
 #toast button {
-  margin-left: 15px;
+  touch-action: manipulation;
+  padding: 7px 10px;
+  margin-left: 10px;
 }
 dialog {
   padding: 0;
@@ -1423,3 +1425,89 @@ dialog::backdrop {
 .model-list {max-height:210px;overflow:auto;margin-top:6px;scrollbar-gutter:stable}
 .model-row {padding:7px 4px;border-bottom:1px dashed var(--line)}
 @media(max-width:480px){.model-row {flex-wrap:wrap}.model-row code {flex-basis:100%}.model-pick {flex:1;min-height:38px}}
+
+
+/* 交互动画只在事件发生时短暂播放；无动画模式仍保留所有操作反馈。 */
+#pet { transform-origin:center; }
+[data-mode=new] .cat { animation: pet-notice .38s ease-out 1; }
+[data-mode=learn] .cat { animation: pet-learn 1.1s steps(2) 2; }
+#petNote {
+  position:fixed; z-index:9; top:54px; right:16px; max-width:min(360px,calc(100vw - 28px));
+  padding:9px 12px; color:var(--ink); background:var(--paper); border:1px solid var(--edge);
+  box-shadow:3px 3px var(--hard); overflow-wrap:anywhere;
+}
+#pipeline { margin:14px 0 18px; padding:12px; border:1px solid var(--line); background:var(--paper); box-shadow:var(--recessed); }
+.flowHead { display:flex; justify-content:space-between; gap:10px; align-items:baseline; margin-bottom:9px; }
+.flowHead b { color:var(--heading); }
+.flowHead small { font:11px var(--mono); }
+#stages { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.stage { display:grid; grid-template-columns:1fr auto; gap:2px 8px; text-align:left; justify-content:stretch; padding:9px; min-width:0; border:1px solid var(--line); background:var(--wash); box-shadow:1px 1px var(--hard); }
+.stage strong { color:var(--heading); }
+.stage span { grid-column:1; color:var(--meta-ink); font-size:11px; }
+.stage b { grid-column:2; grid-row:1/3; align-self:center; color:var(--accent); font:700 17px var(--mono); }
+.stage[aria-expanded=true] { background:var(--lilac); border-color:var(--accent); }
+#stageInfo { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 4px 0; font-size:12px; }
+#stageInfo[hidden] { display:none; }
+#stageInfo button { flex:0 0 auto; color:var(--accent); text-decoration:underline; }
+#filters { display:flex; flex-wrap:wrap; gap:6px; padding:0 18px 9px; background:var(--wash); }
+#filters[hidden] { display:none; }
+#filters .chip { border:1px solid var(--line); border-radius:12px; padding:2px 9px; color:var(--accent); background:var(--blush); font-size:12px; }
+mark { color:var(--ink); background:var(--selection); border-radius:2px; box-shadow:0 0 0 1px var(--selection); }
+.person.fresh { animation: fresh-in 1.4s ease-out; }
+.emptyCat { display:block; width:56px; height:40px; margin:0 auto 10px; }
+.identity-menu {transform-origin:top; animation:menuIn .14s ease-out}
+.choiceMenu[data-side=above] {transform-origin:bottom}
+@keyframes menuIn {from {opacity:.45;transform:scaleY(.91)}}
+#contacts,#monitor {animation:slide .18s ease-out}
+.setting {position:relative;overflow:hidden}
+.context .highlight {border-left:3px solid var(--pink); color:var(--ink)}
+.context p:not(.highlight) {color:var(--body-ink); background:var(--wash)}
+#filters {max-height:18vh; overflow:auto; padding-top:6px}
+#filters .chip {max-width:100%;overflow-wrap:anywhere}
+#loading::before,.loadingPixels::before {content:'';display:inline-block;width:6px;height:6px;margin:0 11px 2px 0;background:var(--pink);box-shadow:-9px 0 var(--scroll),9px 0 var(--accent);animation:pixelLoad .65s steps(3) 4}
+@keyframes pixelLoad {50% {translate:0 -3px}}
+.copy.copied svg {animation:hop .35s 1}
+.night .copy.copied {color:#b4ffe2;background:#284c4b}
+#reader {position:relative}
+#reader .contactStamp {position:absolute}
+#stages {gap:18px}
+.stage {position:relative;grid-template-columns:minmax(0,1fr) auto}
+.stage:not(:last-child)::after {content:'›';position:absolute;right:-14px;color:var(--accent);font:bold 18px var(--mono);top:calc(50% - 10px)}
+.stage b {overflow-wrap:anywhere;max-width:11ch}
+
+.copy.copied { color:#316f61; background:color-mix(in srgb,#c5f4df 48%,var(--paper)); }
+.contactStamp { position:fixed; z-index:8; top:45%; left:50%; transform:translate(-50%,-50%) rotate(-8deg); padding:10px 16px; color:var(--pink); border:2px solid currentColor; background:var(--paper); box-shadow:3px 3px var(--hard); font-weight:800; letter-spacing:.08em; pointer-events:none; animation:stamp .3s ease-out both; }
+.filing { animation:filing .3s ease-in both; }
+.themeRipple { position:absolute; inset:0; border-radius:inherit; pointer-events:none; background:var(--lilac); animation:ripple .42s ease-out both; }
+@keyframes pet-notice { 50% { transform:translateY(-3px) rotate(-4deg); } }
+@keyframes pet-learn { 50% { transform:translateY(-1px); } }
+@keyframes fresh-in { 0% {opacity:.4;transform:translateY(-5px)} 24% {opacity:1;transform:none;background:var(--blush)} }
+@keyframes stamp { from { opacity:0; transform:translate(-50%,-60%) rotate(-12deg) scale(1.4); } to { opacity:1; transform:translate(-50%,-50%) rotate(-8deg) scale(1); } }
+@keyframes filing { to { opacity:.35; transform:translateY(9px) scale(.99); } }
+@keyframes ripple { from { opacity:.55; transform:scale(.2); } to { opacity:0; transform:scale(1.5); } }
+@media(max-width:720px) {
+  #stages {grid-template-columns:1fr;gap:6px}
+  .stage {display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;font-size:12px;text-align:left}
+  .stage b {font-size:13px;max-width:40%}
+  .stage:not(:last-child)::after {display:none}
+  #pipeline {padding:10px 8px}
+  .runtimeActions button {flex:1 0 auto;white-space:nowrap}
+  #rows .personMain,#detail {touch-action:pan-y pinch-zoom}
+  .reading #filters {display:none}
+  .flowHead small {text-align:right;flex:1}
+  #filters .chip {min-height:34px}
+  .stage strong {white-space:nowrap}
+  .stage span {font-size:11px}
+  #stageInfo { align-items:flex-start; flex-direction:column; }
+  #filters { padding-inline:10px; }
+}
+@media(max-width:365px) {
+  .stage {padding:7px 8px}
+  .stage b {font-size:12px}
+  .runtimeActions {gap:8px}
+  .runtimeActions button {font-size:12px}
+}
+@media(prefers-reduced-motion:reduce) {
+  .person.fresh,.contactStamp,.themeRipple { animation:none!important; }
+  .contactStamp { transform:translate(-50%,-50%); }
+}

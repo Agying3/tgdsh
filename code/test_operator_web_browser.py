@@ -224,7 +224,7 @@ class BrowserTests(unittest.TestCase):
         errors = []
         with sync_playwright() as engine:
             browser = engine.chromium.launch(channel='msedge', headless=True)
-            page = browser.new_page(viewport={'width': 1320, 'height': 900}, reduced_motion='reduce')
+            page = browser.new_page(viewport={'width': 1320, 'height': 900}, has_touch=True, reduced_motion='reduce')
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.set_default_timeout(6000)
             page.goto('http://127.0.0.1:%d/' % server.server_port)
@@ -237,6 +237,44 @@ class BrowserTests(unittest.TestCase):
             page.click('#sign button')
             expect(page.locator('.person')).to_have_count(19)
             expect(page.locator('#relayNote')).to_contain_text('1 个')
+            page.set_viewport_size({'width':390,'height':820})
+            page.emulate_media(reduced_motion='no-preference')
+            touch = page.context.new_cdp_session(page)
+
+            def swipe(x, y, dx, dy=0):
+                for step in range(7):
+                    page.wait_for_timeout(24)
+                    touch.send('Input.dispatchTouchEvent', {
+                        'type': 'touchMove' if step else 'touchStart',
+                        'touchPoints': [{'x': x+dx*step/6, 'y': y+dy*step/6}],
+                    })
+                touch.send('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]})
+
+            row = page.locator('.personMain').nth(2)
+            box = row.bounding_box()
+            y = box['y'] + box['height']/2
+            swipe(245, y, -130, 90)
+            expect(page.locator('.person')).to_have_count(19)
+            expect(page.locator('#rows')).to_be_visible()
+            page.evaluate("$('rows').scrollTop=0")
+            number = row.get_attribute('data-number')
+            page.evaluate("document.addEventListener('animationstart', e => {if(e.target.matches('.contactStamp')) window.stamped=true})")
+            swipe(245, y, -135)
+            expect(page.locator('.person')).to_have_count(18)
+            self.assertTrue(page.evaluate('window.stamped'))
+            expect(page.locator('#rows')).to_be_visible()
+            expect(page.locator(f'.personMain[data-number="{number}"]')).to_have_count(0)
+            page.tap('#toast button')
+            expect(page.locator('.person')).to_have_count(19)
+            row.tap()
+            expect(page.locator('#detail .sheet')).to_be_visible()
+            box = page.locator('#detail .sheet').bounding_box()
+            swipe(28, box['y']+18, 140)
+            expect(page.locator('#detail .sheet')).to_be_visible()
+            swipe(90, box['y']+18, 140)
+            expect(page.locator('#rows')).to_be_visible()
+            page.emulate_media(reduced_motion='reduce')
+            page.set_viewport_size({'width':1320,'height':900})
             page.click('#statusTab')
             expect(page.locator('#policyPanel')).to_be_visible()
             expect(page.locator('#policyVersion')).to_contain_text('ccmax-evidence-v2')
@@ -306,6 +344,11 @@ class BrowserTests(unittest.TestCase):
 
             page.fill('#query', '找价格低于0.9的上游')
             expect(page.locator('.person')).to_have_count(18)
+            expect(page.locator('#filters .chip')).to_have_count(2)
+            page.locator('#filters .chip').first.click()
+            expect(page.locator('#query')).to_have_value('上游')
+            expect(page.locator('.person')).to_have_count(18)
+            page.fill('#query','找价格低于0.9的上游')
             page.press('#query', 'Enter')
             page.fill('#query', '上游 RPM≥2000')
             expect(page.locator('.person')).to_have_count(0)
@@ -367,6 +410,7 @@ class BrowserTests(unittest.TestCase):
             for index, expected in enumerate(['@sunny_cloud','AI 资源交流群']):
                 page.locator('.copy').nth(index).click()
                 self.assertEqual(page.evaluate('navigator.clipboard.readText()'), expected)
+                expect(page.locator('.copy').nth(index)).to_have_class('copy copied')
             page.evaluate("document.getElementById('toast').hidden=true")
             expect(page.locator('.copy').first).to_contain_text('@sunny_cloud')
             for width in [1090, 768, 390, 320]:
@@ -403,6 +447,14 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('.contacted')).to_have_count(1)
             page.click('#statusTab')
             expect(page.locator('#condition')).to_have_text('已按指令停止')
+            expect(page.locator('.stage')).to_have_count(3)
+            for width in (390,320):
+                page.set_viewport_size({'width':width,'height':820})
+                self.assertTrue(page.locator('.stage').evaluate_all("""els => els.every(el =>
+                    el.scrollWidth <= el.clientWidth+1 && el.getBoundingClientRect().right <= innerWidth)"""))
+            page.locator('.stage').first.click()
+            expect(page.locator('#stageInfo')).to_contain_text('上游队列待处理：93 条')
+            expect(page.locator('#stageInfo')).to_contain_text('下游最近一批：未记录')
             expect(page.locator('#scope')).to_have_text('最后一次运行记录')
             expect(page.locator('.metric')).to_have_count(4)
             expect(page.locator('#alerts')).to_contain_text('上游队列')
