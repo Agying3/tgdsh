@@ -112,6 +112,81 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('.person strong')).to_have_text('联系人4')
             browser.close()
 
+    def test_panel_motion_and_confirmed_states(self):
+        from playwright.sync_api import sync_playwright, expect
+        static = Path(__file__).parent / 'operator_web_static'
+        people = [dict(number=n, name=f'联系人{n}', groups=[], up=n == 1, down=n == 2,
+                       contacted=False, facts={}, time='2026-12-16T09:00:00Z') for n in [1, 2]]
+        status = dict(state='stopped', running=False, phase='', checked=1700000000, upstream=True)
+        errors = []
+
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/people':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':people})
+            if path == 'api/status':
+                return route.fulfill(json=status)
+            if path == 'api/people/bulk':
+                return route.fulfill(json={'contacted':True, 'numbers':[2]})
+            if path.endswith(('/contact', '/restore')):
+                return route.fulfill(json={'contacted':path.endswith('/contact')})
+            if path.startswith('api/people/'):
+                return route.fulfill(json={'sources':[], 'notes':[], 'fields':[]})
+            if path.startswith('api/'):
+                return route.fulfill(status=503, json={})
+            return route.fulfill(path=static / (path or 'index.html'))
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page(viewport={'width':1280, 'height':800})
+            page.set_default_timeout(5000)
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.route('**/*', serve)
+            page.goto('http://panel.test/')
+            page.click('[data-lane=up]')
+            page.fill('#query', '无匹配')
+            expect(page.locator('#rows .empty')).to_be_visible()
+            expect(page.locator('.allClear')).to_have_count(0)
+            page.fill('#query', '')
+            page.click('#mark')
+            expect(page.locator('#rows .empty')).to_be_visible()
+            expect(page.locator('.allClear')).to_have_count(0)
+            page.click('[data-lane=all]')
+            page.click('#mark')
+            expect(page.locator('.clearTitle')).to_have_text('ALL CLEAR!')
+            page.click('#toast button')
+            expect(page.locator('#rows .person')).to_have_count(1)
+            expect(page.locator('.allClear')).to_have_count(0)
+            page.check('#selectVisible')
+            page.click('#bulkAction')
+            expect(page.locator('.clearTitle')).to_be_visible()
+            page.click('#settingsTab')
+            page.locator('.setting input').first.check()
+            expect(page.locator('.themeMoon')).to_have_css('opacity','1')
+            page.keyboard.press('Escape')
+            expect(page.locator('#settingsTab')).to_be_focused()
+            page.click('#min')
+            expect(page.locator('#restore')).to_be_focused()
+            page.click('#restore')
+            expect(page.locator('#min')).to_be_focused()
+            expect(page.locator('#monitor.powerOn')).to_have_count(0)
+            status.update(state='healthy', running=True, phase='正在学习筛选规则')
+            page.click('#pet')
+            expect(page.locator('#monitor.powerOn #taskPixels')).to_be_visible()
+            self.assertIsNone(page.locator('#taskPixels').get_attribute('aria-valuenow'))
+            status.update(state='stopped', running=False)
+            page.click('#pet')
+            expect(page.locator('#taskPixels')).to_be_hidden()
+            expect(page.locator('#monitor.powerOn')).to_have_count(0)
+            page.set_viewport_size({'width':320, 'height':710})
+            page.emulate_media(reduced_motion='reduce')
+            page.click('#contactsTab')
+            page.click('[data-state=done]')
+            expect(page.locator('#rows .person')).to_have_count(2)
+            self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            self.assertEqual(errors, [])
+            browser.close()
+
     def test_choice_menus_and_model_config(self):
         from playwright.sync_api import sync_playwright, expect
         static = Path(__file__).parent / 'operator_web_static'
@@ -484,6 +559,8 @@ class BrowserTests(unittest.TestCase):
             page.locator('.noticeItem.unread .noticeSelect').nth(1).check()
             page.get_by_role('button', name='标记所选已读').click()
             expect(page.locator('.noticeItem.unread')).to_have_count(unread_before - 2)
+            expect(page.locator('.noticeItem.justRead')).to_have_count(2)
+            expect(page.locator('#noticeTab')).to_have_attribute('title', f'{unread_before - 2} 条未读' if unread_before > 2 else '通知中心')
             expect(page.locator('.readBy').first).to_contain_text('admin')
             check_popup('notifications')
             page.click('.delivery .choiceTrigger')

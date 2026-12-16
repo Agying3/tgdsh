@@ -17,7 +17,7 @@
 <button id="pet" hidden aria-label="查看机器人状态"><svg class="pixel cat" viewBox="0 0 29 20" aria-hidden="true">
 <g class="head"><path fill="#523965" d="M4 2h2v1h2v2h7V4h1V3h2V2h2v9h1v5h-2v2H4v-1H2v-2H1v-4h1V9h1V3h1z"/>
 <path fill="#fffafd" d="M4 4h2v1h1v1h9V5h1V4h2v7h1v5h-2v1H4v-1H3v-1H2v-4h1V9h1z"/><path fill="#f99ac7" d="M5 5h1v1h1v1H5zm13 0h-1v1h-1v1h2zM4 13h3v1H4zm12 0h3v1h-3z"/>
-<path class="eyes" fill="#473159" d="M6 10h2v3H6zm9 0h2v3h-2z"/><path fill="#473159" d="M9 13h1v1h1v-1h1v1h1v-1h1v2H9z"/></g>
+<path class="eyes" fill="#473159" d="M6 10h2v3H6zm9 0h2v3h-2z"/><path class="mouth" fill="#473159" d="M9 13h1v1h1v-1h1v1h1v-1h1v2H9z"/></g>
 <path class="keyboard" fill="#715597" d="M2 17h20v3H2zM4 16h3v1H4zm9 0h4v1h-4z"/></svg><b id="mood"></b></button>
 <time id="clock"></time></nav></header>
 <main>
@@ -56,7 +56,7 @@
         <path fill="#f285bd" d="M81 4h4v2h2V4h4v2h2v4h-2v2h-2v2h-2v2h-2v-2h-2v-2h-2v-2h-2V6h2z"/>
         <path fill="#b58aeb" d="M6 18h2v4h4v2H8v4H6v-4H2v-2h4zm80 26h2v4h4v2h-4v4h-2v-4h-4v-2h4z"/>
       </svg>
-      <div><h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="heartbeat"></div><button id="reconnect" hidden>重新连接</button></div>
+      <div><h1 id="condition" role="status">正在读取…</h1><p id="activity"></p><div id="taskPixels" role="progressbar" hidden></div><div id="heartbeat"></div><button id="reconnect" hidden>重新连接</button></div>
     </div>
     <div class="telegramLink" id="telegramLink" hidden>
       <div><b><i data-icon="plane"></i>Telegram</b><small id="tgState" role="status">启动时检查登录</small></div>

@@ -227,7 +227,9 @@ $('statsTab').onclick = () => {
 
 let noticeVersion = 0;
 function setBadge(n) {
-  $('badge').hidden = !n; $('badge').textContent = n > 99 ? '99+' : n;
+  const badge = $('badge');
+  badge.hidden = !n;
+  if (n) changeNumber(badge,n > 99 ? '99+' : n);
   $('noticeTab').title = n ? n+' 条未读' : '通知中心';
 }
 async function updateBadge() {
@@ -261,7 +263,9 @@ $('noticeTab').onclick = () => {
         });
         controls.append(mode,save);
       } else controls.append(node('small','muted','只读账号不能修改提醒设置'));
-      const head = node('div','noticeHead'); head.append(node('b','',result.unread+' 条未读'));
+      const previous = new Set([...box.querySelectorAll('.noticeItem.unread')].map(el => el.dataset.id));
+      const head = node('div','noticeHead'), count = box.querySelector('.noticeHead b') || node('b');
+      head.append(count); changeNumber(count,result.unread+' 条未读');
       const unreadIds = new Set(result.events.filter(e => !e.seen).map(e => e.id));
       selectedEvents.forEach(id => { if (!unreadIds.has(id)) selectedEvents.delete(id); });
       const selectUnread = button('选择未读',() => {
@@ -287,6 +291,8 @@ $('noticeTab').onclick = () => {
       for (const e of result.events) {
         const p = people.find(person => person.number === e.number);
         const item = node('div','noticeItem' + (e.seen ? '' : ' unread'));
+        item.dataset.id = e.id;
+        if (e.seen && previous.has(String(e.id))) item.classList.add('justRead');
         const check = node('input','noticeSelect'); check.type = 'checkbox'; check.checked = selectedEvents.has(e.id);
         check.value = e.id; check.disabled = e.seen; check.setAttribute('aria-label','选择 '+(p?.name || '该条通知')+' 并标为已读');
         check.onchange = () => { if (check.checked) selectedEvents.add(e.id); else selectedEvents.delete(e.id); syncSelection(); };

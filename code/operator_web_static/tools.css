@@ -94,3 +94,18 @@ body[data-role="readonly"] #mark {display:none!important}
 .confirmActions .secondary {background:var(--wash)}
 .confirmActions .primary {background:var(--cta);font-weight:700}
 @media(max-width:420px){#dialog:has(.confirmPanel) #content{padding:18px}.confirmPanel{grid-template-columns:32px minmax(0,1fr);gap:10px}.confirmMark{width:30px;height:30px;font-size:19px}.confirmActions{gap:8px}.confirmActions button{flex:1;padding-inline:6px}}
+
+.noticeItem {position:relative;padding-left:14px}
+.noticeItem.unread::before,.noticeItem.justRead::before {
+  content:'';position:absolute;left:2px;width:7px;height:7px;border-radius:50%;background:var(--pink);
+}
+.noticeItem.justRead::before {opacity:0}
+@media (prefers-reduced-motion:no-preference) {
+  .noticeItem.justRead::before {animation:readDot .18s ease-out}
+  @keyframes readDot {from {opacity:1;transform:scale(1)} to {opacity:0;transform:scale(.1)}}
+  @supports (transition-behavior:allow-discrete) {
+    #badge {transition:opacity .15s,scale .15s,display .15s allow-discrete}
+    #badge[hidden] {opacity:0;scale:.15}
+    @starting-style {#badge:not([hidden]) {opacity:0;scale:.15}}
+  }
+}

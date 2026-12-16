@@ -7,6 +7,8 @@ function node(tag, cls = '', text = '') {
   return el;
 }
 const paths = {
+  sun:'M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
+  moon:'M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14ZM17 3v5m-2.5-2.5h5',
   plane:'M2 10 22 3l-4 18-8-6-4 3 1-5 11-7-9 8z',
   qr:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4v4h-3m-4-3v3m7-7v1',
   pulse: 'M2 12h5l3-9 4 18 3-9h5', up:'M12 20V4m-7 7 7-7 7 7',
@@ -222,7 +224,8 @@ function resetMonitor() {
   $('tgState').textContent = '启动时检查登录';
   for (const id of ['activity','heartbeat','checked','metrics','alerts','events','bot']) $(id).replaceChildren();
   $('condition').textContent = '正在读取…';
-  $('readings').hidden = true;
+  $('readings').hidden = $('taskPixels').hidden = true;
+  $('monitor').classList.remove('powerOn');
 }
 function formatTime(value) {
   return value ? new Date(value * 1000).toLocaleString('zh-CN', {hour12:false}) : '暂无记录';
@@ -434,6 +437,16 @@ function renderMonitor(s) {
   $('activity').textContent = reason || (s.phase + (s.upstreamBusy ? ' · 上游正在检查队列' : ''));
   $('heartbeat').textContent = '最近心跳　' + formatTime(s.heartbeat);
   renderPipeline(s,historical ? '上次运行记录 · 名单按当前统计' : '队列快照 · 名单按当前统计');
+  // 只认真实状态转换。轮询刷新或刚打开已经在运行的控制台不重播开机动画。
+  const active = s.running && ['healthy','degraded'].includes(s.state);
+  if (!active) $('monitor').classList.remove('powerOn');
+  if (active && lastStatus && ['offline','stopped','starting','unexpected'].includes(lastStatus.state)) {
+    $('monitor').classList.add('powerOn');
+    petGesture('wake');
+  }
+  const pixels = $('taskPixels');
+  pixels.hidden = !(active && (s.upstreamBusy || /学习|回放|初筛|复核/.test(s.phase)));
+  if (!pixels.hidden) pixels.setAttribute('aria-label', $('activity').textContent);
   $('readings').hidden = !s.heartbeat;
   if (!s.heartbeat) return;
   $('scope').textContent = historical ? '最后一次运行记录' : '任务概览';
@@ -540,6 +553,8 @@ async function updateStatus(force = false) {
     lastStatus = data;
   } catch {
     if (ticket !== monitoring) return;
+    $('taskPixels').hidden = true;
+    $('monitor').classList.remove('powerOn');
     renderPrefilter(null);
     services = null; renderHealth();
     $('bot').textContent = $('condition').textContent = '状态连接中断';
@@ -596,6 +611,7 @@ function showLogin(message = '') {
   activeStage = -1; $('petNote').hidden = $('stageInfo').hidden = true;
   for (const id of ['stages','stageInfo','filters']) $(id).replaceChildren();
   $('dialog').close();
+  document.querySelectorAll('.filterExit,.rowExit').forEach(el => el.remove());
   for (const id of ['rows','detail','content','groups','sync','toast','position']) $(id).replaceChildren();
   identityMode = 'all'; updateIdentityPicker(); $('selectVisible').checked = false; $('relayNote').hidden = true;
   $('query').value = $('key').value = ''; document.querySelector('input[name=loginAccount][value=root]').checked = true; state = 'todo'; lane = 'all';
@@ -621,7 +637,24 @@ function view(status) {
 $('statusTab').onclick = $('bot').onclick = () => view(true);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 let noteTimer;
+function petGesture(kind) {
+  if (reduced.matches || $('pet').hidden || document.hidden) return;
+  const pet = $('pet'), yawn = kind === 'yawn';
+  const timing = {duration:yawn ? 920 : 310, easing:'ease-in-out'};
+  pet.querySelector('.head').animate([{}, {rotate:kind === 'wake' ? '0deg' : '-10deg',
+    translate:yawn ? '0 1px' : '0 -1px',scale:kind === 'wake' ? '1 1.14' : '1'}, {}],timing);
+  eyes.animate([{}, {scale:'1 .1'}, {}],timing);
+  if (yawn) pet.querySelector('.mouth').animate([{}, {scale:'.7 1.9'}, {}],timing);
+  if (kind === 'tap' && Math.random() < .28) {
+    const heart = node('i','petHeart','♥'); heart.setAttribute('aria-hidden','true'); pet.append(heart);
+    setTimeout(() => heart.remove(),700);
+  }
+}
+setInterval(() => {
+  if (document.body.classList.contains('night') && petMode === 'awake' && !news && Math.random() < .24) petGesture('yawn');
+}, 45000);
 $('pet').onclick = () => {
+  petGesture('tap');
   view(true);
   const note = $('petNote');
   note.textContent = $('condition').textContent + ($('activity').textContent ? ' · ' + $('activity').textContent : '');
@@ -775,8 +808,12 @@ window.onhashchange = () => {
   selectView(status);
   if (entering) updateStatus(true);
 };
-$('min').onclick = () => { $('desk').hidden = true; $('restore').hidden = false; };
-$('restore').onclick = () => selectView(location.hash === '#status');
+// 两个元素共享同一网格中心。切换立即交还焦点，缩放只影响绘制。
+$('min').onclick = () => {
+  $('desk').classList.add('foldable'); $('desk').hidden = true;
+  $('restore').hidden = false; $('restore').focus({preventScroll:true});
+};
+$('restore').onclick = () => { selectView(location.hash === '#status'); $('min').focus({preventScroll:true}); };
 $('max').onclick = () => {
   const max = $('desk').classList.toggle('maximized');
   $('max').title = max ? '还原窗口' : '最大化'; $('max').setAttribute('aria-label', $('max').title);
@@ -854,6 +891,12 @@ $('close').onclick = async () => {
   finally { refreshing = false; busy(); }
 };
 function popup(title, ...children) {
+  const dialog = $('dialog');
+  if (!dialog.open) {
+    const from = document.activeElement.getBoundingClientRect();
+    dialog.style.setProperty('--from-x', (from.left + from.width/2 - innerWidth/2) * .24 + 'px');
+    dialog.style.setProperty('--from-y', (from.top + from.height/2 - innerHeight/2) * .24 + 'px');
+  }
   $('dialogTitle').textContent = title; $('content').replaceChildren(...children);
   $('dialog').showModal(); $('content').scrollTop = 0;
 }
@@ -996,6 +1039,11 @@ $('settingsTab').onclick = () => {
       }
       document.body.classList.toggle(key, input.checked); localStorage.setItem(key, input.checked ? '1' : '0');
     };
+    if (key === 'night') {
+      const sun = icon('sun'); sun.classList.add('themeSun');
+      const moon = icon('moon'); moon.classList.add('themeMoon');
+      const symbol = node('span','themeSymbol'); symbol.append(sun,moon); row.prepend(symbol);
+    }
     row.append(input); return row;
   }
   const items = [node('small','muted',`当前账号：${username} · ${role === 'admin' ? '管理员' : '只读'}`), setting('午夜紫深色模式','night'),setting('名单仅显示昵称','compact')];
@@ -1023,13 +1071,57 @@ function stamp(time, full = false) {
   const date = [d.getFullYear(), d.getMonth()+1, d.getDate()].map(x => String(x).padStart(2,'0'));
   return full ? date.join('.') + '  ' + t : date.slice(1).join('/');
 }
-function filter() {
-  selectedNumbers.clear();
-  $('desk').classList.remove('reading'); $('rows').scrollTop = 0; render(null);
-  if (!reduced.matches) $('rows').animate([{transform:'translateY(5px)',opacity:.7},{transform:'none',opacity:1}],{duration:150});
+// 只对视口内的行做位移动画。快速输入时移除上一帧的淡出层，避免堆积。
+function visibleRows(rows) {
+  const visible = new Map(), bounds = rows.getBoundingClientRect();
+  let first = 0, end = rows.children.length;
+  while (first < end) {
+    const mid = (first + end) >> 1;
+    if (rows.children[mid].getBoundingClientRect().bottom <= bounds.top) first = mid + 1;
+    else end = mid;
+  }
+  for (let i = first; i < rows.children.length && visible.size < 32; i++) {
+    const el = rows.children[i], rect = el.getBoundingClientRect();
+    if (rect.top >= bounds.bottom || !el.classList.contains('person')) break;
+    visible.set(el.querySelector('.personMain').dataset.number, {el, rect});
+  }
+  return visible;
 }
-lanes.forEach(el => el.onclick = () => { lane = el.dataset.lane; filter(); });
-tabs.forEach(el => el.onclick = () => { state = el.dataset.state; filter(); });
+function filter() {
+  const rows = $('rows');
+  rows.parentElement.querySelectorAll('.filterExit').forEach(el => el.remove());
+  const before = !reduced.matches && rows.clientHeight ? visibleRows(rows) : null;
+  selectedNumbers.clear();
+  $('desk').classList.remove('reading'); rows.scrollTop = 0; render(null);
+  if (!before) return;
+  const after = visibleRows(rows), bounds = rows.getBoundingClientRect();
+  for (const [id, {el,rect}] of after) {
+    const prev = before.get(id);
+    before.delete(id);
+    const y = prev ? prev.rect.top - rect.top : 6;
+    if (Math.abs(y) > .5 || !prev) el.animate([{translate:'0 '+y+'px', opacity:prev ? 1 : 0},
+      {translate:'0 0',opacity:1}],{duration:175,easing:'ease-out'});
+  }
+  for (const {el,rect} of before.values()) {
+    if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue;
+    // 淡出的是刚移出的旧节点，不能接收点击或键盘焦点。
+    el.inert = true; el.classList.add('filterExit');
+    Object.assign(el.style,{left:rect.left+'px',top:rect.top+'px',width:rect.width+'px',height:rect.height+'px',
+      clipPath:'inset('+Math.max(0,bounds.top-rect.top)+'px 0 '+Math.max(0,rect.bottom-bounds.bottom)+'px 0)'});
+    rows.parentElement.append(el);
+    const fade = el.animate([{opacity:.75},{opacity:0,translate:'-9px 0'}],{duration:115,easing:'ease-out'});
+    fade.onfinish = fade.oncancel = () => el.remove();
+  }
+}
+function switchFilter(el) {
+  const prev = el.parentElement.querySelector('[aria-pressed=true]');
+  if (!prev || prev === el || reduced.matches) return;
+  el.style.setProperty('--slide-x', (prev.offsetLeft - el.offsetLeft)+'px');
+  el.style.setProperty('--slide-width', prev.offsetWidth / el.offsetWidth);
+  prev.classList.remove('slideTab'); el.classList.add('slideTab');
+}
+lanes.forEach(el => el.onclick = () => { switchFilter(el); lane = el.dataset.lane; filter(); });
+tabs.forEach(el => el.onclick = () => { switchFilter(el); state = el.dataset.state; filter(); });
 $('query').oninput = filter;
 function updateIdentityPicker() {
   const picker = $('identityPicker');
@@ -1274,6 +1366,14 @@ mobileSwipe($('rows'),true);
 mobileSwipe($('detail'),false);
 function nextNumber() { return matches[(matches.findIndex(p => p.number === selected)+1) % matches.length]?.number; }
 $('next').onclick = () => choose(nextNumber(), true, false, true);
+// 必须是成功保存让整个未联系名单归零，空搜索、某一方向清空都不算。
+function celebrateClear(changed) {
+  const empty = $('rows').querySelector('.empty');
+  if (!changed || !empty || state !== 'todo' || $('query').value.trim() || people.some(p => !p.contacted)) return;
+  empty.classList.add('allClear');
+  const flag = node('i','clearFlag'); flag.setAttribute('aria-hidden','true');
+  empty.prepend(flag,node('b','clearTitle','ALL CLEAR!'));
+}
 async function bulkContact() {
   if (saving || refreshing || !csrf) return;
   const numbers = matches.filter(p => selectedNumbers.has(p.number)).map(p => p.number);
@@ -1284,12 +1384,14 @@ async function bulkContact() {
   try {
     const result = await api('people/bulk', JSON.stringify({numbers,action:contacted ? 'contact' : 'restore'}));
     if (version !== epoch) return;
+    const cleared = result.contacted && people.some(p => !p.contacted && result.numbers.includes(p.number));
     for (const number of result.numbers) {
       const person = people.find(p => p.number === number);
       if (person) person.contacted = result.contacted;
       selectedNumbers.delete(number);
     }
     render(selected);
+    celebrateClear(cleared);
     renderPipeline(lastStatus,$('flowScope').textContent);
     toast(`已批量${contacted ? '标记' : '恢复'} ${result.numbers.length} 位`);
   } catch (e) { if (version === epoch) toast(e.message); }
@@ -1319,10 +1421,12 @@ async function mark(number, contacted, undo = false) {
     if (preview) preview.load = api('people/'+next+'/preview').catch(() => null);
     const result = await request;
     if (version !== epoch) return;
+    const cleared = !p.contacted && result.contacted;
     p.contacted = result.contacted;
     // 盖章跟随本次保存的账号，切换详情不用等动画，也不会把章盖到下一位身上。
     render(undo ? number : selected === number ? nextNumber() : selected, false, true, p, preview);
     renderPipeline(lastStatus,$('flowScope').textContent);
+    celebrateClear(cleared);
     if (undo) { toast('已撤销'); return; }
     receipt.classList.remove('pending');
     seal.textContent = contacted ? '已联系 ✓' : '已恢复未联系';
@@ -1357,13 +1461,7 @@ function external(text, href) {
 }
 function evidencePopup(trigger,title,box) {
   const scroll = $('detail').scrollTop, dialog = $('dialog');
-  const from = trigger.getBoundingClientRect();
   popup(title,box);
-  if (!reduced.matches) {
-    const to = dialog.getBoundingClientRect();
-    dialog.animate([{transform:`translate(${(from.x-to.x)*.2}px,${(from.y-to.y)*.2}px) scale(.94)`,opacity:.5},
-      {transform:'none',opacity:1}],{duration:190,easing:'ease-out'});
-  }
   dialog.addEventListener('close', () => {
     if (trigger.isConnected) { trigger.focus({preventScroll:true}); $('detail').scrollTop = scroll; }
   },{once:true});
