@@ -747,8 +747,8 @@ async function showRuntimeConfig() {
   const main = group('主供应商 · 复核与聊天','model_review','https://api.tccxy.top/v1','');
   const backup = group('兜底供应商 · 可选','model_review_fallback','','');
   backup.insertBefore(node('p','muted',data.legacyFallbackDisabled
-    ? '旧版兜底已停用，请补齐另一家供应商的地址、密钥和模型。'
-    : '请用另一家供应商的地址和密钥。主模型连续失败 2 次后切换，10 分钟后重试主模型。'),backup.children[1]);
+    ? '旧版兜底已停用。请补齐地址、模型和 API Key。地址可与主模型相同，Key 必须不同。'
+    : 'API 地址和模型名可与主模型相同，API Key 必须不同。主模型连续失败 2 次后切换，10 分钟后重试主模型。'),backup.children[1]);
   const clear = node('label','config-check'), checkbox = node('input');
   checkbox.type='checkbox'; checkbox.name='clear';
   clear.append(checkbox,node('span','', '清除所有已保存的密钥并关闭兜底'));

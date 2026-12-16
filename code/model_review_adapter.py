@@ -52,11 +52,11 @@ class ModelReviewConfig:
     fallback_endpoint: str = ""
 
     def validate(self) -> None:
-        primary_host = provider_host(self.endpoint)
+        provider_host(self.endpoint)
         if not self.model.strip() or not self.target_profile.strip():
             raise ValueError("review model and target profile are required")
-        if self.fallback_model and provider_host(self.fallback_endpoint) == primary_host:
-            raise ValueError("fallback provider must use a different host")
+        if self.fallback_model:
+            provider_host(self.fallback_endpoint)
         if self.timeout_seconds <= 0 or self.retries < 0:
             raise ValueError("invalid review timeout or retries")
 
@@ -95,7 +95,7 @@ class ModelRoute:
         self.probing = False
 
     def _call(self, payload, timeout, *, backup=False):
-        # @ADR-0003 不同供应商可使用同一模型名，地址和凭据按路由绑定，不能按模型名推断。
+        # @ADR-0003 主备可共用地址和模型名，必须按路由选择各自的密钥。
         if backup:
             endpoint, model, send = self.config.fallback_endpoint, self.config.fallback_model, self.fallback_transport
         else:

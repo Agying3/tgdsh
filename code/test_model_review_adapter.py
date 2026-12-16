@@ -132,7 +132,29 @@ class ModelReviewAdapterTests(unittest.TestCase):
                              [main, main, other, other, main])
             self.assertEqual(requests[1].data, requests[2].data)
 
-    def test_optional_fallback_requires_separate_provider_when_enabled(self):
+    def test_same_url_and_model_switch_keys_after_auth_failures(self):
+        endpoint = 'https://api.example/v1'
+        adapter = create_configured_adapter(
+            endpoint=endpoint, model='same', target_profile='buyers', fallback_model='same',
+            fallback_endpoint=endpoint, env={'MODEL_REVIEW_API_KEY': 'main-test',
+                                              'MODEL_REVIEW_FALLBACK_API_KEY': 'backup-test'})
+        success = MagicMock()
+        success.__enter__.return_value.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+        errors = [urllib.error.HTTPError(endpoint, 401, 'unauthorized', {}, None) for _ in range(2)]
+        for error in errors:
+            self.addCleanup(error.close)
+        with patch('model_review_adapter.urllib.request.build_opener') as opener:
+            send = opener.return_value.open
+            send.side_effect = [*errors, success]
+            with self.assertRaises(DSHUnavailable):
+                adapter.converse('hi', history=[], facts={})
+            self.assertEqual(adapter.converse('hi', history=[], facts={}), 'ok')
+            requests = [call.args[0] for call in send.call_args_list]
+            self.assertEqual({r.full_url for r in requests}, {endpoint + '/chat/completions'})
+            self.assertEqual([r.get_header('Authorization') for r in requests],
+                             ['Bearer main-test', 'Bearer main-test', 'Bearer backup-test'])
+
+    def test_optional_fallback_requires_distinct_key_and_valid_endpoint(self):
         args = dict(endpoint='https://api.example/v1', model='m', target_profile='buyers')
         env = {'MODEL_REVIEW_API_KEY': 'main-test'}
         self.assertIsNotNone(create_configured_adapter(**args, env=env))
@@ -140,7 +162,10 @@ class ModelReviewAdapterTests(unittest.TestCase):
         self.assertIsNone(create_configured_adapter(**args, env=env))
         with self.assertRaises(ValueError):
             create_configured_adapter(**args, env=env | {'MODEL_REVIEW_FALLBACK_API_KEY':'main-test'})
-        args['fallback_endpoint'] = 'https://API.EXAMPLE.:8443/v2'
+        args['fallback_endpoint'] = args['endpoint']
+        with self.assertRaisesRegex(ValueError, 'independent API key'):
+            create_configured_adapter(**args, env=env | {'MODEL_REVIEW_FALLBACK_API_KEY':' main-test '})
+        args['fallback_endpoint'] = 'http://api.example/v1'
         with self.assertRaises(ValueError):
             create_configured_adapter(**args, env=env | {'MODEL_REVIEW_FALLBACK_API_KEY':'backup-test'})
 

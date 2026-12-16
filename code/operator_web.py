@@ -192,13 +192,15 @@ def save_runtime_config(directory, payload):
     if bool(fallback_url) != bool(fallback_name):
         raise ValueError('请同时填写兜底地址和模型，或同时留空关闭兜底')
     if fallback_url:
-        if provider_host(fallback_url) == provider_host(merged.get('model_review_endpoint', '')):
-            raise ValueError('请使用不同供应商的 API 主机地址')
+        provider_host(merged.get('model_review_endpoint', ''))
+        provider_host(fallback_url)
         env = operator_runtime_control._runtime_environment(current, directory.config.data.parent)
         backup = secrets.get('MODEL_REVIEW_FALLBACK_API_KEY', env.get('MODEL_REVIEW_FALLBACK_API_KEY', '')).strip()
         primary = secrets.get('MODEL_REVIEW_API_KEY', env.get(current.get('model_review_api_key_env') or 'MODEL_REVIEW_API_KEY', '')).strip()
-        if not backup or primary == backup:
-            raise ValueError('请填写兜底供应商独立的 API Key')
+        if not primary or not backup:
+            raise ValueError('启用兜底时请分别配置主模型和兜底模型的 API Key')
+        if primary == backup:
+            raise ValueError('主模型和兜底模型的 API Key 不能相同')
     elif secrets.get('MODEL_REVIEW_FALLBACK_API_KEY'):
         raise ValueError('请同时填写兜底地址和模型')
     elif current.get('model_review_fallback_endpoint'):
