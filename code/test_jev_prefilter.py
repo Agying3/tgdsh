@@ -51,6 +51,15 @@ class PrefilterTests(unittest.TestCase):
         model_offer = 'DeepSeek V4 and Kimi access are available for testing. ' + long_generic
         self.assertFalse(pressure_skip(model_offer))
 
+    def test_game_counts_do_not_turn_into_quotes(self):
+        for text in ('[玩家] 登船（2/4）。', '记下了（1/3 人已出招）。',
+                     '[玩家] 的储物袋\n法宝/丹药/杂物：- 合气丹 x 1',
+                     '🧧 恭喜 玩家 抢到 1.2 LDC！\n✅ 已自动分发到论坛账户'):
+            self.assertEqual(pf.skip_reason(text), 'game')
+            self.assertIsNone(pf.skip_reason(text, ['求 CCmax 中转'], pressure=True))
+        for text in ('0.65/刀', '记下了（1/3 人已出招）。另提供 Claude 中转', '登船（2/4）。怎么卖？'):
+            self.assertIsNone(pf.skip_reason(text, pressure=True))
+
     def test_garbage_and_short_trades(self):
         for text in ('.每日任务', '【鱼篓】 鱼竿：青竹钓竿', '你已闭关修炼', '抱拳表态【守信平分】',
                      '已处理第2次广告消息，已删除并永久禁言', '全.新.未.拆.封手.机.现.货.供.应'):
@@ -95,6 +104,38 @@ class PrefilterTests(unittest.TestCase):
         self.assertEqual(tuple(self.up.db.execute(
             "SELECT status,local_screen FROM upstream_review_queue WHERE message_id='14'").fetchone()),
             ('pending', queue.READY))
+
+    def test_offline_replay_preview_and_backup(self):
+        import recheck_backlog
+        import sqlite3
+        from contextlib import closing
+        self.store.insert_messages([msg(1, '.每日任务'), msg(2, AD)])
+        self.store.conn.execute('UPDATE messages SET local_screen=1')
+        self.store.conn.commit()
+        self.up.process_batch([msg(3, AD)], classify=self.fail, review=self.fail, limit=0)
+        self.up.db.execute("UPDATE upstream_review_queue SET payload_json=json_set(payload_json,'$.text','.每日任务')")
+        self.up.db.commit()
+        preview = recheck_backlog.replay(self.root)
+        self.assertEqual(preview['downstream'], dict(before=2, after=1, skipped=1))
+        self.assertEqual(self.store.conn.execute('SELECT sum(processed) FROM messages').fetchone()[0], 0)
+        self.assertFalse(list(self.root.glob('before-recheck-*')))
+        lock = wr.InstanceLock(self.cfg.lock)
+        self.assertTrue(lock.acquire())
+        try:
+            with self.assertRaises(RuntimeError):
+                recheck_backlog.replay(self.root, apply=True)
+        finally:
+            lock.release()
+        result = recheck_backlog.replay(self.root, apply=True)
+        with closing(sqlite3.connect(result['backup'])) as backup:
+            self.assertEqual(backup.execute('SELECT sum(processed) FROM messages').fetchone()[0], 0)
+        self.assertEqual(result['downstream'], preview['downstream'])
+        self.assertEqual(recheck_backlog.replay(self.root)['downstream']['skipped'], 0)
+        self.store.insert_messages([msg(4, '新消息')])
+        restored = recheck_backlog.replay(self.root, undo=Path(result['backup']))
+        self.assertEqual((restored['messages'], restored['upstream_review_queue']), (1, 1))
+        self.assertEqual(self.store.conn.execute('SELECT count(*) FROM messages WHERE processed=0').fetchone()[0], 3)
+        self.assertEqual(self.up.db.execute('SELECT status FROM upstream_review_queue').fetchone()[0], 'pending')
 
     def test_recheck_ready_backlog_reapplies_local_screen_without_reopening_dead_letters(self):
         long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3

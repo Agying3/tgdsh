@@ -115,6 +115,12 @@ _GAME = re.compile(r'侍妾|闭关|修炼|法宝|元婴|秘匣|心劫|天机|道
     r'本群还有.{1,10}进行中或等待播报|已记下\(\d+/\d+ 位表态\)|入议,现有 \d+ 位长老|今日已经问安过了|'
     r'已加入落云秘圃队伍|今日助人好礼已达上限|空间裂缝尚未稳定|显灵成功!|已提交第\d+轮【?(?:护|镇|侦|破)|【七派密议】|【炼神】|你投了【(?:外海|近海|暗礁)】|\.一键收取精华')
 _GAME_CMD = re.compile(r'[.。](?:探寻裂缝|同往|正魔大战|入道|玄骨行动|航向|每日任务|小世界|帮一把|领日课|准|开密议|岛况|日课|搜集军报|鱼篓|入议|边境军功|领残钥|登船|签到|查看背包|背包|钓鱼|出海|收菜|排行榜|我的排名|开桌|加入)(?:\s.*)?')
+# @ADR-0006 队伍进度“2/4”也长得像报价。只匹配可辨认的游戏模板，保留单独数字。
+_GAME_RECEIPT = re.compile(
+    r'的储物袋\s+法宝/丹药/杂物:|【深海航线】第\d+日,船头指向|'
+    r'^(?:\[[^\]\n]{1,60}\]\s*)?登船\(\d+/\d+(?:,本周 \d+/\d+)?\)。(?:船长可发 \.起锚|$)|'
+    r'^记下了(?:[:](?:城南道观|秦府夜宴|散修集市))?\(\d+/\d+ 人已(?:选|出招)\)。$|'
+    r'^🧧 恭喜 .{1,64} 抢到 [\d.]+ LDC!\s*✅ 已自动分发到论坛账户')
 _BOT = re.compile(r'(?:已处理第\d+次广告消息,已删除并永久禁言|本群本轮发起次数已满.{0,60}重置后再来[!。]?|/?(?:签到成功|签到失败)[!。]?|/(?:start|help|checkin|rank|sign|签到)(?:@\w+)?)',re.I)
 _PHONE = re.compile(r'(?:水果机|水果機|苹果机|苹果手机|苹果1[5-9]|iphone1[5-9]|未拆封手机).{0,40}(?:代理|折起|现货|全新|货源|利润|利潤|一台|担保|擔保|供应|拿货|看我|简介)',re.I)
 _PROSPECT = re.compile(r'cc|claud|max|api|key|官k|中转|转发站|号池|注入|签名|现签|并发|rpm|倍率|跑付|跑量|上游|下游|供货|对接|收量|自营|模型|渠道|token|额度|源头|批发|直供|分组|缓存|降智|opus|sonnet|kiro|gemini|gpt|aws|oai|azure|gcp|deepseek|kimi|glm|qwen|codex|实付|邀请码|轉發|中轉|簽名|克劳德|клод|\b(?:dm|pm|buy|sell|need|offer|looking for|price|credits?|quota|relay|resell)\b',re.I)
@@ -134,7 +140,7 @@ def skip_reason(text, context=(), *, pressure=False):
     if (_PROSPECT.search(compact) or _PROSPECT.search(joined) or _PRODUCT.search(compact)
             or _PRODUCT.search(joined)):
         return None
-    if _GAME_CMD.fullmatch(value) or (_GAME.search(value) and (value.startswith(('.', '。', '/'))
+    if _GAME_RECEIPT.search(value) or _GAME_CMD.fullmatch(value) or (_GAME.search(value) and (value.startswith(('.', '。', '/'))
             or re.search(r'【|】|你|今日|本群|位表态|长老|获得|成功|失败|已|正在|等级|剩余|[×!]', value))):
         if not re.search(r'求购|采购|收量|报价|供货|怎么卖|多少钱|买入|出售|长期收|大量收', joined):
             return 'game'
