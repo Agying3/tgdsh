@@ -83,6 +83,32 @@ class PrefilterTests(unittest.TestCase):
             "SELECT status,local_screen FROM upstream_review_queue WHERE message_id='14'").fetchone()),
             ('pending', queue.READY))
 
+    def test_recheck_ready_backlog_reapplies_local_screen_without_reopening_dead_letters(self):
+        long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3
+        self.store.insert_messages([msg(1, long_generic), msg(2, AD), msg(3, long_generic)])
+        self.store.conn.execute("UPDATE messages SET local_screen=?", (queue.READY,))
+        self.store.conn.execute("UPDATE messages SET dead_letter=1,last_error='RuntimeError',retry_count=7 WHERE message_id='3'")
+        self.store.conn.commit()
+        with patch.object(pf, 'PRESSURE_HIGH_WATER', 1):
+            scope, params = queue.downstream_scope(['g'])
+            skipped = queue.sweep(self.store.conn, scope=scope, params=params,
+                                  recheck_ready=True, include_dead_letter=True)
+        self.assertEqual(skipped, 2)
+        self.assertEqual([tuple(r) for r in self.store.conn.execute(
+            'SELECT message_id,processed,dead_letter,local_screen,retry_count FROM messages ORDER BY message_id')],
+            [('1', 1, 0, queue.SKIPPED, 0), ('2', 0, 0, queue.READY, 0),
+             ('3', 0, 1, queue.SKIPPED, 7)])
+
+        self.up.process_batch([msg(11, long_generic), msg(12, AD)],
+                              classify=self.fail, review=self.fail, limit=0)
+        with patch.object(pf, 'PRESSURE_HIGH_WATER', 1):
+            self.assertEqual(queue.sweep(self.up.db, upstream=True, recheck_ready=True), 1)
+        self.assertEqual([tuple(r) for r in self.up.db.execute(
+            'SELECT message_id,status,local_screen,score FROM upstream_review_queue ORDER BY message_id')],
+            [('11', 'screened', queue.SKIPPED, None), ('12', 'pending', queue.READY, None)])
+        with self.assertRaises(ValueError):
+            queue.sweep(self.store.conn, include_dead_letter=True)
+
     def test_runtime_noise_preserved_without_fake_jev_answers(self):
         for text in ['有吗？', '？', '0.65', '收', '出', '收到，求个渠道', '👍 可以接吗', '价格？']:
             self.assertFalse(pf.noise(text))

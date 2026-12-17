@@ -42,7 +42,14 @@ def downstream_scope(peers):
     return " AND lower(ltrim(group_peer,'@')) IN (" + ','.join('?' for _ in peers) + ')', peers
 
 
-def sweep(db, *, upstream=False, scope='', params=()):
+def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, include_dead_letter=False):
+    """Screen eligible backlog locally. Opt-in replay can reevaluate READY rows.
+
+    Completed rows are never revisited. Dead-letter rows are included only for an
+    explicit replay; their error/retry state remains intact even when locally skipped.
+    """
+    if include_dead_letter and (upstream or not recheck_ready):
+        raise ValueError('dead-letter replay requires downstream recheck_ready')
     # Bound this pass at entry. Read and classify outside the short write
     # transactions so live collection can continue while draining old records.
     if upstream:
@@ -54,7 +61,7 @@ def sweep(db, *, upstream=False, scope='', params=()):
     else:
         table = source = 'messages'
         field, rid = 'text', 'rowid'
-        eligible = 'processed=0 AND dead_letter=0'
+        eligible = ('processed=0' if include_dead_letter else 'processed=0 AND dead_letter=0')
         finish = "processed=1,last_error='',retry_count=0"
     depth_sql = ("SELECT count(*) FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) "
                  "WHERE q.status='pending' AND q.score IS NULL AND q.local_screen IN (0,1)" + scope
@@ -63,19 +70,21 @@ def sweep(db, *, upstream=False, scope='', params=()):
     pressure = db.execute(depth_sql, params).fetchone()[0] >= jev_prefilter.PRESSURE_HIGH_WATER
     top = db.execute(f'SELECT max(rowid) FROM {table}').fetchone()[0] or 0
     select = eligible.replace('status=', 'q.status=') if upstream else eligible
+    screen_filter = 'local_screen IN (0,1)' if recheck_ready else 'local_screen=0'
     cursor = skipped = 0
     while cursor < top:
         if upstream:
-            rows = db.execute(f'SELECT {rid},{field} FROM {source} WHERE local_screen=0 AND {select} '
+            rows = db.execute(f'SELECT {rid},{field} FROM {source} WHERE {screen_filter} AND {select} '
                               f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
                               (cursor, top, *params)).fetchall()
         else:
-            rows = db.execute(f'SELECT {rid},{field},context_json FROM {source} WHERE local_screen=0 AND {select} '
+            rows = db.execute(f'SELECT {rid},{field},context_json,dead_letter FROM {source} WHERE {screen_filter} AND {select} '
                               f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
                               (cursor, top, *params)).fetchall()
         if not rows:
             break
         keep, drop = [], []
+        dead_letter_drop = []
         for row in rows:
             rid_value, raw = row[0], row[1]
             if upstream:
@@ -93,17 +102,24 @@ def sweep(db, *, upstream=False, scope='', params=()):
                     context = json.loads(row[2] or '[]')
                 except (TypeError, ValueError):
                     context = []
-            # Pressure only applies to unchecked rows; already-ready backlog is left intact.
             drop_row = jev_prefilter.noise(text) or (pressure and jev_prefilter.pressure_skip(text, context))
-            (drop if drop_row else keep).append(rid_value)
+            if drop_row and not upstream and include_dead_letter and row[3]:
+                dead_letter_drop.append(rid_value)
+            else:
+                (drop if drop_row else keep).append(rid_value)
         with db:
             for ids, assignment in [(keep, f'local_screen={READY}'), (drop, f'local_screen={SKIPPED},{finish}')]:
                 if ids:
                     marks = ','.join('?' for _ in ids)
                     changed = db.execute(f'UPDATE {table} SET {assignment} WHERE rowid IN ({marks}) '
-                                         f'AND local_screen=0 AND {eligible}', ids).rowcount
+                                         f'AND {screen_filter} AND {eligible}', ids).rowcount
                     if ids is drop:
                         skipped += changed
+            if dead_letter_drop:
+                marks = ','.join('?' for _ in dead_letter_drop)
+                skipped += db.execute(f'UPDATE messages SET local_screen={SKIPPED} WHERE rowid IN ({marks}) '
+                                      f'AND {screen_filter} AND processed=0 AND dead_letter=1',
+                                      dead_letter_drop).rowcount
         cursor = rows[-1][0]
     return skipped
 
