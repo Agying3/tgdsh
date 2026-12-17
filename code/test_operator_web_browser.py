@@ -211,7 +211,7 @@ class BrowserTests(unittest.TestCase):
             if path == 'api/runtime/config':
                 if route.request.method == 'POST':
                     writes.append(route.request.post_data_json)
-                    return route.fulfill(json={'restartRequired': True})
+                    return route.fulfill(json={'restartRequired': False, 'jevLimitsChanged': True})
                 return route.fulfill(json={'settings': {'model_review_endpoint':'https://api.tccxy.top/v1','model_review_model': 'demo-model','model_review_fallback_endpoint':'https://backup.example/v1'},
                     'secrets': {'jev_api_key': {'configured': True, 'tail': 'TEST'},'model_review_api_key':{'configured':True,'tail':'MAIN'},'model_review_fallback_api_key':{'configured':True,'tail':'BACK'}}})
             if path.startswith('api/'):
@@ -302,7 +302,7 @@ class BrowserTests(unittest.TestCase):
                     expect(page.locator('[name=jev_endpoint]')).to_have_css('border-radius', '8px')
                     expect(page.locator('.config-actions')).to_be_in_viewport(ratio=1)
                     self.assertTrue(page.eval_on_selector_all('.config-field input,.config-actions button',
-                        '''items => items.length === 11 && items.every(el => {
+                        '''items => items.length === 13 && items.every(el => {
                             const box = el.getBoundingClientRect(), form = el.form.getBoundingClientRect();
                             return box.left >= form.left && box.right <= form.right + 1;
                         })'''))
@@ -315,6 +315,9 @@ class BrowserTests(unittest.TestCase):
                     page.fill('[name=jev_api_key]', 'test-only')
                     expect(page.locator('.config-check input')).to_be_disabled()
                     page.fill('[name=jev_api_key]', '')
+                    page.fill('[name=jev_workers]', '32')
+                    page.fill('[name=jev_rate_per_minute]', '3600')
+                    expect(page.locator('.config-group').filter(has_text='JEV 处理能力')).to_contain_text('约 60.00 次/秒')
                     press('.config-group[data-provider=primary] .model-fetch')
                     expect(page.locator('.model-row')).to_have_count(3)
                     check_layout('.config-fields', 'models')
@@ -334,6 +337,8 @@ class BrowserTests(unittest.TestCase):
                     self.assertEqual(writes[1]['model_review_fallback_model'], 'spare-model')
                     self.assertEqual(writes[1]['model_review_fallback_endpoint'], 'https://backup.example/v1')
                     self.assertEqual(writes[1]['model_review_fallback_api_key'], 'backup-test-key')
+                    self.assertEqual(writes[1]['jev_workers'], 32)
+                    self.assertEqual(writes[1]['jev_rate_per_minute'], 3600)
                     self.assertNotIn('new-test-key', str(writes[1]))
                 page.close()
             account['role'] = 'readonly'

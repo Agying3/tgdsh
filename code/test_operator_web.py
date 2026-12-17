@@ -73,6 +73,29 @@ class PanelTests(unittest.TestCase):
         self.request('logout', body=b'')
         self.assertIsNone(flow.matrix)
 
+    def test_jev_limits_save_without_restart_and_reject_invalid_values(self):
+        self.login()
+        defaults = self.request('runtime/config')['settings']
+        self.assertEqual(defaults['jev_workers'], web.runtime.JEV_DEFAULT_WORKERS)
+        self.assertEqual(defaults['jev_rate_per_minute'], web.runtime.JEV_DEFAULT_RATE_PER_MINUTE)
+        update = {"jev_workers": 23, "jev_rate_per_minute": 2400}
+        saved = self.request('runtime/config', body=json.dumps(update).encode())
+        self.assertFalse(saved['restartRequired'])
+        self.assertTrue(saved['jevLimitsChanged'])
+        self.assertEqual(saved['settings']['jev_workers'], 23)
+        self.assertEqual(saved['settings']['jev_rate_per_minute'], 2400)
+        self.assertEqual(saved['settings']['jev_rate_per_minute'] / 60, 40)
+
+        persisted = web.runtime.load_runtime_settings(self.data.config.data, self.data.config.groups)
+        self.assertEqual(persisted['jev_workers'], 23)
+        self.assertEqual(persisted['jev_rate_per_minute'], 2400)
+        for invalid in ({"jev_workers": True}, {"jev_workers": 0}, {"jev_workers": 51},
+                        {"jev_rate_per_minute": 0}, {"jev_rate_per_minute": 4801},
+                        {"jev_rate_per_minute": float('nan')}):
+            with self.subTest(invalid=invalid):
+                result = self.request('runtime/config', 400, body=json.dumps(invalid).encode())
+                self.assertIn('error', result)
+
     def test_admin_can_read_and_update_model_configuration_without_returning_keys(self):
         self.login()
         payload = {

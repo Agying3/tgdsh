@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -66,6 +67,7 @@ _MODEL_CONFIG_FIELDS = {
     'model_review_endpoint': '复核模型地址', 'model_review_model': '复核模型',
     'model_review_fallback_endpoint': '兜底模型地址', 'model_review_fallback_model': '兜底模型',
 }
+_JEV_LIMIT_FIELDS = {'jev_workers': 'JEV 并发数', 'jev_rate_per_minute': 'JEV 请求速率'}
 _SECRET_FIELDS = {'jev_api_key': 'TYPESAFE_API_KEY', 'model_review_api_key': 'MODEL_REVIEW_API_KEY', 'model_review_fallback_api_key': 'MODEL_REVIEW_FALLBACK_API_KEY'}
 
 
@@ -143,9 +145,12 @@ def runtime_config_view(directory):
     legacy = bool(settings.get('model_review_fallback_model') and not settings.get('model_review_fallback_endpoint'))
     if legacy:
         settings = settings | {'model_review_fallback_model': ''}
+    limits = runtime.jev_limits(settings)
+    visible_settings = {key: settings.get(key, '') for key in _MODEL_CONFIG_FIELDS}
+    visible_settings.update(jev_workers=limits['workers'], jev_rate_per_minute=limits['rate_per_minute'])
     return {
         'legacyFallbackDisabled': legacy,
-        'settings': {key: settings.get(key, '') for key in _MODEL_CONFIG_FIELDS},
+        'settings': visible_settings,
         'secrets': {key: _config_secret_view(secrets.get(env_name, '')) for key, env_name in _SECRET_FIELDS.items()},
         'restartRequired': False,
     }
@@ -154,7 +159,7 @@ def runtime_config_view(directory):
 def save_runtime_config(directory, payload):
     if not isinstance(payload, dict):
         raise ValueError('配置格式无效')
-    allowed = set(_MODEL_CONFIG_FIELDS) | set(_SECRET_FIELDS) | {'clear_jev_key', 'clear_model_review_key', 'clear_model_review_fallback_key'}
+    allowed = set(_MODEL_CONFIG_FIELDS) | set(_JEV_LIMIT_FIELDS) | set(_SECRET_FIELDS) | {'clear_jev_key', 'clear_model_review_key', 'clear_model_review_fallback_key'}
     if any(key not in allowed for key in payload):
         raise ValueError('包含不支持的配置字段')
     settings = {}
@@ -169,6 +174,18 @@ def save_runtime_config(directory, payload):
             settings[key] = _valid_endpoint(value, label) if key.endswith('endpoint') else value.strip()
             if not key.endswith('endpoint') and ('\n' in settings[key] or '\r' in settings[key]):
                 raise ValueError(label + '不能包含换行')
+    for key, label in _JEV_LIMIT_FIELDS.items():
+        if key not in payload:
+            continue
+        value = payload[key]
+        if key == 'jev_workers':
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= runtime.JEV_MAX_WORKERS:
+                raise ValueError(f'{label}必须是 1 到 {runtime.JEV_MAX_WORKERS} 的整数')
+            settings[key] = value
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not 1 <= float(value) <= runtime.JEV_MAX_RATE_PER_MINUTE:
+                raise ValueError(f'{label}必须在 1 到 {runtime.JEV_MAX_RATE_PER_MINUTE:g} RPM 之间')
+            settings[key] = float(value)
     current = runtime.load_runtime_settings(directory.config.data, directory.config.groups)
     if current.get('model_review_fallback_model') and not current.get('model_review_fallback_endpoint'):
         settings.setdefault('model_review_fallback_model', '')
@@ -187,7 +204,13 @@ def save_runtime_config(directory, payload):
     if payload.get('clear_model_review_fallback_key'):
         secrets['MODEL_REVIEW_FALLBACK_API_KEY'] = ''
         settings.update(model_review_fallback_model='', model_review_fallback_endpoint='')
+    previous_limits = runtime.jev_limits(current)
     merged = current | settings
+    next_limits = runtime.jev_limits(merged)
+    jev_limits_changed = (previous_limits['workers'] != next_limits['workers']
+                          or not math.isclose(previous_limits['rate_per_minute'], next_limits['rate_per_minute']))
+    model_settings_changed = any(current.get(key) != settings.get(key)
+                                 for key in _MODEL_CONFIG_FIELDS if key in settings)
     fallback_url = merged.get('model_review_fallback_endpoint', '')
     fallback_name = merged.get('model_review_fallback_model', '')
     if bool(fallback_url) != bool(fallback_name):
@@ -216,7 +239,10 @@ def save_runtime_config(directory, payload):
         runtime.save_runtime_settings(directory.config.data, directory.config.groups, settings)
     if secrets:
         runtime.save_runtime_secrets(directory.config.data.parent, secrets)
-    return runtime_config_view(directory) | {'restartRequired': bool(settings or secrets)}
+    return runtime_config_view(directory) | {
+        'restartRequired': bool(model_settings_changed or secrets),
+        'jevLimitsChanged': jev_limits_changed,
+    }
 
 
 def attribution(kind):

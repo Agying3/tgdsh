@@ -55,6 +55,12 @@ HEALTH_ALERT_DELAY_SECONDS = 60
 HEALTH_STALE_SECONDS = 15 * 60
 MAX_BATCH = 50
 REVIEW_SLICE = 5
+# The operator can raise these in the panel after confirming the JEV quota.
+# RPM is the provider-facing budget; 4,800 RPM equals 80 requests/second.
+JEV_DEFAULT_WORKERS = 40
+JEV_MAX_WORKERS = 50
+JEV_DEFAULT_RATE_PER_MINUTE = 4800.0
+JEV_MAX_RATE_PER_MINUTE = 4800.0
 LIVE_LEAD_SCOPE = "__lead_live__"
 CURRENT_INFO_HINTS = ("最新", "目前", "现在", "今天", "刚刚", "实时", "价格", "汇率",
                       "政策", "法律", "法规", "版本", "发布", "新闻", "最近", "latest",
@@ -225,9 +231,39 @@ def product_data_dir() -> Path:
 _RUNTIME_SETTING_KEYS = (
     "interval", "threshold", "context", "target_profile", "scroll", "message_limit",
     "tg_executable", "tg_config", "tg_proxy", "conversation_context_chars",
-    "jev_endpoint", "jev_model", "jev_proxy", "model_review_endpoint",
+    "jev_endpoint", "jev_model", "jev_proxy", "jev_workers", "jev_rate_per_minute", "model_review_endpoint",
     "model_review_model", "model_review_fallback_model", "model_review_fallback_endpoint", "model_review_target_profile", "model_review_api_key_env",
 )
+
+
+def jev_limits(settings=None):
+    """Return validated runtime JEV concurrency and rate settings.
+
+    Invalid or absent values fall back to a safe, backwards-compatible default;
+    the web API rejects invalid values before they are persisted.
+    """
+    settings = settings or {}
+    try:
+        workers = int(settings.get("jev_workers", JEV_DEFAULT_WORKERS))
+    except (TypeError, ValueError):
+        workers = JEV_DEFAULT_WORKERS
+    if not 1 <= workers <= JEV_MAX_WORKERS:
+        workers = JEV_DEFAULT_WORKERS
+    try:
+        rate = float(settings.get("jev_rate_per_minute", JEV_DEFAULT_RATE_PER_MINUTE))
+    except (TypeError, ValueError):
+        rate = JEV_DEFAULT_RATE_PER_MINUTE
+    if not 0 < rate <= JEV_MAX_RATE_PER_MINUTE:
+        rate = JEV_DEFAULT_RATE_PER_MINUTE
+    return {"workers": workers, "rate_per_minute": rate,
+            "rate_per_second": rate / 60.0}
+
+
+def configure_jev_limits(settings=None):
+    # @ADR-0007: both analysis lanes must share the process-wide provider quota.
+    limits = jev_limits(settings)
+    jev_classify.configure_rate_limit(limits["rate_per_minute"])
+    return limits
 
 
 def runtime_settings_path(data: Path, groups: Path) -> Path:
@@ -528,6 +564,12 @@ class WebRuntime:
         self._operator_events_lock = threading.Lock()
         self.next_proactive_check = time.monotonic() + PROACTIVE_CHECK_SECONDS
         self.health = {"state": "starting", "issues": [], "result": "starting"}
+
+    def _jev_limits(self):
+        # Read before each batch so an admin can tune rate/concurrency without
+        # restarting Telegram collection or the web panel.
+        settings = load_runtime_settings(self.config.data, self.config.groups)
+        return configure_jev_limits(settings)
 
     def _watch_store(self):
         store = getattr(self._watch_local, "store", None)
@@ -991,7 +1033,8 @@ class WebRuntime:
             if pending and self.joint and upstream_enabled:
                 up_groups = self._pipeline_groups('upstream')
                 options['joint'] = lambda item: self.joint.classify(item, 'downstream', up_groups)
-            results = self.jev(pending, workers=4, store=store, **options) if pending else []
+            limits = self._jev_limits()
+            results = self.jev(pending, workers=limits["workers"], store=store, **options) if pending else []
             for result in results:
                 item = result["item"]
                 key = (str(item["group_peer"]), str(item["message_id"]), str(item.get("sender_peer") or ""))
@@ -1112,7 +1155,8 @@ class WebRuntime:
                 return jev_classify.classify_upstream(
                     observer.redact_public_text(item.get("sender") or "public-group participant"),
                     observer.redact_public_text(item["text"]))
-            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit, workers=4)
+            limits = self._jev_limits()
+            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit, workers=limits["workers"])
             result["operator_notes"] = operator_notes
             return result
         finally:

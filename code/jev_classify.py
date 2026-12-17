@@ -2,8 +2,11 @@
 # -*- coding: utf-8 -*-
 """Classify public Telegram posts; never submit private messages or credentials."""
 import json
+import email.utils
+import math
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -15,11 +18,110 @@ PROXIES = [x.strip() for x in os.environ.get("TYPESAFE_PROXIES", DEFAULT_PROXY).
 RETRYABLE_HTTP = {408, 425, 429, 451, 500, 502, 503, 504, 522, 523, 524}
 MAX_ATTEMPTS = 3
 
+# The web panel caps this process at 80 requests/second (4,800 RPM).
+# Organization quotas can differ, and other clients may share them, so operators
+# should set a lower budget when needed. This limiter covers both screening lanes.
+DEFAULT_RATE_PER_MINUTE = 4800.0
+MAX_RATE_PER_MINUTE = 4800.0
+
+
+class RequestRateLimiter:
+    """Thread-safe spacing limiter shared by all JEV worker threads.
+
+    A single process-wide limiter prevents increasing ``workers`` from silently
+    turning into an uncontrolled request burst. ``cooldown`` is used when JEV
+    returns Retry-After so concurrent workers back off together.
+    """
+
+    def __init__(self, rate_per_minute=DEFAULT_RATE_PER_MINUTE, clock=time.monotonic,
+                 sleeper=time.sleep):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._sleep = sleeper
+        self._interval = 60.0 / float(rate_per_minute)
+        self._next_slot = float(self._clock())
+        self._cooldown_until = 0.0
+
+    @property
+    def rate_per_minute(self):
+        with self._lock:
+            return 60.0 / self._interval if self._interval else 0.0
+
+    def configure(self, rate_per_minute):
+        value = float(rate_per_minute)
+        if not math.isfinite(value) or value <= 0 or value > MAX_RATE_PER_MINUTE:
+            raise ValueError(f"JEV rate must be in (0,{MAX_RATE_PER_MINUTE:g}] RPM")
+        with self._lock:
+            current = 60.0 / self._interval if self._interval else 0.0
+            if math.isclose(current, value, rel_tol=1e-12, abs_tol=1e-12):
+                return
+            now = self._clock()
+            self._interval = 60.0 / value
+            # Lower budgets take effect on the next permit; higher budgets may
+            # accelerate the schedule, but cannot erase a server cooldown.
+            if value < current:
+                self._next_slot = max(self._next_slot, now + self._interval)
+            else:
+                self._next_slot = min(max(self._next_slot, now), now + self._interval)
+
+    def acquire(self):
+        # Re-check after every short wait: a live rate change or a 429 cooldown
+        # must affect threads that were already waiting for a permit.
+        while True:
+            with self._lock:
+                now = self._clock()
+                slot = max(now, self._next_slot, self._cooldown_until)
+                wait = slot - now
+                if wait <= 0:
+                    self._next_slot = now + self._interval
+                    return
+            self._sleep(min(wait, 0.1))
+
+    def cooldown(self, seconds):
+        try:
+            delay = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            return
+        if not delay:
+            return
+        with self._lock:
+            self._cooldown_until = max(self._cooldown_until, self._clock() + delay)
+
+
+REQUEST_LIMITER = RequestRateLimiter()
+
+
+def configure_rate_limit(rate_per_minute=DEFAULT_RATE_PER_MINUTE):
+    """Apply the current per-process JEV request budget."""
+    REQUEST_LIMITER.configure(rate_per_minute)
+    return REQUEST_LIMITER.rate_per_minute
+
+
+def rate_limit_snapshot():
+    return {"rate_per_minute": round(REQUEST_LIMITER.rate_per_minute, 6),
+            "rate_per_second": round(REQUEST_LIMITER.rate_per_minute / 60.0, 6)}
+
+
+def _retry_after(value):
+    if not value:
+        return None
+    try:
+        delay = float(value)
+        return max(0.0, delay) if math.isfinite(delay) else None
+    except (TypeError, ValueError):
+        try:
+            stamp = email.utils.parsedate_to_datetime(value)
+            delay = stamp.timestamp() - time.time()
+            return max(0.0, delay) if math.isfinite(delay) else None
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
 
 def _request(body, key):
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     last_error = None
     for attempt in range(MAX_ATTEMPTS):
+        REQUEST_LIMITER.acquire()
         proxy = PROXIES[attempt % len(PROXIES)] if PROXIES else None
         req = urllib.request.Request(
             URL,
@@ -34,9 +136,18 @@ def _request(body, key):
             with opener.open(req, timeout=45) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
-            body_text = exc.read(600).decode("utf-8", errors="replace")
+            try:
+                body_text = exc.read(600).decode("utf-8", errors="replace")
+            finally:
+                exc.close()
             if exc.code not in RETRYABLE_HTTP:
                 raise RuntimeError(f"JEV HTTP {exc.code}: {body_text[:300]}") from exc
+            if exc.code == 429:
+                retry_after = _retry_after((exc.headers or {}).get("Retry-After"))
+                # Some gateways omit Retry-After. Pause every JEV worker together
+                # rather than letting only this request's retry sleep take effect.
+                REQUEST_LIMITER.cooldown(retry_after if retry_after is not None
+                                         else min(2 ** (attempt + 1), 30))
             last_error = f"HTTP {exc.code} via {proxy}: {body_text[:180]}"
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = f"network via {proxy}: {exc}"

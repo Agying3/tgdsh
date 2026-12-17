@@ -54,6 +54,7 @@ class WebRuntimeTests(unittest.TestCase):
 
     def tearDown(self):
         commands.LEAD_STATES, commands.GROUP_NAMES = self.saved
+        wr.jev_classify.configure_rate_limit(wr.JEV_DEFAULT_RATE_PER_MINUTE)
         self.tmp.cleanup()
 
     def runtime(self, items=(), adapter=None, poll=None, flush=None, collector=None):
@@ -63,6 +64,20 @@ class WebRuntimeTests(unittest.TestCase):
                                 jev=fake_jev, adapter=adapter or self.adapter, poll=poll, flush=flush or (lambda *a, **k: []))
         runtime.prepare()
         return runtime
+
+    def test_jev_limits_hot_reload_before_next_batch(self):
+        runtime = self.runtime([item(901)])
+        wr.save_runtime_settings(self.config.data, self.config.groups,
+                                 {"jev_workers": 9, "jev_rate_per_minute": 1200})
+        calls = []
+        runtime.jev = lambda rows, workers, store, **options: (
+            calls.append(workers) or fake_jev(rows, workers, store))
+
+        result = runtime.scan()
+
+        self.assertEqual(calls, [9])
+        self.assertEqual(result["batch_size"], 1)
+        self.assertEqual(wr.jev_classify.rate_limit_snapshot()["rate_per_minute"], 1200)
 
     def test_strict_threshold_and_on_demand_confirmed_buyers(self):
         runtime = self.runtime([item(1), item(2), item(3, "-456"), item(4, sender="66")])

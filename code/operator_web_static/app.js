@@ -982,7 +982,7 @@ async function showRuntimeConfig() {
     wrap.append(input); if (help) wrap.append(node('small','muted',help)); return wrap;
   };
   const fields = node('div','config-fields');
-  fields.append(node('p','muted','密钥仅保存在运行机器上，留空可保留原密钥。保存后请重启机器人。'));
+  fields.append(node('p','muted','密钥仅保存在运行机器上，留空可保留原密钥。JEV 并发和速率在下一批热加载；模型地址、模型名或密钥变更需要重启。'));
   function group(title, prefix, endpoint, model) {
     const section = node('fieldset','config-group');
     const secret = data.secrets[prefix + '_api_key'];
@@ -994,6 +994,20 @@ async function showRuntimeConfig() {
     fields.append(section); return section;
   }
   group('JEV 初筛','jev','https://api.typesafe.ai/v1/systemone','jev-latest');
+  const jevLimits = document.createElement('fieldset'); jevLimits.className = 'config-group';
+  const limitsLegend = node('legend','','JEV 处理能力'); limitsLegend.prepend(sprite('pulse'));
+  const workersField = field('并发线程','jev_workers',data.settings.jev_workers || 40,'number','每个筛选方向的并发上限为 50；并发决定同时处理数。');
+  const workersInput = workersField.querySelector('input'); workersInput.min='1'; workersInput.max='50'; workersInput.step='1';
+  const rateField = field('请求速率（RPM）','jev_rate_per_minute',data.settings.jev_rate_per_minute || 4800,'number','本程序限速上限为 80 次/秒（4800 RPM）；请按控制台显示的组织额度调整，并为其他客户端留出额度。429 会触发共享退避。');
+  const rateInput = rateField.querySelector('input'); rateInput.min='1'; rateInput.max='4800'; rateInput.step='1';
+  const rateReadout = node('small','muted'); rateReadout.setAttribute('aria-live','polite');
+  function updateRateReadout() {
+    const rate = Number(rateInput.value);
+    rateReadout.textContent = Number.isFinite(rate) && rate > 0 ? `约 ${(rate / 60).toFixed(2)} 次/秒（最大 80 次/秒）` : '请输入 1–4800 RPM';
+  }
+  rateInput.addEventListener('input',updateRateReadout);
+  jevLimits.append(limitsLegend,workersField,rateField,rateReadout);
+  fields.append(jevLimits); updateRateReadout();
   const main = group('主供应商 · 复核与聊天','model_review','https://api.tccxy.top/v1','');
   const backup = group('兜底供应商 · 可选','model_review_fallback','','');
   backup.insertBefore(node('p','muted',data.legacyFallbackDisabled
@@ -1093,7 +1107,15 @@ async function showRuntimeConfig() {
       if (checkbox.checked) payload['clear_' + prefix + '_key'] = true;
       if (clearBackup) payload.clear_model_review_fallback_key = true;
     }
-    try { await api('runtime/config', JSON.stringify(payload)); $('dialog').close(); toast('模型配置已保存；请重启机器人后生效。'); updateStatus(true); }
+    payload.jev_workers = Number(values.get('jev_workers'));
+    payload.jev_rate_per_minute = Number(values.get('jev_rate_per_minute'));
+    try {
+      const saved = await api('runtime/config', JSON.stringify(payload));
+      $('dialog').close();
+      toast(saved.restartRequired ? '模型配置有变更，请重启机器人；JEV 并发与速率会在下一批更新。'
+        : saved.jevLimitsChanged ? 'JEV 并发与速率已保存，将在下一批热加载。' : '配置没有变化。');
+      updateStatus(true);
+    }
     catch (error) { feedback.textContent = error.message || '保存失败'; feedback.hidden = false; save.disabled=false; }
   };
   popup('JEV 与复核模型配置', form);
