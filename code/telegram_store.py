@@ -54,6 +54,42 @@ def sanitize_json_blob(raw: str, fallback):
         return json.dumps(strip_credentials(raw), ensure_ascii=False)
     return json.dumps(sanitize_record(value), ensure_ascii=False)
 
+JEV_USAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jev_usage_requests (
+    cache_key TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    estimated_usd REAL NOT NULL,
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS jev_usage_sources (
+    cache_key TEXT PRIMARY KEY, group_peer TEXT NOT NULL, lane TEXT NOT NULL
+);
+"""
+
+
+def usage_tokens(usage):
+    def number(field):
+        try:
+            value = int(usage.get(field) or 0) if isinstance(usage, dict) else 0
+            return value if 0 <= value < 2**63 else 0
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return number('input_tokens'), number('output_tokens')
+
+
+def record_request(db, key, group, lane, model, inputs, outputs, usd=None):
+    # @ADR-0006 一次联筛只归到发起请求的群。缓存命中不能覆盖原归属或补猜旧记录。
+    if usd is None:
+        usd = inputs * 0.042 / 1_000_000
+    inserted = db.execute("""INSERT OR IGNORE INTO jev_usage_requests
+        (cache_key,model,input_tokens,output_tokens,estimated_usd) VALUES(?,?,?,?,?)""",
+        (key, strip_credentials(str(model)), int(inputs), int(outputs), float(usd))).rowcount
+    if inserted and group:
+        db.execute('INSERT INTO jev_usage_sources VALUES(?,?,?)', (key, group, lane))
+
+
 # @ADR-0006：公开用户名只来自 Telegram 发送者元数据，和会送入模型的正文分开保存。
 SENDER_SCHEMA = """CREATE TABLE IF NOT EXISTS telegram_sender_names (
     sender_peer TEXT PRIMARY KEY, username TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -65,7 +101,7 @@ def public_username(value):
     return name if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", name) else ""
 
 
-SCHEMA = SENDER_SCHEMA + """
+SCHEMA = JEV_USAGE_SCHEMA + SENDER_SCHEMA + """
 PRAGMA journal_mode=DELETE;
 CREATE TABLE IF NOT EXISTS groups (
     group_peer TEXT PRIMARY KEY,
@@ -160,14 +196,6 @@ CREATE TABLE IF NOT EXISTS jev_cache (
     answers_json TEXT NOT NULL,
     usage_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS jev_usage_requests (
-    cache_key TEXT PRIMARY KEY,
-    model TEXT NOT NULL,
-    input_tokens INTEGER NOT NULL,
-    output_tokens INTEGER NOT NULL,
-    estimated_usd REAL NOT NULL,
-    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS jev_results (
     group_peer TEXT NOT NULL,
@@ -540,7 +568,7 @@ class TelegramStore:
     def record_jev_classification(self, *, cache_key: str, usage_owner: bool, group_peer: str, message_id: str, sender_peer: str, model: str = "", answers: dict | None = None, input_tokens: int = 0, output_tokens: int = 0, estimated_usd: float = 0.0) -> None:
         with self.conn:
             if usage_owner:
-                self.record_jev_usage(cache_key=cache_key, model=model, input_tokens=input_tokens, output_tokens=output_tokens, estimated_usd=estimated_usd)
+                record_request(self.conn, cache_key, group_peer, 'down', model, input_tokens, output_tokens, estimated_usd or None)
             self.record_jev(group_peer=group_peer, message_id=message_id, sender_peer=sender_peer, model=model, answers=answers, input_tokens=input_tokens, output_tokens=output_tokens, estimated_usd=estimated_usd)
 
     def record_jev(self, *, group_peer: str, message_id: str, sender_peer: str, model: str = "", answers: dict | None = None, input_tokens: int = 0, output_tokens: int = 0, estimated_usd: float = 0.0) -> None:

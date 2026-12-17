@@ -6,6 +6,7 @@ from contextlib import closing
 import json
 import os
 import jev_prefilter
+import uuid
 import queue_prefilter
 import hashlib
 import html
@@ -18,7 +19,7 @@ import operator_notifications
 import relay_review
 from review_notify import NotificationOutbox
 from review_round import adjacent_messages
-from telegram_store import SENDER_SCHEMA, public_username, sanitize_record, strip_credentials
+from telegram_store import JEV_USAGE_SCHEMA, record_request, usage_tokens, SENDER_SCHEMA, public_username, sanitize_record, strip_credentials
 
 SCOPE = "__upstream__"
 DEFAULT_THRESHOLD = 0.50
@@ -367,7 +368,7 @@ class UpstreamPipeline:
         self.db = sqlite3.connect(self.db_path, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=10000")
-        self.db.executescript(SCHEMA + SENDER_SCHEMA)
+        self.db.executescript(SCHEMA + SENDER_SCHEMA + JEV_USAGE_SCHEMA)
         if not any(row[1] == 'screened_at' for row in self.db.execute('PRAGMA table_info(upstream_review_queue)')):
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
@@ -558,6 +559,12 @@ class UpstreamPipeline:
             self.db.executemany('INSERT OR IGNORE INTO upstream_jev_cache(cache_key, score) VALUES(?,?)',
                                 [(k, result[1]) for k, result in zip(keys, outcomes) if k and result[1] is not None])
             for index, (row, (item, score, verdict, error, joint_hit)) in enumerate(zip(rows, outcomes)):
+                future = tasks[index][2]
+                if future is not None and index not in shared and not future.exception():
+                    response = future.result()
+                    if isinstance(response, dict) and 'joint_cached' not in response and isinstance(response.get('usage'), dict):
+                        record_request(self.db, 'up:' + uuid.uuid4().hex, item['group_peer'], 'up',
+                                       response.get('model') or model, *usage_tokens(response['usage']))
                 did_reuse = bool(joint_hit or (index in shared and score is not None))
                 reused += int(did_reuse)
                 key = (row["group_peer"], row["message_id"], row["sender_peer"])

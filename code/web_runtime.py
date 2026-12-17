@@ -36,7 +36,7 @@ import relay_review
 import operator_notifications
 from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
 from review_notify import NotificationOutbox
-from telegram_store import TelegramStore
+from telegram_store import TelegramStore, usage_tokens
 
 SCAN_SECONDS = 17 * 60
 POLL_SECONDS = 17
@@ -1041,11 +1041,10 @@ class WebRuntime:
                 if result.get("error"):
                     store.mark_failed([key], str(result["error"]))
                     continue
-                usage = result.get("usage") or {}
+                inputs, outputs = usage_tokens(result.get("usage"))
                 store.record_jev_classification(cache_key=result["cache_key"], usage_owner=bool(result.get("usage_owner", True)),
                     group_peer=key[0], message_id=key[1], sender_peer=key[2], model=result.get("model") or "",
-                    answers=result.get("answers") or {}, input_tokens=int(usage.get("input_tokens") or 0),
-                    output_tokens=int(usage.get("output_tokens") or 0))
+                    answers=result.get("answers") or {}, input_tokens=inputs, output_tokens=outputs)
                 store.mark_processed([key], reused=not result.get('usage_owner', True))
             if any(r.get('usage_owner') is True and r.get('cached') is False and not r.get('error') for r in results):
                 if queue_prefilter.recover_once(store.conn):

@@ -27,6 +27,7 @@ import operator_audit
 import operator_auth
 import operator_monitor
 import operator_health
+import operator_group_rank
 import operator_statistics
 import operator_notifications
 import operator_runtime_control
@@ -655,6 +656,19 @@ class Panel:
                 numbers = list(dict.fromkeys(payload['numbers']))
                 result = self.directory.bulk_contact(numbers, payload['action'])
                 return send(404 if result is None else 200, result)
+            if path in ('/api/group-rank/7', '/api/group-rank/30', '/api/group-rank/all') and method == 'GET':
+                return send(200, operator_group_rank.snapshot(self.directory, path.split('/')[-1], user['role'] == 'admin'))
+            if path == '/api/group-grade' and method == 'POST':
+                if user['role'] != 'admin':
+                    return send(403)
+                try:
+                    size = int(env.get('CONTENT_LENGTH') or 0)
+                    if not 0 < size <= 1024:
+                        return send(400)
+                    payload = json.loads(env['wsgi.input'].read(size))
+                    return send(200, operator_group_rank.save(self.directory, payload, user['username']))
+                except (ValueError, TypeError, RecursionError):
+                    return send(400, {'error': '群聊或等级无效'})
             if path in ('/api/statistics', '/api/statistics/30', '/api/statistics/all') and method == 'GET':
                 period = {'/api/statistics': '7', '/api/statistics/30': '30', '/api/statistics/all': 'all'}[path]
                 result = operator_statistics.snapshot(self.directory, period)

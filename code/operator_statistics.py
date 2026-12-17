@@ -53,7 +53,8 @@ def snapshot(directory, period="7"):
         for day, count in db.execute("SELECT date(collected_at,'localtime'),count(*) FROM messages GROUP BY 1"):
             if day and start <= day <= end:
                 days[day]['messages'] = count
-        usage = db.execute('''SELECT count(*),sum(input_tokens),sum(output_tokens),sum(estimated_usd),min(date(recorded_at,'localtime'))
+        usage = db.execute('''SELECT count(*),sum(input_tokens),sum(output_tokens),sum(estimated_usd),min(date(recorded_at,'localtime')),
+            count(*) FILTER(WHERE input_tokens>0 AND estimated_usd=0)
             FROM jev_usage_requests WHERE date(recorded_at,'localtime') BETWEEN ? AND ?''', (start, end)).fetchone()
         earliest = min(earliest, usage[4] or end)
         review_counts = {}
@@ -91,4 +92,4 @@ def snapshot(directory, period="7"):
                 newWithUsername=sum(bool(p.get('username')) for p in new_people),
                 total=len(people), contacted=sum(bool(p['contacted']) for p in people),
                 reviews=sum(review_counts.values()), reviewCounts=review_counts,
-                jev=dict(requests=usage[0], inputs=usage[1] or 0, outputs=usage[2] or 0, usd=usage[3] or 0) if usage[0] else None)
+                jev=dict(requests=usage[0], inputs=usage[1] or 0, outputs=usage[2] or 0, usd=usage[3] or 0, missingCost=usage[5]) if usage[0] else None)

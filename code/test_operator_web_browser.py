@@ -23,6 +23,53 @@ class Quiet(WSGIRequestHandler):
 
 @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
 class BrowserTests(unittest.TestCase):
+    def test_group_rank_controls_and_layout(self):
+        from playwright.sync_api import sync_playwright, expect
+        assets = Path(__file__).parent / 'operator_web_static'
+        saved, periods = [], []
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/people':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':[]})
+            if path == 'api/group-grade':
+                saved.append(route.request.post_data_json)
+                return route.fulfill(json={})
+            if path.startswith('api/group-rank/'):
+                periods.append(path.split('/')[-1])
+                row = dict(group='first',name='资源讨论组' * 8, messages=18000, targets=22, up=18, down=4,
+                           completed=17600, doneUp=17600, doneDown=None, pending=15, inputs=20000000,
+                           skippedUp=13000, skippedDown=0, auto='B', grade='B', manual=None)
+                return route.fulfill(json=dict(groups=[row,dict(row,group='other',name='测试群')],unassigned=10,outside=0))
+            if path.startswith('api/'):
+                return route.fulfill(status=503,json={})
+            return route.fulfill(path=assets / (path or 'index.html'))
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.route('**/*', serve)
+            page.goto('http://panel.test/')
+            page.click('#groupsTab')
+            page.get_by_text('群聊价值排行',exact=True).click()
+            expect(page.locator('.gradeCard')).to_have_count(2)
+            for width in [1280,320]:
+                page.set_viewport_size({'width':width,'height':740})
+                for night in [False,True]:
+                    page.evaluate("dark => document.body.classList.toggle('night',dark)", night)
+                    page.locator('.groupRank summary').click()
+                    for target in ['#content','.groupRank','.gradeCard']:
+                        self.assertTrue(page.locator(target).first.evaluate('e => e.scrollWidth <= e.clientWidth+1'),target)
+                    page.locator('.gradeControls').first.get_by_text('C', exact=True).click()
+                    expect(page.locator('.gradeBadge').last).to_have_text('C')
+                    page.locator('.gradeControls').last.get_by_text('自动',exact=True).click()
+                    expect(page.locator('.gradeBadge').last).to_have_text('B')
+            for period in ('30','all'):
+                page.locator(f'.groupRank [data-period="{period}"]').click()
+                expect(page.locator('.gradeCard')).to_have_count(2)
+            self.assertEqual(periods,['7','30','all'])
+            self.assertEqual([s['grade'] for s in saved],['C','auto']*4)
+            browser.close()
+
     def test_contact_feedback_stays_with_saved_person(self):
         from playwright.sync_api import sync_playwright, expect
         static = Path(__file__).parent / 'operator_web_static'

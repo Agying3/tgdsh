@@ -68,6 +68,8 @@ class JointTests(unittest.TestCase):
             self.assertIsNone(restarted.classify(rows[0],'downstream',{'elsewhere'}))
             self.assertEqual(send.call_count,3)
         self.assertEqual(self.db.execute('SELECT sum(input_tokens) FROM jev_usage_requests').fetchone()[0],36)
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            'SELECT group_peer,lane,count(*) FROM jev_usage_sources GROUP BY group_peer,lane')], [('g','both',3)])
 
     def test_runtime_buyer_first_keeps_each_review_and_source(self):
         self.store.insert_messages([source(), source(2,group_peer='b')])

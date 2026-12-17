@@ -119,6 +119,7 @@ def snapshot(config):
     return dict(state=state, running=running, checked=int(now), heartbeat=beat, started=timestamp('started_at'),
                 prefilter=dict(high=jev_prefilter.HIGH_WATER, low=jev_prefilter.LOW_WATER,
                                window=jev_prefilter.WINDOW, percent=jev_prefilter.PRIORITY_PERCENT,
+                               pressure=jev_prefilter.PRESSURE_HIGH_WATER,
                                minLength=jev_prefilter.MIN_REPEAT_LENGTH,
                                upstream=flag(up.get('priority_mode')), downstream=flag(scan.get('priority_mode'))),
                 policyVersion=runtime.POLICY_VERSION if s.get('policy_version') == runtime.POLICY_VERSION else None,

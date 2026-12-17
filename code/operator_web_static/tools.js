@@ -179,6 +179,7 @@ $('statsTab').onclick = () => {
         if (current === version && box.isConnected) render(result);
       } catch (e) { if (current === version) content.textContent = e.message; }
     },'period');
+    choice.dataset.period = suffix.slice(1) || '7';
     periods.append(choice);
   }
   periods.firstChild.click();
@@ -213,12 +214,12 @@ $('statsTab').onclick = () => {
       line.append(node('b','',String(i+1).padStart(2,'0')),label,node('strong','',g.count+' 人')); ranking.append(line);
     }
     if (!groups.length) ranking.textContent = '这段时间还没有群线索';
-    const usage = jev ? `JEV ${jev.requests} 次 · 输入 ${jev.inputs} / 输出 ${jev.outputs} tokens · 估算 $${jev.usd.toFixed(5)}` : 'JEV 暂无用量记录';
+    const usage = jev ? `JEV ${jev.requests} 次 · 输入 ${jev.inputs} / 输出 ${jev.outputs} tokens · ${jev.missingCost ? '部分历史费用未记录' : '估算 $'+jev.usd.toFixed(5)}` : 'JEV 暂无用量记录';
     content.replaceChildren(node('small','muted',`${result.start} 至 ${result.end} · 按${monthly ? '月' : '日'}显示`),cards,
       node('p','stat-progress',`全部名单已联系 ${contacted} / ${total} 人`),
       node('h2','','新增趋势'),node('b','chartKey','■ 上游（含待判断）'),node('b','chartKey buyer','■ 下游'),chart,legend,
       node('small','','按本机留存记录的首次命中时间统计。同一人可分别计入上下游，新增人数只计一次。'),
-      node('h2','','来源群 · 按命中人数排名'),ranking,
+      node('h2','','来源群 · 按命中人数排名'),button('群聊价值排行', () => groupRank(periods.querySelector('[aria-pressed=true]').dataset.period), 'model-fetch'),ranking,
       node('small','','展示前 10 个群。每个群内同一人只计一次，含老线索的新命中。'),
       node('h2','','模型用量'),node('p','',usage),node('p','',`复核结果 ${reviews} 条 · 上游 ${result.reviewCounts.up} / 下游 ${result.reviewCounts.down}`));
     chart.scrollLeft = chart.scrollWidth;
@@ -323,4 +324,71 @@ async function showAudit() {
         node('code','',e.resource || '—'),node('time','',stamp(e.time*1000,true))); return row;
     }));
   } catch (e) { box.textContent = e.message; }
+}
+
+function groupRank(initial = '7') {
+  const box = node('section','statistics groupRank'), periods = node('div','stat-periods');
+  const list = node('div','gradeList'), note = node('small','muted'), status = node('div','rankStatus');
+  status.setAttribute('role','status');
+  const guide = node('details'), summary = node('summary','','分级依据与用量口径');
+  guide.append(summary,node('p','','按入库消息计算，同群同账号只算一次。每千条确认目标 ≥5 为 A，≥1 为 B，其余为 C。少于 200 条或处理不足 80% 暂列观察。待判断不计产出。处理进度取有处理记录的方向中较低的一项，未入队和过期不算完成。'),
+    node('p','','输入 Token 按请求时间归给实际发起群，缓存不重复计。历史未归属用量不摊派。手动等级跨周期保存，只调整排行，不会停采或跳过消息。'),note);
+  box.append(periods,guide,status,list); popup('群聊价值排行 / rank.exe',box);
+  let version = 0, saving = false;
+  function draw(data, focusGroup) {
+    note.textContent = `本期未归属输入 ${data.unassigned.toLocaleString()} Token · 本期无新消息的群 ${data.outside.toLocaleString()} Token`;
+    list.replaceChildren();
+    if (!data.groups.length) list.append(node('p','muted','这段时间没有入库消息'));
+    for (const [index,g] of data.groups.entries()) {
+      const card = node('article','gradeCard'), title = node('header'), badge = node('b','gradeBadge',g.grade);
+      badge.dataset.grade = g.grade;
+      title.append(node('small','',String(index+1).padStart(2,'0')),node('strong','',g.name),badge);
+      const rate = (1000*g.targets/g.messages).toFixed(2), progress = Math.floor(g.completed*100/g.messages);
+      const metrics = node('div','gradeMetrics');
+      for (const [key,value] of [['消息',g.messages.toLocaleString()],['确认目标',g.targets],['每千条',rate],['处理进度',progress+'%']]) {
+        const cell = node('span','',key); cell.append(node('b','',String(value))); metrics.append(cell);
+      }
+      const tokens = g.inputs == null ? '无归属记录' : g.inputs.toLocaleString();
+      const percent = n => n == null ? '未记录' : Math.floor(n*100/g.messages)+'%';
+      card.append(title,metrics,node('small','',`上游 ${g.up} · 下游 ${g.down} · 待判断 ${g.pending}`),
+        node('small','',`处理进度　上游 ${percent(g.doneUp)} / 下游 ${percent(g.doneDown)}`),
+        node('small','',`本地过滤　上游 ${g.skippedUp} / 下游 ${g.skippedDown}　·　输入 Token ${tokens}`));
+      const controls = node('div','gradeControls');
+      controls.append(node('small','',g.manual ? `人工评级 · 自动 ${g.auto}` : '自动评级'));
+      if (role === 'admin') for (const grade of ['auto','A','B','C']) {
+        const active = (g.manual || 'auto') === grade;
+        const change = button(grade === 'auto' ? '自动' : grade, async () => {
+          if (active || saving) return;
+          saving = true; status.textContent = '正在保存…';
+          for (const el of box.querySelectorAll('button')) el.disabled = true;
+          try {
+            await api('group-grade',JSON.stringify({group:g.group,grade}));
+            g.manual = grade === 'auto' ? null : grade; g.grade = g.manual || g.auto;
+            const order = ['A','B','C','观察'];
+            data.groups.sort((a,b) => order.indexOf(a.grade)-order.indexOf(b.grade) || b.targets/b.messages-a.targets/a.messages || b.messages-a.messages);
+            draw(data,g.group); status.textContent = `${g.name} · 已保存`;
+          } catch (e) { status.textContent = e.message; }
+          finally { saving = false; for (const el of box.querySelectorAll('button')) el.disabled = false; }
+        },'model-pick');
+        change.setAttribute('aria-label',g.name+' '+(grade === 'auto' ? '恢复自动' : grade+' 级'));
+        change.setAttribute('aria-pressed',String(active)); controls.append(change);
+      }
+      card.append(controls); list.append(card);
+      if (focusGroup && g.group === focusGroup) controls.querySelector('[aria-pressed=true]')?.focus();
+    }
+  }
+  for (const [key,label] of [['7','近 7 天'],['30','近 30 天'],['all','全部']]) {
+    const choice = button(label,async () => {
+      const current = ++version;
+      for (const el of periods.children) el.setAttribute('aria-pressed',String(el === choice));
+      list.replaceChildren(); note.textContent = ''; status.textContent = '正在统计…';
+      try {
+        const data = await api('group-rank/'+key);
+        if (current !== version || !box.isConnected) return;
+        status.textContent = `共 ${data.groups.length} 个群 · 同等级按每千条产出排序`; draw(data);
+      } catch (e) { if (current === version) status.textContent = e.message; }
+    },'period');
+    choice.dataset.period = key; periods.append(choice);
+  }
+  periods.querySelector(`[data-period="${initial}"]`).click();
 }

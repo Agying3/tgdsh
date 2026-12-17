@@ -113,3 +113,21 @@ body[data-role="readonly"] #mark {display:none!important}
     @starting-style {#badge:not([hidden]) {opacity:0;scale:.15}}
   }
 }
+
+.groupRank details {padding:9px 12px;background:var(--wash);border:1px dashed var(--scroll);border-radius:6px;font-size:13px}
+.groupRank summary {cursor:pointer;font-weight:650;color:var(--accent)}
+.groupRank .rankStatus {margin:12px 0;font-size:13px;color:var(--heading);overflow-wrap:anywhere}
+.gradeList {display:grid;gap:14px;grid-template-columns:minmax(0,1fr);padding:0 4px 5px 0}
+.gradeCard {display:grid;gap:7px;padding:12px;border:1px solid var(--edge);border-radius:7px;background:var(--paper);box-shadow:3px 3px var(--hard);overflow-wrap:anywhere}
+.gradeCard header,.gradeControls {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.gradeCard header strong {flex:1;min-width:0;color:var(--heading)}
+.gradeCard header small,.gradeBadge {font:700 13px var(--mono);color:var(--accent)}
+.gradeBadge {padding:4px 9px;background:var(--lilac);border:1px solid var(--edge);border-radius:4px}
+.gradeBadge[data-grade=A] {background:var(--blush);color:var(--pink)}
+.gradeMetrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;background:linear-gradient(105deg,var(--blush),var(--lilac));padding:9px;border-radius:5px}
+.gradeMetrics span {color:var(--heading);font-size:12px}
+.gradeMetrics b {display:block;font:700 16px/1.5 var(--mono)}
+.gradeControls {padding-top:8px;border-top:1px dashed var(--scroll)}
+.gradeControls small {margin-right:auto}
+.gradeControls button {min-width:38px}
+@media(max-width:460px){.gradeControls small{width:100%}.gradeMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}.gradeControls button{flex:1}.groupRank .stat-periods button{padding:4px;flex:1;white-space:nowrap}}

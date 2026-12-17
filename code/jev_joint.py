@@ -8,7 +8,7 @@ from contextlib import closing
 
 import jev_classify
 import observer
-from telegram_store import sanitize_record
+from telegram_store import record_request, sanitize_record, usage_tokens
 
 
 def joint_key(item, model, profile):
@@ -106,9 +106,7 @@ class JointScreen:
                     with db:
                         db.execute('INSERT OR REPLACE INTO jev_cache(cache_key,model,answers_json,usage_json) VALUES(?,?,?,?)',
                                    (key, model, json.dumps(answers), json.dumps(usage)))
-                        db.execute('''INSERT OR IGNORE INTO jev_usage_requests
-                            (cache_key,model,input_tokens,output_tokens,estimated_usd) VALUES(?,?,?,?,0)''',
-                            (key, model, int(usage.get('input_tokens') or 0), int(usage.get('output_tokens') or 0)))
+                        record_request(db, key, peer, 'both', model, *usage_tokens(usage))
                 buyer, supplier = _split(answers)
                 if lane == 'upstream':
                     if supplier is None:

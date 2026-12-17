@@ -260,7 +260,7 @@ function renderPrefilter(s) {
     $('repeatRule').textContent = `同日同账号的相同文案，普通长文至少 ${rules.minLength} 字符，产品明确的独立供求文案至少 12 字符。模型、策略和上下文须一致。无上下文的供求文案可跨群复用。上下游同时开启且范围重合时，同一条无上下文消息可一次取两分，各自复核。`;
     $('priorityRule').querySelector('.watermarks').replaceChildren(
       node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
-    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算：${rules.high} 条开启优先处理，降至 ${rules.low} 条关闭。待初筛达到 5,000 条时，额外跳过正文和已有上下文均无产品或供求信号的闲聊。保留短询价、数字报价和行业词。低于 5,000 条即关闭额外过滤。超过 7 天的待办仍按原规则跳过。`;
+    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算：${rules.high} 条开启优先处理，降至 ${rules.low} 条关闭。优先模式从最近 ${rules.window} 条中挑选业务消息，最多占可用名额的 ${rules.percent}%，其余按排队顺序处理。待初筛达到 ${(rules.pressure ?? 5000).toLocaleString()} 条时，额外跳过正文和已有上下文均无产品或供求信号的闲聊。保留短询价、数字报价和行业词。低于此值关闭额外过滤。超过 7 天的待办仍按原规则跳过。`;
   }
   for (const [lane, id, title] of [['upstream','priorityUp','上游'],['downstream','priorityDown','下游']]) {
     const badge = $(id), mode = rules?.[lane], enabled = s?.reportedMode?.[lane];
@@ -1160,7 +1160,7 @@ $('groupsTab').onclick = () => {
     },'group');
     row.append(node('small','',n + ' 人')); return row;
   });
-  popup('来源群聊 · ' + (state === 'done' ? '已联系' : '未联系'), ...(rows.length ? rows : ['暂无群聊记录']));
+  popup('来源群聊 · ' + (state === 'done' ? '已联系' : '未联系'), button('群聊价值排行', () => groupRank(), 'primary'), ...(rows.length ? rows : ['暂无群聊记录']));
 };
 function stamp(time, full = false) {
   if (!time) return '';
