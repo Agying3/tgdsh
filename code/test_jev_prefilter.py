@@ -34,20 +34,33 @@ class PrefilterTests(unittest.TestCase):
         self.addCleanup(self.up.close)
 
     def test_pressure_rule_keeps_short_and_contextual_buyer_or_supplier_signals(self):
+        def pressure_skip(*args):
+            return pf.skip_reason(*args, pressure=True)
         long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3
-        self.assertGreater(len(long_generic), pf.PRESSURE_MAX_LENGTH)
-        self.assertTrue(pf.pressure_skip(long_generic))
-        self.assertFalse(pf.pressure_skip('多少钱？'))
-        self.assertFalse(pf.pressure_skip('想采购 CCmax 中转，麻烦发价格和并发信息。' * 2))
-        self.assertFalse(pf.pressure_skip(long_generic, ['上面有人问 CCmax 中转的价格']))
-        self.assertFalse(pf.pressure_skip(long_generic, [{'text': '提供 CCmax 中转，现签'}]))
+        self.assertGreater(len(long_generic), 50)
+        self.assertTrue(pressure_skip(long_generic))
+        self.assertFalse(pressure_skip('多少钱？'))
+        self.assertFalse(pressure_skip('想采购 CCmax 中转，麻烦发价格和并发信息。' * 2))
+        self.assertFalse(pressure_skip(long_generic, ['上面有人问 CCmax 中转的价格']))
+        self.assertFalse(pressure_skip(long_generic, [{'text': '提供 CCmax 中转，现签'}]))
         token_interest = 'Looking to buy AI tokens or credits for usage. ' + 'Need stable access for regular work. ' * 3
-        self.assertGreater(len(token_interest), pf.PRESSURE_MAX_LENGTH)
-        self.assertFalse(pf.pressure_skip(token_interest))
+        self.assertGreater(len(token_interest), 50)
+        self.assertFalse(pressure_skip(token_interest))
         obfuscated_offer = '源头 Ai 现\u200b货批\u200b发，提供 Deep\u200bSeek / Kimi 模型资源。' + long_generic
-        self.assertFalse(pf.pressure_skip(obfuscated_offer))
+        self.assertFalse(pressure_skip(obfuscated_offer))
         model_offer = 'DeepSeek V4 and Kimi access are available for testing. ' + long_generic
-        self.assertFalse(pf.pressure_skip(model_offer))
+        self.assertFalse(pressure_skip(model_offer))
+
+    def test_garbage_and_short_trades(self):
+        for text in ('.每日任务', '【鱼篓】 鱼竿：青竹钓竿', '你已闭关修炼', '抱拳表态【守信平分】',
+                     '已处理第2次广告消息，已删除并永久禁言', '全.新.未.拆.封手.机.现.货.供.应'):
+            self.assertIn(pf.skip_reason(text), ('game', 'bot_or_spam'), text)
+        for text in ('收', '出', '？', '0.65', '有吗', '可以接吗', 'dm', '+1', 'Need stable credits',
+                     '水果机现货，还供C C m a x', '修炼完了，有 Claude 现签吗', '我要买中转', '报价多少'):
+            self.assertIsNone(pf.skip_reason(text, pressure=True), text)
+        self.assertIsNone(pf.skip_reason('今晚谁打球'))
+        self.assertEqual(pf.skip_reason('今晚谁打球', pressure=True), 'no_signal')
+        self.assertIsNone(pf.skip_reason('昨天那个', [{'text':'有现签吗'}], pressure=True))
 
     def test_pressure_rule_applies_to_new_unchecked_rows_in_both_lanes(self):
         long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3

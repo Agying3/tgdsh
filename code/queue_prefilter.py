@@ -102,7 +102,7 @@ def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, inclu
                     context = json.loads(row[2] or '[]')
                 except (TypeError, ValueError):
                     context = []
-            drop_row = jev_prefilter.noise(text) or (pressure and jev_prefilter.pressure_skip(text, context))
+            drop_row = jev_prefilter.skip_reason(text, context, pressure=pressure) is not None
             if drop_row and not upstream and include_dead_letter and row[3]:
                 dead_letter_drop.append(rid_value)
             else:

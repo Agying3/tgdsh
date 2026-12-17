@@ -8,9 +8,9 @@ import unicodedata
 HIGH_WATER = 500
 LOW_WATER = 200
 WINDOW = 300
-# Only apply the conservative long-message rule once a lane reaches this backlog.
+# Only skip unrelated discussion under sustained queue pressure.
 PRESSURE_HIGH_WATER = 5000
-PRESSURE_MAX_LENGTH = 50
+POLICY_VERSION = 'ccmax-evidence-v3'
 MIN_REPEAT_LENGTH = 30
 MIN_OFFER_LENGTH = 12
 PRIORITY_PERCENT = 70
@@ -70,7 +70,7 @@ def repeat_key(item, lane, model, day):
             text, group = clean, None
     if group is not None and len(text) < MIN_REPEAT_LENGTH:
         return None
-    payload = ['v2', lane, model, os.getenv('TYPESAFE_CACHE_EPOCH', '1'),
+    payload = [POLICY_VERSION, lane, model, os.getenv('TYPESAFE_CACHE_EPOCH', '1'),
                item.get('target_profile') or os.getenv('JEV_TARGET_PROFILE', 'default'),
                day, group, peer, item.get('sender'), text,
                item.get('context'), item.get('context_before'), item.get('context_after')]
@@ -93,33 +93,6 @@ def priority_mode(db, lane, depth):
 
 
 
-def pressure_skip(text, context=()):
-    """Skip only long, signal-free text during backlog pressure.
-
-    Existing context is included so a long reply is retained when nearby messages
-    carry the actual product or trading signal. This pure check never mutates data.
-    """
-    value = unicodedata.normalize('NFKC', str(text or '')).strip()
-    if len(value) <= PRESSURE_MAX_LENGTH:
-        return False
-    values = [value]
-    if isinstance(context, str):
-        values.append(context)
-    else:
-        try:
-            for item in context:
-                values.append(str(item.get('text') or '') if isinstance(item, dict) else str(item or ''))
-        except TypeError:
-            pass
-    joined = '\n'.join(values)
-    # Obfuscated group spam may insert zero-width/variation characters inside signal words.
-    signal_text = ''.join(ch for ch in unicodedata.normalize('NFKC', joined)
-                          if unicodedata.category(ch) != 'Cf'
-                          and not 0xFE00 <= ord(ch) <= 0xFE0F
-                          and not 0xE0100 <= ord(ch) <= 0xE01EF)
-    return not (_PRODUCT.search(signal_text) or _TRADE.search(signal_text) or _SIGNAL.search(signal_text))
-
-
 def prioritize(oldest, recent, limit, text):
     """Give recent signals at most 70% of available slots. Always advance FIFO."""
     quota = limit * PRIORITY_PERCENT // 100
@@ -135,3 +108,39 @@ def prioritize(oldest, recent, limit, text):
         return row['group_peer'], row['message_id'], row['sender_peer']
     picked = {key(row) for row in fast}
     return (fast + [row for row in oldest if key(row) not in picked])[:limit]
+
+# @ADR-0006 Keep short trade replies and disguised product names out of the noise rules.
+_GAME = re.compile(r'侍妾|闭关|修炼|法宝|元婴|秘匣|心劫|天机|道务|梦寻图|斗法|出海猎妖|元神|双修|天渊|灵力|灵石|灵界|修为|神魂|主魂|宗门|渡劫|道友|道侣|炼丹|灵兽|飞升|功法|洞府|天道感应|天阶|慕兰|香火|仙盟|分宝|远航归来|灵气|炼虚|仙界|灵宠|道法|妖兽|神识|修仙|灵根|仙途|境界突破|储物袋|秘境|道心|仙石|'
+    r'【(?:鱼篓|正魔大战|天道股市|玄骨遗府|万宝楼|猎妖船|辨报·|暴风山|阴冥 第)|抱拳表态【守信平分】|'
+    r'本群还有.{1,10}进行中或等待播报|已记下\(\d+/\d+ 位表态\)|入议,现有 \d+ 位长老|今日已经问安过了|'
+    r'已加入落云秘圃队伍|今日助人好礼已达上限|空间裂缝尚未稳定|显灵成功!|已提交第\d+轮【?(?:护|镇|侦|破)|【七派密议】|【炼神】|你投了【(?:外海|近海|暗礁)】|\.一键收取精华')
+_GAME_CMD = re.compile(r'[.。](?:探寻裂缝|同往|正魔大战|入道|玄骨行动|航向|每日任务|小世界|帮一把|领日课|准|开密议|岛况|日课|搜集军报|鱼篓|入议|边境军功|领残钥|登船|签到|查看背包|背包|钓鱼|出海|收菜|排行榜|我的排名|开桌|加入)(?:\s.*)?')
+_BOT = re.compile(r'(?:已处理第\d+次广告消息,已删除并永久禁言|本群本轮发起次数已满.{0,60}重置后再来[!。]?|/?(?:签到成功|签到失败)[!。]?|/(?:start|help|checkin|rank|sign|签到)(?:@\w+)?)',re.I)
+_PHONE = re.compile(r'(?:水果机|水果機|苹果机|苹果手机|苹果1[5-9]|iphone1[5-9]|未拆封手机).{0,40}(?:代理|折起|现货|全新|货源|利润|利潤|一台|担保|擔保|供应|拿货|看我|简介)',re.I)
+_PROSPECT = re.compile(r'cc|claud|max|api|key|官k|中转|转发站|号池|注入|签名|现签|并发|rpm|倍率|跑付|跑量|上游|下游|供货|对接|收量|自营|模型|渠道|token|额度|源头|批发|直供|分组|缓存|降智|opus|sonnet|kiro|gemini|gpt|aws|oai|azure|gcp|deepseek|kimi|glm|qwen|codex|实付|邀请码|轉發|中轉|簽名|克劳德|клод|\b(?:dm|pm|buy|sell|need|offer|looking for|price|credits?|quota|relay|resell)\b',re.I)
+_DEAL = re.compile(r'求|买|卖|收|出[售租]|能接|接吗|接不接|能开|有没|给个|急需|想要|能试|来点|^(?:\?+|\+\d+)$|采购|找|谁有|有没有|有货|有量|要个|多少钱|怎么[卖收]|价格|报价|询价|试用|便宜|合作|拿货|包月|日结|计费|加我|私聊|联系我|有无|还[有能]|\d\s*(?:元|刀|折|块|[uU]\b)|[$¥￥]|^[+＋]?\d+(?:[.,]\d+)?[?？!。]?$|^(?:可以|能|能接吗|私我|出|私|来|要|有|还有吗|有吗|滴滴|蹲|同问|带我|看看|怎么弄|发我|多少|求个|什么价|能试吗|能用吗|稳吗|有的私)[?？!。]*$')
+
+
+def skip_reason(text, context=(), *, pressure=False):
+    """Return a local exclusion reason, never an inferred JEV score."""
+    if noise(text):
+        return 'noise'
+    value = unicodedata.normalize('NFKC', str(text or '')).strip()
+    if isinstance(context, (str, dict)):
+        context = [context]
+    nearby = [str(c.get('text') or '') if isinstance(c, dict) else str(c or '') for c in context or ()]
+    joined = unicodedata.normalize('NFKC', '\n'.join([value, *nearby]))
+    compact = re.sub(r'[\W_\ufe00-\ufe0f]+', '', joined)
+    if (_PROSPECT.search(compact) or _PROSPECT.search(joined) or _PRODUCT.search(compact)
+            or _PRODUCT.search(joined)):
+        return None
+    if _GAME_CMD.fullmatch(value) or (_GAME.search(value) and (value.startswith(('.', '。', '/'))
+            or re.search(r'【|】|你|今日|本群|位表态|长老|获得|成功|失败|已|正在|等级|剩余|[×!]', value))):
+        if not re.search(r'求购|采购|收量|报价|供货|怎么卖|多少钱|买入|出售|长期收|大量收', joined):
+            return 'game'
+    if _BOT.fullmatch(value) or _PHONE.search(re.sub(r'[\W_]+', '', value)):
+        return 'bot_or_spam'
+    if pressure and not (_DEAL.search(value) or _DEAL.search(joined) or _SIGNAL.search(joined)
+                         or _SIGNAL.search(compact) or _TRADE.search(compact)):
+        return 'no_signal'
+    return None

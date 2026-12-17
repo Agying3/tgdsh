@@ -95,7 +95,7 @@
     <section id="prefilter" class="policyCard" aria-label="JEV 前置筛选" hidden>
       <h3>JEV 前置筛选</h3>
       <ol>
-        <li><div class="ruleLabel"><i data-sprite="bin"></i><strong>过滤无效消息</strong><small>常开</small></div><p>先扫完整个待筛队列，跳过纯表情、简单寒暄和明确无关的推广，保留原文作上下文。</p><p class="ruleHint">「收」「出」「有吗」仍送审</p></li>
+        <li><div class="ruleLabel"><i data-sprite="bin"></i><strong>过滤无效消息</strong><small>常开</small></div><p>跳过纯表情、寒暄、游戏指令与回执、签到和禁言播报、明确的手机推广及博彩广告。保留原文作上下文。</p><p class="ruleHint">「收」「出」「有吗」仍送审</p></li>
         <li><div class="ruleLabel"><i data-sprite="copy"></i><strong>识别重复内容</strong><small>常开</small></div><p id="repeatRule"></p><p class="ruleHint">改价或联系方式被遮挡时重新筛选</p></li>
         <li><div class="ruleLabel"><i data-sprite="bolt"></i><strong>积压时优先处理</strong><small>自动</small></div><div id="priorityRule"><p class="watermarks"></p><p class="queueRule"></p></div>
           <div class="priorityLanes"><span id="priorityUp"></span><span id="priorityDown"></span></div>

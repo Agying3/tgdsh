@@ -715,12 +715,14 @@ class Panel:
                         'threshold': threshold, 'contextMessages': 20,
                         'include': ['原文同时出现 CCmax/Claude/兼容 Claude API 产品信号', '同时出现中转、号池、供货、现签、转售或代理等服务信号', '明确供货关系或关系不清但证据足够'],
                         'exclude': ['仅 AWS/AWSB、AZ、GPT/Gemini、普通官 Key、成品账号或泛称 API', '缺少可核对原话证据', '疑似代发账号（管理员可核查恢复）'],
+                        'rubric': runtime.jev_classify.SUPPLIER_RUBRIC,
                         'review': f'JEV upstream_intent_score > {threshold} 后由模型复核，明确供货须有候选原话佐证。'
                     },
                     'downstream': {
                         'threshold': threshold, 'contextMessages': min(20, context_messages),
                         'include': ['采购 CCmax/兼容 Claude API 的明确或隐含意向', '保留可核对原话和群上下文'],
                         'exclude': ['卖家广告、无关模型或明确不接受中转'],
+                        'rubric': runtime.jev_classify.BUYER_RUBRIC,
                         'review': f'JEV purchase_intent_score > {threshold} 后由模型复核。'
                     },
                     'relay': '综合长文案、对接方、渠道和昵称变体；证据不足标为疑似代发并从正常上游名单隐藏',

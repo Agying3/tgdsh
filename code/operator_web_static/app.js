@@ -260,7 +260,7 @@ function renderPrefilter(s) {
     $('repeatRule').textContent = `同日同账号的相同文案，普通长文至少 ${rules.minLength} 字符，产品明确的独立供求文案至少 12 字符。模型、策略和上下文须一致。无上下文的供求文案可跨群复用。上下游同时开启且范围重合时，同一条无上下文消息可一次取两分，各自复核。`;
     $('priorityRule').querySelector('.watermarks').replaceChildren(
       node('b','',`≥ ${rules.high} 条开启`), node('b','',`≤ ${rules.low} 条关闭`));
-    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算：${rules.high} 条开启优先处理，降至 ${rules.low} 条关闭。当前待处理积压达到 5,000 条时启用保守保护，低于 5,000 条时关闭；只作用于尚未本地预筛的消息。优先保留短消息及正文/上下文含产品或供求信号的消息；超过 50 字且正文与上下文均无相关信号的消息会跳过 JEV，原文仍保留。超过 7 天的待办仍按原规则跳过。`;
+    $('priorityRule').querySelector('.queueRule').textContent = `上下游独立计算：${rules.high} 条开启优先处理，降至 ${rules.low} 条关闭。待初筛达到 5,000 条时，额外跳过正文和已有上下文均无产品或供求信号的闲聊。保留短询价、数字报价和行业词。低于 5,000 条即关闭额外过滤。超过 7 天的待办仍按原规则跳过。`;
   }
   for (const [lane, id, title] of [['upstream','priorityUp','上游'],['downstream','priorityDown','下游']]) {
     const badge = $(id), mode = rules?.[lane], enabled = s?.reportedMode?.[lane];
@@ -292,6 +292,11 @@ function renderPolicy(p) {
     heading.append(node('span',enabled ? 'on' : '',enabled ? '已启用' : '已关闭'));
     card.append(heading);
     card.append(node('p','policyMeta',`JEV 分数 > ${Number((Number(item.threshold) * 100).toFixed(6))}% · 前后各最多 ${item.contextMessages} 条`));
+    if (item.rubric?.length) {
+      const bands = node('ul');
+      bands.append(...item.rubric.map(text => node('li','',text)));
+      card.append(node('strong','','JEV 评分档位'), bands);
+    }
     card.append(node('strong','', '纳入'));
     const include = node('ul');
     include.replaceChildren(...(item.include || []).map(x => node('li','',x)));

@@ -148,7 +148,7 @@ def cache_key(item, model_name):
     shared = jev_prefilter.repeat_key(item, 'downstream', model_name, item.get('screen_day'))
     if shared:
         return shared
-    payload = json.dumps({"model": model_name, "target_profile": str(item.get("target_profile") or os.environ.get("JEV_TARGET_PROFILE", "default")), "cache_epoch": os.environ.get("TYPESAFE_CACHE_EPOCH", "1"), "group_peer": str(item.get("group_peer") or ""), "message_id": str(item.get("message_id") or ""), "sender_peer": str(item.get("sender_peer") or ""), "sender": redact_public_text(item.get("sender")), "text": redact_public_text(item.get("text")), "context": [redact_public_text(x) for x in item.get("context") or []]}, ensure_ascii=False, sort_keys=True)
+    payload = json.dumps({"policy": jev_prefilter.POLICY_VERSION, "model": model_name, "target_profile": str(item.get("target_profile") or os.environ.get("JEV_TARGET_PROFILE", "default")), "cache_epoch": os.environ.get("TYPESAFE_CACHE_EPOCH", "1"), "group_peer": str(item.get("group_peer") or ""), "message_id": str(item.get("message_id") or ""), "sender_peer": str(item.get("sender_peer") or ""), "sender": redact_public_text(item.get("sender")), "text": redact_public_text(item.get("text")), "context": [redact_public_text(x) for x in item.get("context") or []]}, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

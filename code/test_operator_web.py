@@ -190,7 +190,7 @@ class PanelTests(unittest.TestCase):
                     'model_review_model': 'review-current', 'model_review_api_key': 'must-not-leak'}
         with patch.object(web.runtime, 'load_runtime_settings', return_value=settings):
             payload = self.request('runtime/policy')
-        self.assertEqual(payload['version'], 'ccmax-evidence-v2')
+        self.assertEqual(payload['version'], 'ccmax-evidence-v3')
         self.assertIn('CCmax', ' '.join(payload['upstream']['include']))
         self.assertEqual(payload['upstream']['threshold'], 0.63)
         self.assertEqual(payload['downstream']['contextMessages'], 12)
