@@ -544,6 +544,11 @@ class PanelTests(unittest.TestCase):
 
     def test_status_lifecycle_and_data_minimization(self):
         self.login()
+        # This lifecycle test isolates status-file projection. Live database counts
+        # are covered by the operator-monitor regression tests.
+        live = patch.object(web.operator_monitor, '_live_queue_snapshot', return_value=None)
+        live.start()
+        self.addCleanup(live.stop)
         cfg = self.data.config
         self.assertEqual(self.request('status')['state'], 'offline')
         lock = web.runtime.InstanceLock(cfg.lock)

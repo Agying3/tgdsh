@@ -510,7 +510,8 @@ function renderMonitor(s) {
   $('checked').textContent = '检查于 ' + formatTime(s.checked).split(' ').pop();
   $('activity').textContent = reason || (s.phase + (s.upstreamBusy ? ' · 上游正在检查队列' : ''));
   $('heartbeat').textContent = '最近心跳　' + formatTime(s.heartbeat);
-  renderPipeline(s,historical ? '上次运行记录 · 名单按当前统计' : '队列快照 · 名单按当前统计');
+  const queueLabel = s.queueSource === 'database' ? '当前数据库队列' : '运行状态快照';
+  renderPipeline(s,`${queueLabel} · 名单按当前统计`);
   // 只认真实状态转换。轮询刷新或刚打开已经在运行的控制台不重播开机动画。
   const active = s.running && ['healthy','degraded'].includes(s.state);
   if (!active) $('monitor').classList.remove('powerOn');

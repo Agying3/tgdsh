@@ -4,8 +4,14 @@ import time
 import sqlite3
 from contextlib import closing
 
+import gotd_collector
 import jev_prefilter
+import queue_prefilter
 import web_runtime as runtime
+
+
+_QUEUE_CACHE = {}
+_QUEUE_CACHE_SECONDS = 10
 
 
 PHASES = {
@@ -48,6 +54,99 @@ def lane_queue(source):
         'eta_minutes', 'seconds', 'exhausted', 'replayed')}
 
 
+def _configured_groups(config, lane):
+    path = config.data / 'analysis-pipelines.json'
+    try:
+        settings = json.loads(path.read_text(encoding='utf8'))
+    except FileNotFoundError:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError('invalid pipeline group settings')
+    values = settings.get(lane)
+    if values is None and lane == 'upstream' and config.groups.is_file():
+        return {str(group.peer).lstrip('@').casefold()
+                for group in gotd_collector.load_groups(config.groups)}
+    if values is None:
+        return None
+    if not isinstance(values, list) or any(not isinstance(value, (str, int)) for value in values):
+        raise ValueError('invalid pipeline group list')
+    return {str(value).lstrip('@').casefold() for value in values}
+
+
+def _live_queue_snapshot(config):
+    """Read exact queue counts from SQLite without touching queue state or calling providers."""
+    cache_key = str(config.database.resolve())
+    now = time.monotonic()
+    cached = _QUEUE_CACHE.get(cache_key)
+    if cached and now - cached[0] < _QUEUE_CACHE_SECONDS:
+        return cached[1]
+    if not config.database.is_file():
+        return None
+    try:
+        down_groups = _configured_groups(config, 'downstream')
+        up_groups = _configured_groups(config, 'upstream')
+        down_scope, down_params = queue_prefilter.downstream_scope(down_groups)
+        if up_groups is None:
+            up_scope, up_params = '', ()
+        elif not up_groups:
+            up_scope, up_params = ' AND 0', ()
+        else:
+            values = sorted(up_groups)
+            marks = ','.join('?' for _ in values)
+            up_scope = (f" AND (lower(ltrim(q.group_peer,'@')) IN ({marks}) OR "
+                        f"lower(ltrim(g.handle,'@')) IN ({marks}))")
+            up_params = tuple(values + values)
+        uri = config.database.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
+            db.execute('PRAGMA query_only=ON')
+            down = db.execute("""SELECT
+                count(*) FILTER (WHERE dead_letter=0),
+                count(*) FILTER (WHERE retry_count>0 AND dead_letter=0),
+                count(*) FILTER (WHERE dead_letter=1),
+                max((julianday('now')-julianday(collected_at))*86400.0) FILTER (WHERE dead_letter=0),
+                count(*) FILTER (WHERE dead_letter=0 AND local_screen=0),
+                count(*) FILTER (WHERE dead_letter=0 AND local_screen=1)
+                FROM messages WHERE processed=0""" + down_scope, down_params).fetchone()
+            skipped, reused = db.execute("""SELECT
+                count(*) FILTER (WHERE local_screen=2),
+                count(*) FILTER (WHERE local_screen=3)
+                FROM messages WHERE local_screen IN (2,3)""" + down_scope, down_params).fetchone()
+            table_names = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('review_queue','prefilter_replay')")}
+            review_pending = None
+            if 'review_queue' in table_names:
+                review_scope, review_params = queue_prefilter.downstream_scope(down_groups)
+                review_pending = db.execute(
+                    "SELECT count(*) FROM review_queue WHERE status IN ('pending','running')" + review_scope,
+                    review_params).fetchone()[0]
+            replayed = (db.execute('SELECT count(*) FROM prefilter_replay WHERE replayed=1' + down_scope,
+                                   down_params).fetchone()[0] if 'prefilter_replay' in table_names else 0)
+            up = db.execute("""SELECT
+                count(*) FILTER (WHERE q.status='pending'),
+                count(*) FILTER (WHERE q.status='pending' AND q.last_error<>''),
+                count(*) FILTER (WHERE q.status='pending' AND q.score IS NULL AND q.local_screen=0),
+                count(*) FILTER (WHERE q.status='pending' AND q.score IS NULL AND q.local_screen=1),
+                count(*) FILTER (WHERE q.status='pending' AND q.score IS NOT NULL),
+                count(*) FILTER (WHERE q.local_screen=2),
+                count(*) FILTER (WHERE q.local_screen=3),
+                count(*) FILTER (WHERE q.last_error='expired_7d')
+                FROM upstream_review_queue q LEFT JOIN groups g USING(group_peer) WHERE 1""" + up_scope,
+                up_params).fetchone()
+        result = {
+            'downstream': {'pending': down[0], 'retrying': down[1], 'exhausted': down[2],
+                           'oldest_seconds': down[3], 'local_pending': down[4], 'ready': down[5],
+                           'local_skipped': skipped, 'jev_reused': reused, 'replayed': replayed,
+                           'review_pending': review_pending},
+            'upstream': {'pending': up[0], 'failed': up[1], 'local_pending': up[2], 'ready': up[3],
+                         'review_pending': up[4], 'local_skipped': up[5], 'jev_reused': up[6],
+                         'exhausted': up[7]},
+        }
+        _QUEUE_CACHE[cache_key] = (now, result)
+        return result
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        return None
+
+
 def snapshot(config):
     # @ADR-0007 停机后仍有状态文件。锁判断进程是否在，心跳只判断记录是否新鲜。
     lock = runtime.InstanceLock(config.lock)
@@ -69,6 +168,13 @@ def snapshot(config):
     up, lanes = mapping(s.get('upstream')), mapping(s.get('analysis_pipelines'))
     scan, review = mapping(s.get('scan')), mapping(s.get('review'))
     backlog, recovery = mapping(s.get('jev_backlog')), mapping(s.get('recovery'))
+    live_queues = _live_queue_snapshot(config)
+    if live_queues is not None:
+        down_live, up_live = live_queues['downstream'], live_queues['upstream']
+        backlog = {**down_live, 'stalled': bool(running and (down_live.get('oldest_seconds') or 0) >
+                                                  2 * config.interval)}
+        up = {**up_live, 'reviewed_24h': mapping(s.get('upstream')).get('reviewed_24h')}
+        review = {**mapping(s.get('review')), 'queue': {'pending': down_live.get('review_pending')}}
     watch = mapping(s.get('watch_groups'))
     failed = sum(bool(mapping(g).get('failed')) or mapping(g).get('status') in
                  ('disconnected', 'unavailable', 'event_rejected') for g in watch.values())
@@ -116,6 +222,30 @@ def snapshot(config):
     else:
         state = 'starting'
     phase = PHASES.get(str(s.get('phase')), '等待运行记录更新')
+    if live_queues is not None:
+        down_live, up_live = live_queues['downstream'], live_queues['upstream']
+        down_live.update(eta_minutes=(number(backlog.get('eta_minutes')) if running and beat and
+                                      now - beat <= runtime.HEALTH_STALE_SECONDS else None),
+                         seconds=(number(backlog.get('seconds')) if running and beat and
+                                  now - beat <= runtime.HEALTH_STALE_SECONDS else None))
+        up_live.update(eta_minutes=(number(up.get('eta_minutes')) if running and beat and
+                                    now - beat <= runtime.HEALTH_STALE_SECONDS else None),
+                       seconds=(number(up.get('seconds')) if running and beat and
+                                now - beat <= runtime.HEALTH_STALE_SECONDS else None))
+        queues = dict(upstream=lane_queue(up_live), downstream=lane_queue(down_live))
+        jev_pending = down_live['ready']
+        review_pending = number(down_live['review_pending'])
+        up_pending, up_failed = number(up_live['pending']), number(up_live['failed'])
+        queue_source = 'database'
+    else:
+        # Once stopped, a checkpoint can be arbitrarily old; never label it as current backlog.
+        if not running:
+            backlog, up, review = {}, {}, {}
+        queues = dict(upstream=lane_queue(up), downstream=lane_queue(backlog))
+        jev_pending = number(backlog.get('ready', backlog.get('pending')))
+        review_pending = number(mapping(review.get('queue')).get('pending'))
+        up_pending, up_failed = number(up.get('pending')), number(up.get('failed'))
+        queue_source = 'checkpoint'
     return dict(state=state, running=running, checked=int(now), heartbeat=beat, started=timestamp('started_at'),
                 prefilter=dict(high=jev_prefilter.HIGH_WATER, low=jev_prefilter.LOW_WATER,
                                window=jev_prefilter.WINDOW, percent=jev_prefilter.PRIORITY_PERCENT,
@@ -134,8 +264,8 @@ def snapshot(config):
                 failedGroups=failed if watch else None, stored=number(recovery.get('stored')),
                 operator=flag(s.get('operator_enabled')), chatPending=number(mapping(s.get('operator_chat')).get('pending')),
                 upstream=flag(lanes.get('upstream')), downstream=flag(lanes.get('downstream')),
-                upstreamBusy=flag(s.get('upstream_busy')), upPending=number(up.get('pending')),
-                upFailed=number(up.get('failed')), upReviewed=number(up.get('reviewed_24h')),
-                queues=dict(upstream=lane_queue(up), downstream=lane_queue(backlog)),
-                jevPending=number(backlog.get('ready', backlog.get('pending'))), reviewPending=number(mapping(review.get('queue')).get('pending')),
+                upstreamBusy=flag(s.get('upstream_busy')), upPending=up_pending,
+                upFailed=up_failed, upReviewed=number(up.get('reviewed_24h')),
+                queueSource=queue_source, queues=queues,
+                jevPending=jev_pending, reviewPending=review_pending,
                 batch=number(scan.get('batch_size')), leads=number(scan.get('leads_queued')))

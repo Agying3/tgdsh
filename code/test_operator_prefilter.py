@@ -1,7 +1,10 @@
 """Exercise the operator policy with a temporary checkpoint and an offline browser."""
+import json
 import os
+import sqlite3
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -39,6 +42,64 @@ class PrefilterPanelTests(unittest.TestCase):
         self.assertNotIn('secret',view['queues']['downstream'])
         self.assertEqual(view['queues']['upstream']['review_pending'],320)
         self.assertIsNone(view['queues']['upstream']['jev_reused'])
+
+
+    def test_stopped_dashboard_reads_current_queues_instead_of_old_checkpoint(self):
+        self.config.data.mkdir(parents=True, exist_ok=True)
+        (self.config.data / 'analysis-pipelines.json').write_text(
+            json.dumps({'downstream':['group-a'], 'upstream':['group-a']}), encoding='utf8')
+        with closing(sqlite3.connect(self.config.database)) as db:
+            db.executescript("""
+                CREATE TABLE groups(group_peer TEXT PRIMARY KEY, handle TEXT);
+                INSERT INTO groups VALUES('group-a','group-a'),('group-b','group-b');
+                CREATE TABLE messages(group_peer TEXT, processed INTEGER, dead_letter INTEGER,
+                    retry_count INTEGER, local_screen INTEGER, collected_at TEXT);
+                INSERT INTO messages VALUES
+                    ('group-a',0,0,0,1,CURRENT_TIMESTAMP),('group-a',0,0,0,1,CURRENT_TIMESTAMP),
+                    ('group-a',0,0,0,0,CURRENT_TIMESTAMP),('group-a',1,0,0,2,CURRENT_TIMESTAMP),
+                    ('group-b',0,0,0,1,CURRENT_TIMESTAMP);
+                CREATE TABLE review_queue(group_peer TEXT, status TEXT);
+                INSERT INTO review_queue VALUES('group-a','pending'),('group-a','running'),('group-b','pending');
+                CREATE TABLE prefilter_replay(group_peer TEXT, replayed INTEGER);
+                INSERT INTO prefilter_replay VALUES('group-a',1),('group-b',1);
+                CREATE TABLE upstream_review_queue(group_peer TEXT, status TEXT, score REAL,
+                    last_error TEXT, local_screen INTEGER);
+                INSERT INTO upstream_review_queue VALUES
+                    ('group-a','pending',NULL,'',0),('group-a','pending',NULL,'',1),
+                    ('group-a','pending',NULL,'',1),('group-a','pending',0.8,'failed',3),
+                    ('group-b','pending',NULL,'',1);
+            """)
+        stale = {'pending':37959,'ready':37958,'local_pending':1,'local_skipped':548,
+                 'jev_reused':11694,'replayed':7804}
+        self.status(jev_backlog=stale, upstream={'pending':16124,'ready':9135,
+            'local_pending':0,'review_pending':6989,'failed':16124},
+            review={'queue':{'pending':711}})
+        monitor._QUEUE_CACHE.clear()
+        with patch.object(monitor.runtime, 'InstanceLock') as lock:
+            lock.return_value.acquire.return_value = True
+            view = monitor.snapshot(self.config)
+        self.assertFalse(view['running'])
+        self.assertEqual(view['queueSource'], 'database')
+        self.assertEqual(view['jevPending'], 2)
+        self.assertEqual(view['reviewPending'], 2)
+        self.assertEqual(view['queues']['downstream']['local_pending'], 1)
+        self.assertEqual(view['queues']['downstream']['ready'], 2)
+        self.assertEqual(view['queues']['downstream']['replayed'], 1)
+        self.assertEqual(view['upPending'], 4)
+        self.assertEqual(view['upFailed'], 1)
+        self.assertEqual(view['queues']['upstream']['ready'], 2)
+
+    def test_stopped_dashboard_hides_unreadable_checkpoint_counts(self):
+        stale = {'pending':37959,'ready':37958,'local_pending':1}
+        self.status(jev_backlog=stale, upstream={'pending':16124,'ready':9135})
+        monitor._QUEUE_CACHE.clear()
+        with patch.object(monitor.runtime, 'InstanceLock') as lock:
+            lock.return_value.acquire.return_value = True
+            view = monitor.snapshot(self.config)
+        self.assertEqual(view['queueSource'], 'checkpoint')
+        self.assertIsNone(view['jevPending'])
+        self.assertIsNone(view['upPending'])
+        self.assertIsNone(view['queues']['downstream']['ready'])
 
     @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
     def test_priority_visible_and_cleared_on_disconnect(self):
