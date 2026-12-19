@@ -168,22 +168,63 @@ $('smart').onclick = () => {
 $('statsTab').onclick = () => {
   const box = node('section','statistics'), periods = node('div','stat-periods'), content = node('div','stat-content');
   box.append(periods,content); popup('数据统计 / stats.exe',box);
-  let version = 0;
+  let version = 0, retryTimer = null, activeSuffix = '', renderedSuffix = null;
+  const cacheMessage = meta => {
+    if (!meta) return null;
+    if (!meta.ready) return node('p','stat-cache pending','正在后台计算，页面会自动更新…');
+    if (meta.refreshFailed) return node('p','stat-cache failed','刷新失败，暂用旧数据；稍后自动重试。');
+    if (meta.stale || meta.refreshing) return node('p','stat-cache stale','数据正在后台刷新，当前先显示最近完整快照。');
+    return null;
+  };
+  const schedule = meta => {
+    clearTimeout(retryTimer);
+    if (!meta || !box.isConnected || !$('dialog').open || document.hidden || !meta.retryAfterMs) return;
+    retryTimer = setTimeout(() => load(activeSuffix), Math.max(500, meta.retryAfterMs));
+  };
+  const onRevision = () => { if (box.isConnected && $('dialog').open) load(activeSuffix); };
+  const onVisibility = () => { if (!document.hidden && box.isConnected && $('dialog').open) load(activeSuffix); };
+  window.addEventListener('tgdsh:revision', onRevision);
+  window.addEventListener('visibilitychange', onVisibility);
+  $('dialog').addEventListener('close', () => {
+    clearTimeout(retryTimer);
+    window.removeEventListener('tgdsh:revision', onRevision);
+    window.removeEventListener('visibilitychange', onVisibility);
+  }, {once:true});
   for (const [label, suffix] of [['近 7 天',''],['近 30 天','/30'],['全部','/all']]) {
-    const choice = button(label,async () => {
-      const current = ++version;
-      for (const b of periods.children) b.setAttribute('aria-pressed',b === choice);
-      content.textContent = '正在汇总…';
-      try {
-        const result = await api('statistics'+suffix);
-        if (current === version && box.isConnected) render(result);
-      } catch (e) { if (current === version) content.textContent = e.message; }
-    },'period');
-    choice.dataset.period = suffix.slice(1) || '7';
-    periods.append(choice);
+    const choice = button(label, () => load(suffix), 'period');
+    choice.dataset.period = suffix.slice(1) || '7'; periods.append(choice);
   }
-  periods.firstChild.click();
+  async function load(suffix = activeSuffix) {
+    activeSuffix = suffix; const current = ++version;
+    const selected = [...periods.children].find(el => el.dataset.period === (suffix.slice(1) || '7'));
+    for (const b of periods.children) b.setAttribute('aria-pressed',String(b === selected));
+    if (renderedSuffix === suffix) showCacheNotice('正在更新统计…','stale');
+    else content.replaceChildren(node('p','stat-loading','正在读取统计…'));
+    try {
+      const result = await api('statistics'+suffix);
+      if (current !== version || !box.isConnected || !$('dialog').open) return;
+      if (!result._cache?.ready) {
+        showCacheNotice('正在后台计算，页面会自动更新…','pending');
+        schedule(result._cache); return;
+      }
+      render(result); schedule(result._cache);
+    } catch (e) {
+      if (current === version && box.isConnected) {
+        if (renderedSuffix === suffix) showCacheNotice(e.message,'failed');
+        else content.replaceChildren(node('p','',e.message),button('重新读取',()=>load(activeSuffix)));
+        schedule({retryAfterMs:5000});
+      }
+    }
+  }
+  function showCacheNotice(message, state) {
+    const notice = node('p','stat-cache '+state,message);
+    const current = content.querySelector('.stat-cache');
+    if (current) current.replaceWith(notice);
+    else if (renderedSuffix === activeSuffix && content.childElementCount) content.prepend(notice);
+    else content.replaceChildren(notice);
+  }
   function render(result) {
+    renderedSuffix = activeSuffix;
     const {days,groups,jev,reviews,total,contacted,newPeople,newContacted,newWithUsername,monthly} = result;
     const cards = node('div','totals'), chart = node('div','trend'), legend = node('p','legend');
     const sum = key => days.reduce((n,d) => n+d[key],0);
@@ -193,20 +234,18 @@ $('statsTab').onclick = () => {
       const card = node('div','',label); card.append(node('strong','',value.toLocaleString())); cards.append(card);
     }
     const peak = Math.max(1,...days.flatMap(d => [d.up,d.down]));
-    function inspect(d) {legend.textContent = d.day+'　入库 '+d.messages+' 条　上游 +'+d.up+'　下游 +'+d.down;}
+    function inspect(d) { legend.textContent = d.day+'　入库 '+d.messages+' 条　上游 +'+d.up+'　下游 +'+d.down; }
     for (const d of days) {
       const cell = button('',() => inspect(d),'trendDay'); cell.onfocus = cell.onmouseenter = () => inspect(d);
       cell.setAttribute('aria-label',d.day+' 上游新增 '+d.up+' 下游新增 '+d.down);
-      const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-      svg.setAttribute('viewBox','0 0 48 78');
+      const svg = document.createElementNS('http://www.w3.org/2000/svg','svg'); svg.setAttribute('viewBox','0 0 48 78');
       for (const [key,x] of [['up',6],['down',26]]) {
         const rect = document.createElementNS(svg.namespaceURI,'rect'), h = 75*d[key]/peak;
-        for (const [k,v] of Object.entries({x,y:76-h,width:16,height:h,rx:2,class:key})) rect.setAttribute(k,v);
-        svg.append(rect);
+        for (const [k,v] of Object.entries({x,y:76-h,width:16,height:h,rx:2,class:key})) rect.setAttribute(k,v); svg.append(rect);
       }
       cell.append(svg,node('small','',(monthly ? d.day.slice(2) : d.day.slice(5)).replace('-','/'))); chart.append(cell);
     }
-    inspect(days.at(-1));
+    if (days.length) inspect(days.at(-1));
     const ranking = node('div','ranking');
     for (const [i,g] of groups.entries()) {
       const line = node('p',''), label = node('span','',g.name);
@@ -215,15 +254,16 @@ $('statsTab').onclick = () => {
     }
     if (!groups.length) ranking.textContent = '这段时间还没有群线索';
     const usage = jev ? `JEV ${jev.requests} 次 · 输入 ${jev.inputs} / 输出 ${jev.outputs} tokens · ${jev.missingCost ? '部分历史费用未记录' : '估算 $'+jev.usd.toFixed(5)}` : 'JEV 暂无用量记录';
-    content.replaceChildren(node('small','muted',`${result.start} 至 ${result.end} · 按${monthly ? '月' : '日'}显示`),cards,
-      node('p','stat-progress',`全部名单已联系 ${contacted} / ${total} 人`),
-      node('h2','','新增趋势'),node('b','chartKey','■ 上游（含待判断）'),node('b','chartKey buyer','■ 下游'),chart,legend,
-      node('small','','按本机留存记录的首次命中时间统计。同一人可分别计入上下游，新增人数只计一次。'),
-      node('h2','','来源群 · 按命中人数排名'),button('群聊价值排行', () => groupRank(periods.querySelector('[aria-pressed=true]').dataset.period), 'model-fetch'),ranking,
-      node('small','','展示前 10 个群。每个群内同一人只计一次，含老线索的新命中。'),
-      node('h2','','模型用量'),node('p','',usage),node('p','',`复核结果 ${reviews} 条 · 上游 ${result.reviewCounts.up} / 下游 ${result.reviewCounts.down}`));
+    const notice = cacheMessage(result._cache);
+    content.replaceChildren(...(notice ? [notice] : []),node('small','muted',`${result.start} 至 ${result.end} · 按${monthly ? '月' : '日'}显示`),cards,
+      node('p','stat-progress',`全部名单已联系 ${contacted} / ${total} 人`),node('h2','','新增趋势'),node('b','chartKey','■ 上游（含待判断）'),node('b','chartKey buyer','■ 下游'),chart,legend,
+      node('small','','按本机留存记录的首次命中时间统计。同一人可分别计入上下游，新增人数只计一次。'),node('h2','','来源群 · 按命中人数排名'),
+      button('群聊价值排行', () => groupRank(periods.querySelector('[aria-pressed=true]').dataset.period), 'model-fetch'),ranking,
+      node('small','','展示前 10 个群。每个群内同一人只计一次，含老线索的新命中。'),node('h2','','模型用量'),node('p','',usage),
+      node('p','',`复核结果 ${reviews} 条 · 上游 ${result.reviewCounts.up} / 下游 ${result.reviewCounts.down}`));
     chart.scrollLeft = chart.scrollWidth;
   }
+  periods.firstChild.click();
 };
 
 let noticeVersion = 0;
@@ -334,7 +374,28 @@ function groupRank(initial = '7') {
   guide.append(summary,node('p','','按入库消息计算，同群同账号只算一次。每千条确认目标 ≥5 为 A，≥1 为 B，其余为 C。少于 200 条或处理不足 80% 暂列观察。待判断不计产出。处理进度取有处理记录的方向中较低的一项，未入队和过期不算完成。'),
     node('p','','输入 Token 按请求时间归给实际发起群，缓存不重复计。历史未归属用量不摊派。手动等级跨周期保存，只调整排行，不会停采或跳过消息。'),note);
   box.append(periods,guide,status,list); popup('群聊价值排行 / rank.exe',box);
-  let version = 0, saving = false;
+  let version = 0, saving = false, retryTimer = null, activeKey = initial, renderedKey = null;
+  const cacheMessage = meta => {
+    if (!meta) return '';
+    if (!meta.ready) return '正在后台计算，页面会自动更新…';
+    if (meta.refreshFailed) return '刷新失败，暂用旧数据；稍后自动重试。';
+    if (meta.stale || meta.refreshing) return '数据正在后台刷新，当前先显示最近完整快照。';
+    return '';
+  };
+  const schedule = meta => {
+    clearTimeout(retryTimer);
+    if (!meta || !box.isConnected || !$('dialog').open || document.hidden || !meta.retryAfterMs) return;
+    retryTimer = setTimeout(() => loadRank(activeKey), Math.max(500, meta.retryAfterMs));
+  };
+  const onRevision = () => { if (box.isConnected && $('dialog').open) loadRank(activeKey); };
+  const onVisibility = () => { if (!document.hidden && box.isConnected && $('dialog').open) loadRank(activeKey); };
+  window.addEventListener('tgdsh:revision', onRevision);
+  window.addEventListener('visibilitychange', onVisibility);
+  $('dialog').addEventListener('close', () => {
+    clearTimeout(retryTimer);
+    window.removeEventListener('tgdsh:revision', onRevision);
+    window.removeEventListener('visibilitychange', onVisibility);
+  }, {once:true});
   function draw(data, focusGroup) {
     note.textContent = `本期未归属输入 ${data.unassigned.toLocaleString()} Token · 本期无新消息的群 ${data.outside.toLocaleString()} Token`;
     list.replaceChildren();
@@ -377,18 +438,210 @@ function groupRank(initial = '7') {
       if (focusGroup && g.group === focusGroup) controls.querySelector('[aria-pressed=true]')?.focus();
     }
   }
+  async function loadRank(key = activeKey) {
+    activeKey = key; const current = ++version;
+    const selected = [...periods.children].find(el => el.dataset.period === key);
+    for (const el of periods.children) el.setAttribute('aria-pressed',String(el === selected));
+    const hasCurrentView = renderedKey === key;
+    status.textContent = hasCurrentView ? '正在更新排行…' : '正在读取排行…';
+    if (!hasCurrentView) { list.replaceChildren(); note.textContent = ''; }
+    try {
+      const data = await api('group-rank/'+key);
+      if (current !== version || !box.isConnected || !$('dialog').open) return;
+      const meta = data._cache;
+      if (!meta?.ready) { status.textContent = '正在后台计算，页面会自动更新…'; schedule(meta); return; }
+      const message = cacheMessage(meta);
+      status.textContent = `${message ? message+'　' : ''}共 ${data.groups.length} 个群 · 同等级按每千条产出排序`;
+      draw(data); renderedKey = key; schedule(meta);
+    } catch (e) {
+      if (current === version && box.isConnected) {
+        status.textContent = e.message;
+        if (!hasCurrentView) list.replaceChildren(button('重新读取',()=>loadRank(activeKey)));
+        schedule({retryAfterMs:5000});
+      }
+    }
+  }
   for (const [key,label] of [['7','近 7 天'],['30','近 30 天'],['all','全部']]) {
-    const choice = button(label,async () => {
-      const current = ++version;
-      for (const el of periods.children) el.setAttribute('aria-pressed',String(el === choice));
-      list.replaceChildren(); note.textContent = ''; status.textContent = '正在统计…';
-      try {
-        const data = await api('group-rank/'+key);
-        if (current !== version || !box.isConnected) return;
-        status.textContent = `共 ${data.groups.length} 个群 · 同等级按每千条产出排序`; draw(data);
-      } catch (e) { if (current === version) status.textContent = e.message; }
-    },'period');
-    choice.dataset.period = key; periods.append(choice);
+    const choice = button(label,() => loadRank(key),'period'); choice.dataset.period = key; periods.append(choice);
   }
   periods.querySelector(`[data-period="${initial}"]`).click();
+}
+
+// @ADR-0007 Keep edits keyed by the original cursor, independent of search, folder and rank.
+function groupDesk() {
+  const desk = node('section','groupDesk'), top = node('div','gdTop'), counters = node('div','gdCounters');
+  const controls = node('div','gdControls'), periods = node('div','stat-periods'), query = node('input');
+  const folders = node('div','gdFolders'), list = node('div','gdList'), foot = node('div','gdFoot');
+  const status = node('span','gdState','正在读取群目录…'), note = node('div','gdNote');
+  const save = button('保存设置',commit,'primary'), reset = button('撤销更改',discard,'model-pick');
+  const refresh = button('刷新目录',discover,'model-pick');
+  refresh.prepend(icon('refresh'));
+  const rank = button('群聊价值排行',()=>groupRank(period),'link');
+  const sources = button('按来源找人',sourceGroups,'link');
+  let period = '7', folder = '', mode = 'all', data, serial = 0, timer, busy = false, conflict = false;
+  const changes = new Map();
+  const open = () => desk.isConnected && $('dialog').open;
+  const current = g => changes.get(g.peer) || g;
+  const format = n => n == null ? '—' : n.toLocaleString();
+  const time = n => stamp(n*1000,true);
+  const live = () => ['queued','running'].includes(data?.inventoryRefresh?.status);
+  const folderChoices = node('div','gdFolderChoices');
+  const filters = choicePicker('显示范围',[['all','全部群聊'],['on','已勾选'],['off','未勾选'],['low','低产出 · C 级']],
+    mode,key=>{mode=key; filterRows();});
+  query.type='search'; query.placeholder='搜索群名或 @账号'; query.setAttribute('aria-label',query.placeholder);
+  query.oninput=filterRows;
+  for (const [key,label] of [['7','7 天'],['30','30 天'],['all','全部']]) {
+    const item = button(label,()=>{if (key!==period) load(key);},'period');
+    item.dataset.period=key; periods.append(item);
+  }
+  status.setAttribute('role','status'); save.prepend(sprite('disk'));
+  top.append(counters,refresh);
+  controls.append(query,filters,periods);
+  folders.append(sprite('folder'),folderChoices);
+  foot.append(status,reset,save);
+  const links=node('div','gdLinks');
+  links.append(rank,sources);
+  const help=node('details','gdHelp');
+  help.append(node('summary','','筛选说明'),node('div','','少于 200 条或完成不足 80% 时先观察。C 级可勾选严格，优先在本地过滤无关闲聊。长期无产出可取消监听，保留群和历史。评级本身不会停采。'));
+  links.append(help);
+  desk.append(top,controls,folders,links,note,list,foot);
+  popup('群聊工作台 / groups.exe',desk);
+  $('dialog').addEventListener('close',()=>{clearTimeout(timer); serial++;},{once:true});
+  function summary(message='') {
+    const edited = changes.size>0;
+    reset.hidden=!edited; reset.disabled=busy;
+    save.disabled=!edited || busy || conflict; sources.disabled=rank.disabled=busy || edited;
+    refresh.disabled=busy || edited || (!!data && live() && Date.now()/1000-data.inventoryRefresh.updated_at<120);
+    if (!data) {status.textContent=message || '正在读取群目录…';return;}
+    const changed = data.groups.filter(g=>current(g).enabled);
+    const observed = data.groups.filter(g=>g.listening==='监听中').length;
+    const stats=[['可读群',data.inventoryAt?data.inventoryCount:'—'],['已勾选',changed.length],['已收信',observed],['严格',changed.filter(g=>current(g).strict_prefilter).length]];
+    counters.replaceChildren(...stats.map(([label,n])=>{
+      const cell=node('span','',label);cell.append(node('b','',String(n)));return cell;
+    }));
+    const reload=data.configReload?.status;
+    status.textContent=message || (conflict?'配置已变化，请撤销后重新读取':edited?'有 '+changes.size+' 个群待保存':
+      live()?'正在同步 Telegram…':!data.running?'已停机 · 下次启动生效':reload==='failed'?'应用失败 · 保留原监听，稍后重试':
+      reload==='applied'?'已应用 · '+(data.inventoryAt?time(data.inventoryAt):'未同步目录'):'等待机器人应用');
+  }
+  function filterRows() {
+    const term=query.value.trim().toLowerCase().replace(/^@/,'');
+    let count=0;
+    for (const el of list.querySelectorAll('.gdRow')) {
+      const g=el.groupData, on=current(g).enabled;
+      el.hidden=!!((folder && !g.folders.includes(folder)) || (term && !el.search.includes(term)) ||
+        (mode==='on'&&!on) || (mode==='off'&&on) || (mode==='low'&&g.grade!=='C'));
+      if (!el.hidden) count++;
+    }
+    const empty=list.querySelector('.gdEmpty');
+    if (empty) empty.hidden=count>0;
+  }
+  function draw() {
+    const old=list.scrollTop, fragment=document.createDocumentFragment();
+    if (!data.folders.includes(folder)) folder='';
+    const choices=[['','全部文件夹'],...data.folders.map(title=>{
+      const count=data.groups.filter(g=>g.folders.includes(title)).length;
+      return [title,title+' · '+(count || (data.membershipKnown?'0':'归属未知'))];
+    })];
+    folderChoices.replaceChildren(...choices.map(([key,label])=>{
+      const option=button(label,()=>{
+        folder=key;
+        for(const b of folderChoices.children)b.setAttribute('aria-pressed',String(b===option));
+        filterRows();
+      },'gdTab');
+      option.setAttribute('aria-pressed',String(key===folder));
+      if (key && !data.membershipKnown && !data.groups.some(g=>g.folders.includes(key))) option.disabled=true;
+      return option;
+    }));
+    const notes=[];
+    if(data.inventoryRefresh.status==='failed') notes.push('目录刷新失败，保留上次结果。请检查 Telegram 登录和代理。');
+    if(!data.inventoryAt) notes.push('仅显示原配置，请刷新目录。');
+    else if(!data.membershipKnown) notes.push('文件夹成员未实时同步。带日期的是历史记录，可打开本机 Telegram Web 后刷新。');
+    if(data._cache?.refreshFailed) notes.push('排行更新失败，稍后重试。');
+    else if(!data._cache?.ready || data._cache.stale) notes.push('正在更新排行…');
+    note.textContent=notes.join(' '); note.hidden=!notes.length;
+    const ready=data._cache?.ready;
+    for (const [index,g] of data.groups.entries()) {
+      const row=node('article','gdRow'), header=node('div','gdName'), info=node('div','gdInfo'), switches=node('div','gdSwitches');
+      row.groupData=g;row.search=(g.name+' '+(g.username||'')).toLowerCase();
+      const grade=node('span','gradeBadge',ready?g.grade:'…');grade.dataset.grade=g.grade;
+      const name=node('strong','',g.name); name.title=g.name;
+      header.append(node('small','',ready?String(index+1).padStart(2,'0'):'–'),name,grade);
+      const scan=g.lastScan?(g.lastScan.ok?'补读成功 ':'补读失败 ')+time(g.lastScan.at):'';
+      const liveState=node('small','gdWatch',[g.listening,g.scans.join(' / '),scan,!g.readable?'目录未核实':''].filter(Boolean).join(' · '));
+      info.append(header,liveState);
+      const metrics=node('div','gdMetrics');
+      for (const [label,val] of [['消息',format(g.messages)],['目标',format(g.targets)],['每千条',g.messages?(1000*g.targets/g.messages).toFixed(2):'—'],['完成',g.messages?Math.floor(100*g.completed/g.messages)+'%':'—']]) {
+        const item=node('span','',label); item.append(node('b','',ready?val:'—'));metrics.append(item);
+      }
+      const why=node('small','gdMeta',ready?'上游 '+g.up+' · 下游 '+g.down+' · 待判断 '+g.pending+'　/　输入 '+format(g.inputs)+' Token　/　本地过滤 ↑'+g.skippedUp+' ↓'+g.skippedDown:'等待统计');
+      const edit={peer:g.peer,enabled:current(g).enabled,strict_prefilter:current(g).strict_prefilter};
+      function check(label,key) {
+        const el=node('label'), input=node('input');input.type='checkbox';input.checked=edit[key];
+        input.setAttribute('aria-label',g.name+' '+label); el.append(input,label); switches.append(el);
+        input.onchange=()=>{
+          edit[key]=input.checked;
+          if(edit.enabled===g.enabled && edit.strict_prefilter===g.strict_prefilter) changes.delete(g.peer);
+          else changes.set(g.peer,edit);
+          sync();summary();filterRows();
+        };
+        return input;
+      }
+      const on=check('监听','enabled'), strict=check('严格','strict_prefilter');
+      function sync(){
+        on.disabled=busy || (!g.readable && !g.enabled);
+        strict.disabled=busy || !edit.enabled;
+        row.classList.toggle('gdEdited',changes.has(g.peer)); row.classList.toggle('gdOff',!edit.enabled);
+      }
+      sync();row.append(info,metrics,switches,why);fragment.append(row);
+    }
+    fragment.append(node('div','gdEmpty',data.groups.length?'没有匹配的群聊':'暂无目录，请点击刷新目录'));
+    list.replaceChildren(fragment);filterRows();list.scrollTop=old;summary();
+  }
+  async function load(key=period) {
+    clearTimeout(timer);
+    const ticket=++serial;
+    if (!data || key!==period) summary('正在更新…');
+    try {
+      const next=await api('groups?period='+key);
+      if (!open() || ticket!==serial) return;
+      if (changes.size && next.revision!==data.revision) {conflict=true; summary(); return;}
+      data=next;period=key;
+      for (const b of periods.children)b.setAttribute('aria-pressed',String(b.dataset.period===key));
+      draw();
+      if (live() || data._cache?.retryAfterMs || !changes.size) {
+        timer=setTimeout(()=>{if(open() && !busy) load();},data._cache?.retryAfterMs || (live() || (data.running && !data.configReload?.status)?2000:15000));
+      }
+    } catch (e) {
+      if (open() && ticket===serial) {
+        summary(e.message);
+        if(!data) list.replaceChildren(button('重新读取',()=>load(),'model-pick'));
+        return e.message;
+      }
+    }
+  }
+  function discard(){ changes.clear();conflict=false;draw();load(); }
+  async function discover(){
+    busy=true;serial++;clearTimeout(timer);if(data)draw();summary('正在请求刷新…');
+    let message;
+    try {await api('groups/refresh','{}');if(open()) message=await load();}
+    catch(e) {message=e.message;}
+    finally {busy=false;if(open()){if(data)draw();summary(message);}}
+  }
+  async function commit(){
+    busy=true;serial++;clearTimeout(timer);draw(); summary('正在保存…');
+    let message;
+    try {
+      const groups=data.groups.map(g=>{
+        const {peer,enabled,strict_prefilter}=current(g);
+        return {peer,enabled,strict_prefilter};
+      });
+      await api('groups/config',JSON.stringify({revision:data.revision,groups}));
+      for(const [index,row] of data.groups.entries())Object.assign(row,groups[index]);
+      changes.clear();
+      if(open() && await load()) message='已保存，状态刷新失败，请重新打开群聊核实';
+    } catch(e) {message=e.message;}
+    finally {busy=false;if(open()){draw();if(message)summary(message);}}
+  }
+  summary();load();
 }

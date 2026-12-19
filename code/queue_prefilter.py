@@ -42,7 +42,7 @@ def downstream_scope(peers):
     return " AND lower(ltrim(group_peer,'@')) IN (" + ','.join('?' for _ in peers) + ')', peers
 
 
-def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, include_dead_letter=False):
+def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, include_dead_letter=False, strict_peers=()):
     """Screen eligible backlog locally. Opt-in replay can reevaluate READY rows.
 
     Completed rows are never revisited. Dead-letter rows are included only for an
@@ -50,6 +50,7 @@ def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, inclu
     """
     if include_dead_letter and (upstream or not recheck_ready):
         raise ValueError('dead-letter replay requires downstream recheck_ready')
+    strict_peers = {str(peer).lstrip('@').casefold() for peer in strict_peers if str(peer)}
     # Bound this pass at entry. Read and classify outside the short write
     # transactions so live collection can continue while draining old records.
     if upstream:
@@ -74,11 +75,11 @@ def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, inclu
     cursor = skipped = 0
     while cursor < top:
         if upstream:
-            rows = db.execute(f'SELECT {rid},{field} FROM {source} WHERE {screen_filter} AND {select} '
+            rows = db.execute(f'SELECT {rid},{field},q.group_peer FROM {source} WHERE {screen_filter} AND {select} '
                               f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
                               (cursor, top, *params)).fetchall()
         else:
-            rows = db.execute(f'SELECT {rid},{field},context_json,dead_letter FROM {source} WHERE {screen_filter} AND {select} '
+            rows = db.execute(f'SELECT {rid},{field},context_json,dead_letter,group_peer FROM {source} WHERE {screen_filter} AND {select} '
                               f'AND {rid}>? AND {rid}<=? {scope} ORDER BY {rid} LIMIT 500',
                               (cursor, top, *params)).fetchall()
         if not rows:
@@ -102,7 +103,9 @@ def sweep(db, *, upstream=False, scope='', params=(), recheck_ready=False, inclu
                     context = json.loads(row[2] or '[]')
                 except (TypeError, ValueError):
                     context = []
-            drop_row = jev_prefilter.skip_reason(text, context, pressure=pressure) is not None
+            group_peer = row[2] if upstream else row[4]
+            strict = str(group_peer or '').lstrip('@').casefold() in strict_peers
+            drop_row = jev_prefilter.skip_reason(text, context, pressure=(pressure or strict)) is not None
             if drop_row and not upstream and include_dead_letter and row[3]:
                 dead_letter_drop.append(rid_value)
             else:

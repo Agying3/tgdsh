@@ -34,11 +34,10 @@ def snapshot(directory, period="7"):
             if name:
                 names[group] = strip_credentials(str(name))[:100]
 
-    with directory.lock:
-        all_people = list(directory.load().values())
-        people = [directory.display_person(p) for p in all_people]
-        people = [p for p in people if p is not None]
-        hidden_upstream_peers = directory.hidden_upstream_peers
+    all_people = list(directory.load().values())
+    people = [directory.display_person(p) for p in all_people]
+    people = [p for p in people if p is not None]
+    hidden_upstream_peers = {p['peer'] for p in all_people if p.get('relay_hidden') and 'up' in p}
     for p in people:
         for row in p.get('down', []):
             hit('down', p['peer'], row['group_peer'], row.get('group_name'), row.get('reviewed_at'))

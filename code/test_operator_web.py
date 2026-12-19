@@ -1,5 +1,7 @@
 import io
 import json
+import time
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -40,7 +42,16 @@ class PanelTests(unittest.TestCase):
                 self.assertIn(flag, cookie)
             self.cookie = cookie.split(';')[0]
         self.headers = response
-        return json.loads(result)
+        payload = json.loads(result)
+        if status == 200 and (path.startswith('statistics') or path.startswith('group-rank/')):
+            deadline = time.monotonic() + 20
+            while payload.get('_cache', {}).get('ready') is not True or payload['_cache'].get('stale'):
+                if time.monotonic() >= deadline:
+                    self.fail(f'{path} snapshot did not become current: {payload.get("_cache")}')
+                time.sleep(0.01)
+                result = b''.join(self.app(env, start))
+                payload = json.loads(result)
+        return payload
 
     def login(self):
         self.request('login', body=b'test-code')
@@ -429,6 +440,31 @@ class PanelTests(unittest.TestCase):
         actions = {event['action'] for event in events}
         self.assertIn('notification.view', actions)
         self.assertIn('lead.detail.view', actions)
+
+    def test_contact_write_does_not_wait_for_roster_refresh_lock(self):
+        people = self.login()
+        target = next(person for person in people if not person['contacted'])
+        self.directory.load_lock.acquire()
+        done = threading.Event()
+        result = []
+        worker = threading.Thread(target=lambda: (result.append(
+            self.directory.person(target['number'], 'contact')), done.set()), daemon=True)
+        try:
+            worker.start()
+            self.assertTrue(done.wait(1), 'contact write waited for a roster rebuild lock')
+            self.assertEqual(result, [{'contacted': True}])
+        finally:
+            self.directory.load_lock.release()
+        updated = self.request('people')
+        self.assertTrue(next(p for p in updated['people'] if p['number'] == target['number'])['contacted'])
+
+    def test_revision_token_changes_after_contact_update(self):
+        self.request('revision', 401)
+        people = self.login()
+        before = self.request('revision')['revision']
+        self.request(f"people/{people[0]['number']}/contact", body=b'')
+        after = self.request('revision')['revision']
+        self.assertNotEqual(before, after)
 
     def test_weekly_statistics(self):
         self.request('statistics', 401)

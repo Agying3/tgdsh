@@ -32,6 +32,7 @@ import gotd_collector
 import jev_classify
 import upstream_pipeline
 import operator_list
+import operator_groups
 import relay_review
 import operator_notifications
 from dsh_review import DSHSessionAdapter, ReviewQueue, default_adapter
@@ -469,9 +470,13 @@ def read_telegram_folders(config) -> list[dict]:
     return folders
 
 
-def select_folder_groups(config, folder: dict) -> list[dict]:
+def select_folder_groups(config, folder: dict, *, validate=None) -> list[dict]:
     """Atomically replace the monitored group list with readable members of a folder."""
+    old, version = operator_groups.document(config)
+    peers = {operator_groups.alias(r['peer']):r for r in old['groups']}
+    pinned = {(r.get('type'), str(r.get('id'))):r for r in old['groups'] if r.get('id')}
     available = []
+    seen = set()
     for member in folder.get("members", []):
         if not isinstance(member, dict) or "forbidden" in str(member.get("type") or "").casefold():
             continue
@@ -479,18 +484,26 @@ def select_folder_groups(config, folder: dict) -> list[dict]:
         if not ident.isdigit():
             continue
         username = str(member.get("username") or "").strip().lstrip("@")
-        available.append({"peer": username or f"id:{ident}",
-                          "name": str(member.get("name") or ident), "enabled": True})
+        kind = str(member.get('type') or '').casefold()
+        if kind not in ('channel','chat') or (kind,ident) in seen:
+            continue
+        seen.add((kind,ident))
+        key = username or 'id:' + ident
+        prior = pinned.get((kind,ident)) or peers.get('id:'+ident) or peers.get(operator_groups.alias(key)) or {}
+        if prior.get('id') and str(prior['id']) != ident:
+            raise ValueError('群标识已变更，请在群聊工作台确认')
+        available.append({'peer':prior.get('peer',key), 'id':ident, 'type':kind,
+                          'strict_prefilter':prior.get('strict_prefilter',False),
+                          'name':str(member.get('name') or ident), 'enabled':True})
     if not available:
         raise RuntimeError("selected folder has no readable group chats")
-    document = {"folder": str(folder.get("title") or ""), "folder_id": folder.get("id"),
+    document = {**old, "folder": str(folder.get("title") or ""), "folder_id": folder.get("id"),
                 "groups": available, "interval_seconds": config.interval,
                 "threshold": config.threshold, "context_before": config.context,
                 "context_after": config.context, "target_profile": config.target_profile}
-    config.groups.parent.mkdir(parents=True, exist_ok=True)
-    tmp = config.groups.with_suffix(".tmp")
-    tmp.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(config.groups)
+    if validate:
+        validate(available)
+    operator_groups.publish(config, document, expected=version)
     return available
 
 
@@ -560,6 +573,11 @@ class WebRuntime:
         self._watch_local = threading.local()
         self.watcher = None
         self.enabled_group_peers: set[str] = set()
+        self._active_groups = None
+        self._group_lock = threading.Lock()
+        self._failed_version = None
+        self._retry_groups = 0
+        self.group_history = {}
         self._operator_events: list[dict] = []
         self._operator_events_lock = threading.Lock()
         self.next_proactive_check = time.monotonic() + PROACTIVE_CHECK_SECONDS
@@ -580,9 +598,10 @@ class WebRuntime:
 
     def persist_watch_event(self, item):
         """Persist a stream event immediately; only enabled peer IDs are admitted."""
-        if str(item.get("group_peer") or "") not in self.enabled_group_peers:
-            return False
-        inserted = self._watch_store().insert_messages([item])
+        with self._group_lock:
+            if str(item.get("group_peer") or "") not in self.enabled_group_peers:
+                return False
+            inserted = self._watch_store().insert_messages([item])
         if inserted:
             self.last_group_at = time.time()
             self.activity.set()
@@ -643,12 +662,15 @@ class WebRuntime:
             folder = choices[number - 1]
         except (ValueError, IndexError, TypeError, json.JSONDecodeError):
             return "编号无效，请重新发 #群 查看列表。"
-        self.stop_watch()
-        try:
-            selected = select_folder_groups(self.config, folder)
-            result = self.scan(collect_history=True, process=True)
-        finally:
-            self.start_watch()
+        def verify(rows):
+            with self.telegram_access():
+                chats = self.gotd.process.read('chats')
+                specs = [gotd_collector.group_spec(r) for r in rows]
+                if len(gotd_collector.resolve_groups(specs, chats)) != len(rows):
+                    raise ValueError('文件夹内有无法核实的群，已保留原监听')
+        selected = select_folder_groups(self.config, folder, validate=verify)
+        self._apply_groups(operator_groups.selection(self.config))
+        result = self.scan(collect_history=True, process=True)
         missed = len(folder.get("members", [])) - len(selected)
         detail = f"；{missed} 个受限/不可读取群已跳过" if missed else ""
         return (f"已切换到「{folder.get('title')}」文件夹：监听 {len(selected)} 个群{detail}。"
@@ -829,26 +851,80 @@ class WebRuntime:
                 "local_pending": local, "local_skipped": skipped, "jev_reused": reused, "replayed": replayed,
                 **self._drain.update(time.monotonic(), pending, (scope, frozenset(params), replayed, exhausted))}
 
+    def _selection(self):
+        if self._active_groups is not None:
+            return self._active_groups
+        return operator_groups.selection(self.config)
+
+    def _apply_groups(self, candidate):
+        _, groups, _ = candidate
+        prior = self._active_groups if self._active_groups and self._active_groups[0] else operator_groups.previous(self.config)
+        pinned = {operator_groups.alias(g.peer):g.identity for g in prior[1]} if prior else {}
+        # @ADR-0007 独占期间只校验、替换单个 watch 的映射。等待线程退出会反过来等待这把锁。
+        with self.telegram_access():
+            mapping = gotd_collector.resolve_groups(groups, self.gotd.process.read('chats')) if groups else {}
+            if len(mapping) != len(groups) or any(
+                    pinned.get(operator_groups.alias(g.peer)) not in (None, key) for key,g in mapping.items()):
+                raise gotd_collector.TgCliProtocolError('group_identity_not_resolved')
+            with self._group_lock:
+                self._active_groups = operator_groups.remember(self.config, candidate, mapping)
+                self.enabled_group_peers = {g.peer for g in groups}
+                if self.watcher is not None:
+                    self.watcher.groups = mapping
+                with self._watch_status_lock:
+                    self.watch_status = {g.peer: {'status':'connecting','failed':False} for g in groups}
+
+    def service_group_controls(self, state):
+        if operator_groups.refresh_status(self.config).get('status') == 'queued':
+            def discover():
+                with self.telegram_access():
+                    return self.gotd.discover()
+            operator_groups.refresh(self.config, discover, read_telegram_folders)
+        version = None
+        try:
+            if not self.config.groups.is_file():
+                raise ValueError('missing groups')
+            candidate = operator_groups.selection(self.config)
+            version = candidate[0]
+            if not self._active_groups or self._active_groups[0] != version:
+                if self._failed_version == version and time.monotonic() < self._retry_groups:
+                    return
+                self._apply_groups(candidate)
+            self._failed_version = None
+            result = {'status':'applied','version':version,'groups':len(candidate[1])}
+        except Exception as exc:
+            if self._active_groups is None:
+                previous = operator_groups.previous(self.config)
+                self._active_groups = ('', (), frozenset())
+                if previous and previous[0] != version:
+                    try:
+                        self._apply_groups(previous)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
+            self._failed_version = version
+            self._retry_groups = time.monotonic() + WATCH_RETRY_SECONDS
+            result = {'status':'failed','version':version,'error':type(exc).__name__}
+        state['groups_config_reload'] = result
+        state['group_history'] = dict(self.group_history)
+        state['group_lanes'] = {lane:sorted(self._pipeline_groups(lane) or ()) for lane in ('upstream','downstream')}
+
     def start_watch(self):
-        groups = gotd_collector.load_groups(self.config.groups)
-        if not groups:
-            raise RuntimeError("no enabled groups configured")
-        with self._watch_status_lock:
-            self.watch_status.clear()
-        self.enabled_group_peers = {group.peer for group in groups}
+        candidate = self._selection()
+        groups = candidate[1]
         watcher = self.gotd.watch_service(groups, self.persist_watch_event,
                                           on_status=self._watch_status, on_thread_exit=self.close_watch_store,
                                           operator_id=commands.ALLOWED_PEER if self.operator_enabled else "",
                                           on_operator_activity=self.signal_operator_activity,
                                           on_operator_message=self.persist_operator_event)
         resolved = {group.peer for group in watcher.groups.values()}
-        for group in groups:
-            if group.peer not in resolved:
-                self._watch_status(group.peer, "unavailable", "group_identity_not_resolved")
-        if not resolved:
+        if len(resolved) != len(groups):
             raise gotd_collector.TgCliProtocolError("no configured group identities resolved")
+        with self._watch_status_lock:
+            self.watch_status.clear()
+        self._active_groups = candidate
+        self.enabled_group_peers = resolved
+        watcher.start()
         self.watcher = watcher
-        self.watcher.start()
 
     def stop_watch(self):
         if self.watcher is not None:
@@ -909,11 +985,12 @@ class WebRuntime:
         if not self._pipeline_enabled("downstream_enabled", default=True):
             return {"enqueued": 0, "reviewed": 0, "queue": {"pending": 0},
                     "leads_queued": 0, "review_error": None, "review_adapter": "disabled"}
+        allowed = self._pipeline_groups('downstream')
         conn = review_round.connect(str(self.config.database))
-        queue = ReviewQueue(self.config.database)
+        queue = ReviewQueue(self.config.database, allowed_groups=allowed)
         try:
             queued_leads = self._queue_new_leads(queue)
-            added = review_round.queue_candidates(conn, queue, threshold=self.config.threshold) if enqueue_candidates else 0
+            added = review_round.queue_candidates(conn, queue, threshold=self.config.threshold, allowed_groups=allowed) if enqueue_candidates else 0
             processed = []
             review_error = None
             if queue.status(threshold=self.config.threshold)["pending"]:
@@ -921,8 +998,8 @@ class WebRuntime:
                 queue_prefilter.expire_backlog(queue.db, scope=scope, params=params, reviews_only=True)
                 pending_rows = queue.db.execute(
                     "SELECT group_peer,message_id,sender_peer,payload_json FROM review_queue "
-                    "WHERE status='pending' AND purchase_intent_score > ?",
-                    (self.config.threshold,),
+                    "WHERE status='pending' AND purchase_intent_score > ?" + scope,
+                    (self.config.threshold, *params),
                 ).fetchall()
                 for row in pending_rows:
                     payload = json.loads(row["payload_json"])
@@ -1006,7 +1083,16 @@ class WebRuntime:
         try:
             if collect_history:
                 with self.telegram_access():
-                    items, report = self.collector(self.config)
+                    if self.collector is _default_collect:
+                        groups = self._selection()[1]
+                        result = self.gotd.collect_batch(groups, self.config.database,
+                            limit=max(1, self.config.message_limit), discover=False, verify_groups=True) if groups else None
+                        items, report = (result.items, result.report) if result else ([], [])
+                    else:
+                        items, report = self.collector(self.config)
+                    for entry in report:
+                        if entry.get('peer'):
+                            self.group_history[entry['peer']] = {'at':int(time.time()), 'ok':entry.get('status') == 'ok'}
                 collector_error = "all_groups_failed" if report and all(r.get("status") == "failed" for r in report) else None
             else:
                 items, report, collector_error = [], [], None
@@ -1021,7 +1107,7 @@ class WebRuntime:
             skipped, pending = 0, []
             if process and downstream_enabled:
                 scope, params = queue_prefilter.downstream_scope(group_filter)
-                skipped = queue_prefilter.sweep(store.conn, scope=scope, params=params)
+                skipped = queue_prefilter.sweep(store.conn, scope=scope, params=params, strict_peers=self._selection()[2])
                 queue_prefilter.expire_backlog(store.conn, scope=scope, params=params)
                 pending = store.pending_batch(MAX_BATCH, group_filter, screened=True)
             priority = jev_prefilter.enabled(store.conn, 'downstream') if downstream_enabled else False
@@ -1048,7 +1134,7 @@ class WebRuntime:
                 store.mark_processed([key], reused=not result.get('usage_owner', True))
             if any(r.get('usage_owner') is True and r.get('cached') is False and not r.get('error') for r in results):
                 if queue_prefilter.recover_once(store.conn):
-                    skipped += queue_prefilter.sweep(store.conn, scope=scope, params=params)
+                    skipped += queue_prefilter.sweep(store.conn, scope=scope, params=params, strict_peers=self._selection()[2])
         finally:
             store.close()
         result = {"stored": stored, "groups": len(report), "collector_error": collector_error,
@@ -1071,21 +1157,10 @@ class WebRuntime:
             store.close()
 
     def _pipeline_groups(self, lane):
-        path = self.config.data / "analysis-pipelines.json"
-        try:
-            settings = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            settings = {}
-        if not isinstance(settings, dict):
-            raise ValueError("invalid analysis-pipelines configuration")
-        values = settings.get(lane)
-        if values is None:
-            if lane == "upstream" and (self.config.groups.is_file() or self.collector is _default_collect):
-                return {g.peer for g in gotd_collector.load_groups(self.config.groups)}
-            return None
-        if not isinstance(values, list) or any(not isinstance(value, (str, int)) for value in values):
-            raise ValueError(f"{lane} group filter must be an array of Telegram peer IDs/handles")
-        return {str(value).lstrip("@").casefold() for value in values}
+        peers = None
+        if self._active_groups or self.config.groups.is_file():
+            peers = [group.peer for group in self._selection()[1]]
+        return operator_groups.lane_scope(self.config, lane, peers)
 
     def _set_pipeline_enabled(self, key, enabled):
         store = commands.CommandStore(str(self.config.audit))
@@ -1135,7 +1210,7 @@ class WebRuntime:
     def process_upstream_batch(self, limit=MAX_BATCH, *, scheduled=False):
         pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
                                                        threshold=self.config.threshold,
-                                                       allowed_groups=self._pipeline_groups("upstream"))
+                                                       allowed_groups=self._pipeline_groups("upstream"), exact_peers=True)
         try:
             review = getattr(self.adapter, "review_upstream", None)
             if not callable(review):
@@ -1155,7 +1230,8 @@ class WebRuntime:
                     observer.redact_public_text(item.get("sender") or "public-group participant"),
                     observer.redact_public_text(item["text"]))
             limits = self._jev_limits()
-            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit, workers=limits["workers"])
+            result = pipeline.process_batch(items, classify=classify, review=review, limit=limit, workers=limits["workers"],
+                                           strict_peers=self._selection()[2])
             result["operator_notes"] = operator_notes
             return result
         finally:
@@ -1164,7 +1240,7 @@ class WebRuntime:
     def upstream_status(self):
         pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
                                                        threshold=self.config.threshold,
-                                                       allowed_groups=self._pipeline_groups("upstream"))
+                                                       allowed_groups=self._pipeline_groups("upstream"), exact_peers=True)
         try:
             status = pipeline.status()
             status.update(self._up_drain.update(time.monotonic(), status['pending'], pipeline.allowed_groups))
@@ -1202,7 +1278,7 @@ class WebRuntime:
     def upstream_report(self):
         pipeline = upstream_pipeline.UpstreamPipeline(str(self.config.database), str(self.config.outbox),
                                                        threshold=self.config.threshold,
-                                                       allowed_groups=self._pipeline_groups("upstream"))
+                                                       allowed_groups=self._pipeline_groups("upstream"), exact_peers=True)
         try:
             counts = pipeline.status()
             if not counts["profiles"]:
@@ -2197,8 +2273,14 @@ class WebRuntime:
 
 def run(config, adapter=None):
     lock = InstanceLock(config.lock)
-    if not lock.acquire():
-        raise RuntimeError("another web runtime is running")
+    gate = InstanceLock(config.data / 'directory.lock')
+    if not gate.acquire():
+        raise RuntimeError("正在刷新 Telegram 目录，请稍后启动")
+    try:
+        if not lock.acquire():
+            raise RuntimeError("another web runtime is running")
+    finally:
+        gate.release()
     runtime = None
     try:
         config.stop.unlink(missing_ok=True)
@@ -2221,6 +2303,10 @@ def run(config, adapter=None):
             state["scans_paused"] = control.scans_paused()
         finally:
             control.close()
+        if hasattr(runtime, 'service_group_controls'):
+            if operator_groups.refresh_status(config).get('status') == 'running':
+                operator_groups.refresh_status(config, {'status':'queued','updated_at':int(time.time())})
+            runtime.service_group_controls(state)
         if hasattr(runtime, "start_upstream_worker"):
             runtime.start_upstream_worker()
             state["upstream_loaded"] = runtime._upstream_thread.is_alive()
@@ -2234,8 +2320,19 @@ def run(config, adapter=None):
 
         checkpoint("idle")
         operator_activity = getattr(runtime, "operator_activity", None)
+        next_groups = 0
         while not config.stop.exists():
             now = time.monotonic()
+            if now >= next_groups and hasattr(runtime, 'service_group_controls'):
+                before = state.get('groups_config_reload')
+                try:
+                    runtime.service_group_controls(state)
+                except Exception as exc:
+                    state['groups_config_reload'] = {'status':'failed','error':type(exc).__name__}
+                next_groups = time.monotonic() + 3
+                if state.get('groups_config_reload') != before:
+                    checkpoint('idle')
+                now = time.monotonic()
             if (state.get("upstream_busy") != getattr(runtime, "upstream_busy", None) or
                     state.get("last_upstream_at") != getattr(runtime, "last_upstream_at", None) or
                     state.get("last_group_at") != getattr(runtime, "last_group_at", None)):
@@ -2309,6 +2406,9 @@ def run(config, adapter=None):
                             state["upstream"]["error"] = runtime._upstream_error
                     except Exception as exc:
                         state["upstream"] = {"error": type(exc).__name__}
+                if hasattr(runtime, 'group_history'):
+                    state['group_history'] = dict(runtime.group_history)
+                    state['watch_started'] = runtime.watcher is not None
                 with runtime._watch_status_lock:
                     state["watch_groups"] = dict(runtime.watch_status)
                 watcher = getattr(runtime, "watcher", None)

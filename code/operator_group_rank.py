@@ -44,10 +44,9 @@ def snapshot(directory, period, admin):
     today = dt.date.today()
     start = '0001-01-01' if period == 'all' else (today - dt.timedelta(days=int(period)-1)).isoformat()
     dates = (start, today.isoformat())
-    with directory.lock:
-        people = list(directory.load().values())
-        suppliers = {p['peer'] for p in people if 'up' in p and not p.get('relay_hidden')}
-        buyers = {(r['group_peer'], str(r['message_id']), p['peer']) for p in people for r in p.get('down', ())}
+    people = list(directory.load().values())
+    suppliers = {p['peer'] for p in people if 'up' in p and not p.get('relay_hidden')}
+    buyers = {(r['group_peer'], str(r['message_id']), p['peer']) for p in people for r in p.get('down', ())}
     overrides = {}
     if directory.config.outbox.is_file():
         with closing(sqlite3.connect(directory.config.outbox.resolve().as_uri() + '?mode=ro', uri=True)) as db:

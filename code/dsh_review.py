@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import queue_prefilter
 import threading
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -176,7 +177,8 @@ def validate_verdict(raw: Any, text: str, score: float) -> dict[str, Any]:
 class ReviewQueue:
     """SQLite-backed queue with crash recovery and one-at-a-time processing."""
 
-    def __init__(self, db: str | Path):
+    def __init__(self, db: str | Path, *, allowed_groups=None):
+        self.scope, self.params = queue_prefilter.downstream_scope(allowed_groups)
         self.db = sqlite3.connect(str(db), timeout=10, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self._db_lock = threading.RLock()
@@ -226,8 +228,8 @@ class ReviewQueue:
                 "AND (last_error NOT GLOB 'invalid_verdict:*' OR "
                 "julianday(updated_at) <= julianday('now', ?)) "
                 "AND NOT EXISTS (SELECT 1 FROM review_queue WHERE status='running') "
-                "ORDER BY purchase_intent_score DESC, created_at LIMIT 1",
-                (threshold, f"-{INVALID_VERDICT_RETRY_SECONDS} seconds"),
+                + self.scope + " ORDER BY purchase_intent_score DESC, created_at LIMIT 1",
+                (threshold, f"-{INVALID_VERDICT_RETRY_SECONDS} seconds", *self.params),
             ).fetchone()
             if row is None:
                 self.db.execute("COMMIT")
@@ -306,8 +308,8 @@ class ReviewQueue:
     def status(self, *, threshold: float = SCORE_THRESHOLD) -> dict[str, int]:
         rows = self.db.execute(
             "SELECT CASE WHEN last_error='expired_7d' THEN 'expired' ELSE status END AS state, COUNT(*) AS n FROM review_queue "
-            "WHERE status <> 'pending' OR purchase_intent_score > ? GROUP BY state",
-            (threshold,),
+            "WHERE (status <> 'pending' OR purchase_intent_score > ?)" + self.scope + " GROUP BY state",
+            (threshold, *self.params),
         ).fetchall()
         result = {"pending": 0, "running": 0, "completed": 0}
         result.update({row["state"]: row["n"] for row in rows})

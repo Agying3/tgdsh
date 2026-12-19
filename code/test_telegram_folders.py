@@ -36,21 +36,22 @@ class TelegramFolderTests(unittest.TestCase):
             "SELECT value FROM runtime_control WHERE key='folder_choices'").fetchone()[0])
         self.assertEqual([item["title"] for item in saved], ["gr oups", "🤢"])
 
-    def test_number_selects_folder_replaces_group_file_and_restarts_watch(self):
+    def test_number_selects_folder_and_preserves_strict_without_restarting_watch(self):
         choices = [{"id": 5, "title": "🤢", "members": [
             {"id": "123", "username": "publicgroup", "name": "目标群", "type": "channel"},
             {"id": "456", "username": "", "name": "受限群", "type": "channelForbidden"},
         ]}]
         self.store.db.execute("INSERT INTO runtime_control(key,value,updated_at) VALUES('folder_choices',?,CURRENT_TIMESTAMP)",
                               (json.dumps(choices, ensure_ascii=False),))
-        with (patch.object(runtime_module, "select_folder_groups", return_value=[{"peer": "publicgroup"}]) as select,
+        self.config.groups.write_text(json.dumps([dict(peer='id:123',strict_prefilter=True)]))
+        chats=[{'peer':dict(id=123,type='channel',username='publicgroup')}]
+        with (patch.object(self.runtime.gotd.process,'read',return_value=chats),
               patch.object(self.runtime, "stop_watch") as stop,
-              patch.object(self.runtime, "start_watch") as start,
               patch.object(self.runtime, "scan", return_value={"stored": 7, "queue": {"pending": 2}})):
             reply = self.runtime._folder_command("1", "11", self.store)
-        select.assert_called_once_with(self.config, choices[0])
-        stop.assert_called_once()
-        start.assert_called_once()
+        stop.assert_not_called()
+        self.assertEqual(self.runtime._selection()[2],{'id:123'})
+        self.assertEqual(self.runtime.enabled_group_peers,{'id:123'})
         self.assertIn("监听 1 个群", reply)
         self.assertIn("1 个受限/不可读取群已跳过", reply)
         self.assertIn("补读 7 条", reply)
@@ -61,7 +62,8 @@ class TelegramFolderTests(unittest.TestCase):
             {"id": "456", "username": "", "name": "受限群", "type": "channelForbidden"},
         ]}
         selected = runtime_module.select_folder_groups(self.config, folder)
-        self.assertEqual(selected, [{"peer": "publicgroup", "name": "目标群", "enabled": True}])
+        self.assertEqual(selected, [dict(peer='publicgroup',name='目标群',enabled=True,id='123',
+                                         type='channel',strict_prefilter=False)])
         saved = json.loads(self.config.groups.read_text(encoding="utf-8"))
         self.assertEqual(saved["folder"], "🤢")
         self.assertEqual(len(saved["groups"]), 1)

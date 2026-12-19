@@ -71,6 +71,17 @@ class PrefilterTests(unittest.TestCase):
         self.assertEqual(pf.skip_reason('今晚谁打球', pressure=True), 'no_signal')
         self.assertIsNone(pf.skip_reason('昨天那个', [{'text':'有现签吗'}], pressure=True))
 
+    def test_manual_strict_is_per_group_on_both_lanes_without_pressure(self):
+        rows = [msg(1, '今晚谁打球', group_peer='@LOW'), msg(2,'今晚谁打球'),
+                msg(3, '有人长期供应 CCmax 吗？', group_peer='@LOW'),
+                msg(4, '昨天那个', group_peer='@LOW', context=['有现签吗'])]
+        self.store.insert_messages(rows)
+        queue.sweep(self.store.conn, strict_peers={'low'})
+        self.up.process_batch(rows, classify=self.fail, review=self.fail, limit=0, strict_peers={'low'})
+        for table in ('messages', 'upstream_review_queue'):
+            results = self.store.conn.execute(f'SELECT local_screen FROM {table} ORDER BY message_id')
+            self.assertEqual([r[0] for r in results], [queue.SKIPPED, queue.READY, queue.READY, queue.READY])
+
     def test_pressure_rule_applies_to_new_unchecked_rows_in_both_lanes(self):
         long_generic = '今天晚些时候大家有空可以一起去看一下那个视频，之后再群里聊聊。' * 3
         downstream = [msg(0, long_generic), msg(1, long_generic), msg(2, '多少钱？'),

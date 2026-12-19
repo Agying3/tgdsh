@@ -4,7 +4,7 @@ import time
 import sqlite3
 from contextlib import closing
 
-import gotd_collector
+import operator_groups
 import jev_prefilter
 import queue_prefilter
 import web_runtime as runtime
@@ -54,28 +54,19 @@ def lane_queue(source):
         'eta_minutes', 'seconds', 'exhausted', 'replayed')}
 
 
-def _configured_groups(config, lane):
-    path = config.data / 'analysis-pipelines.json'
-    try:
-        settings = json.loads(path.read_text(encoding='utf8'))
-    except FileNotFoundError:
-        settings = {}
-    if not isinstance(settings, dict):
-        raise ValueError('invalid pipeline group settings')
-    values = settings.get(lane)
-    if values is None and lane == 'upstream' and config.groups.is_file():
-        return {str(group.peer).lstrip('@').casefold()
-                for group in gotd_collector.load_groups(config.groups)}
-    if values is None:
-        return None
-    if not isinstance(values, list) or any(not isinstance(value, (str, int)) for value in values):
-        raise ValueError('invalid pipeline group list')
-    return {str(value).lstrip('@').casefold() for value in values}
+def _configured_groups(config, lane, running=False):
+    peers = None
+    active = operator_groups.previous(config) if running else None
+    if active:
+        peers = [g.peer for g in active[1]]
+    elif config.groups.is_file():
+        peers = [g.peer for g in operator_groups.selection(config)[1]]
+    return operator_groups.lane_scope(config, lane, peers)
 
 
-def _live_queue_snapshot(config):
+def _live_queue_snapshot(config, running=False):
     """Read exact queue counts from SQLite without touching queue state or calling providers."""
-    cache_key = str(config.database.resolve())
+    cache_key = (str(config.database.resolve()),running)
     now = time.monotonic()
     cached = _QUEUE_CACHE.get(cache_key)
     if cached and now - cached[0] < _QUEUE_CACHE_SECONDS:
@@ -83,19 +74,11 @@ def _live_queue_snapshot(config):
     if not config.database.is_file():
         return None
     try:
-        down_groups = _configured_groups(config, 'downstream')
-        up_groups = _configured_groups(config, 'upstream')
+        down_groups = _configured_groups(config, 'downstream', running)
+        up_groups = _configured_groups(config, 'upstream', running)
         down_scope, down_params = queue_prefilter.downstream_scope(down_groups)
-        if up_groups is None:
-            up_scope, up_params = '', ()
-        elif not up_groups:
-            up_scope, up_params = ' AND 0', ()
-        else:
-            values = sorted(up_groups)
-            marks = ','.join('?' for _ in values)
-            up_scope = (f" AND (lower(ltrim(q.group_peer,'@')) IN ({marks}) OR "
-                        f"lower(ltrim(g.handle,'@')) IN ({marks}))")
-            up_params = tuple(values + values)
+        up_scope, up_params = queue_prefilter.downstream_scope(up_groups)
+        up_scope = up_scope.replace('group_peer', 'q.group_peer')
         uri = config.database.resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
             db.execute('PRAGMA query_only=ON')
@@ -168,7 +151,7 @@ def snapshot(config):
     up, lanes = mapping(s.get('upstream')), mapping(s.get('analysis_pipelines'))
     scan, review = mapping(s.get('scan')), mapping(s.get('review'))
     backlog, recovery = mapping(s.get('jev_backlog')), mapping(s.get('recovery'))
-    live_queues = _live_queue_snapshot(config)
+    live_queues = _live_queue_snapshot(config, running)
     if live_queues is not None:
         down_live, up_live = live_queues['downstream'], live_queues['upstream']
         backlog = {**down_live, 'stalled': bool(running and (down_live.get('oldest_seconds') or 0) >

@@ -90,9 +90,9 @@ def inbox(directory, action='', username='operator', role='admin', admin_users=(
     with closing(NotificationOutbox(directory.config.outbox)) as box:
         db = box.db
         prepare(db)
-        with directory.lock:
-            numbers = {p['peer']: p['number'] for p in directory.load().values()}
-            hidden = json.dumps(list(directory.hidden_upstream_peers))
+        people = directory.load().values()
+        numbers = {p['peer']: p['number'] for p in people}
+        hidden = json.dumps([p['peer'] for p in people if p.get('relay_hidden') and 'up' in p])
         # Filter upstream relay events before LIMIT and unread counts. Downstream events for the same account stay visible.
         visible = "(lane<>'up' OR peer NOT IN (SELECT value FROM json_each(?)))"
         if action:

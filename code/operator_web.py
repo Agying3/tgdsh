@@ -18,7 +18,7 @@ from collections import deque
 from contextlib import closing
 from http.cookies import SimpleCookie, CookieError
 from http import HTTPStatus
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 from model_review_adapter import provider_host
@@ -28,7 +28,9 @@ import operator_auth
 import operator_monitor
 import operator_health
 import operator_group_rank
+import operator_groups
 import operator_statistics
+import operator_snapshot_cache
 import operator_notifications
 import operator_runtime_control
 import operator_telegram_login
@@ -397,59 +399,102 @@ class Directory:
         self.state_path = config.data / 'lead-states.sqlite3'
         if not config.database.is_file():
             raise FileNotFoundError('未找到已有机器人名单库，请核对 --data')
+        # Cache publication, roster rebuilds, and contact writes use separate locks.
+        # A slow snapshot rebuild must never hold up a click on 'contacted'.
         self.lock = threading.Lock()
+        self.load_lock = threading.Lock()
+        self.contact_lock = threading.Lock()
+        self.people = None
         self.version = None
 
-    def stamp(self):
+    def _file_stamp(self, databases):
         def modified(path):
             try:
                 return path.stat().st_mtime_ns
             except FileNotFoundError:
                 return None
-        return tuple(modified(p) for db in (self.config.database, self.state_path)
-                     for p in (db, Path(str(db) + '-wal')))
+        return tuple(modified(path) for db in databases
+                     for path in (db, Path(str(db) + '-wal')))
+
+    def stamp(self):
+        # Roster changes only: used by the lightweight browser revision poll.
+        return self._file_stamp((self.config.database, self.state_path))
+
+    def metrics_stamp(self):
+        # Statistics and group ranking also depend on the outbox (manual group grades
+        # and notification attribution). Keep this separate so a grade change does not
+        # reload the roster in every open browser tab.
+        return self._file_stamp((self.config.database, self.state_path, self.config.outbox))
+
+    def change_token(self):
+        # Opaque, cheap revision for browser invalidation; it never loads the roster.
+        return hashlib.sha256(repr(self.stamp()).encode('ascii')).hexdigest()[:20]
+
+    def metrics_token(self):
+        return hashlib.sha256(repr(self.metrics_stamp()).encode('ascii')).hexdigest()[:20]
 
     def load(self):
         # @ADR-0007：只复用 #list 的身份与历史联系规则，网页不创建 WebRuntime 或投递通知。
         stamp = self.stamp()
-        if self.version != stamp:
+        with self.lock:
+            if self.version == stamp and self.people is not None:
+                return self.people
+        # Only one expensive rebuild per directory. Keep the prior complete snapshot
+        # readable while this runs so contact actions can resolve stable person numbers.
+        with self.load_lock:
+            stamp = self.stamp()
+            with self.lock:
+                if self.version == stamp and self.people is not None:
+                    return self.people
             with closing(upstream.UpstreamPipeline(self.config.database, self.config.outbox, threshold=self.config.threshold)) as pipeline, \
                     closing(roster.commands.LeadStates(str(self.state_path))) as states:
-                self.people = roster._load(pipeline, states)
-                # Hide only the upstream lane. A matched account can still be a downstream buyer.
-                self.hidden_upstream_peers = {p['peer'] for p in self.people.values()
-                                              if 'up' in p and p.get('relay_hidden')}
-                self.hidden_peers = self.hidden_upstream_peers
-                index_groups(pipeline.db, self.people)
-            self.version = stamp
-        return self.people
+                people = roster._load(pipeline, states)
+                hidden_upstream_peers = {p['peer'] for p in people.values()
+                                         if 'up' in p and p.get('relay_hidden')}
+                index_groups(pipeline.db, people)
+            with self.lock:
+                self.people = people
+                self.hidden_upstream_peers = hidden_upstream_peers
+                self.hidden_peers = hidden_upstream_peers
+                self.version = stamp
+                return self.people
+
+    def _cached_people(self):
+        with self.lock:
+            people = self.people
+        # A cold start has no stable number-to-peer map yet; the first read builds it.
+        return people if people is not None else self.load()
+
+    def invalidate(self):
+        with self.lock:
+            self.version = None
 
     def listing(self, role="admin"):
-        with self.lock:
-            all_people = list(self.load().values())
-            people = [self.display_person(p) for p in all_people]
-            people = [p for p in people if p is not None]
-            people.sort(key=roster._rank, reverse=True)
-            lock = runtime.InstanceLock(self.config.lock)
-            running = not lock.acquire()
-            lock.release()
-            listed = []
-            for p in people:
-                item = dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
-                            groups=sorted(p['groups']), time=p['time'],
-                            facts={k: clean(v.get('value'), 300) for k, v in p.get('up', {}).get('details', {}).items()
-                                   if k in upstream.FIELDS and isinstance(v, dict)},
-                            upSummary=clean(p.get('up', {}).get('summary'), 100),
-                            downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
-                            username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted'])
-                item['relayHidden'] = bool(p.get('relay_hidden'))
-                item['relayReason'] = clean(p.get('relay_reason'), 140) if p.get('relay_hidden') else ''
-                if item['relayHidden']:
-                    item['upSummary'] = '疑似代发上游已隐藏 · ' + (item['relayReason'] or '命中已知标识')
-                if role == 'readonly':
-                    item = readonly_view(item, [p.get('username'), *p.get('groups', ())])
-                listed.append(item)
-            return dict(running=running, relayHiddenCount=len(self.hidden_upstream_peers), people=listed)
+        all_people = list(self.load().values())
+        hidden_count = len(getattr(self, 'hidden_upstream_peers', ()))
+        people = [self.display_person(p) for p in all_people]
+        people = [p for p in people if p is not None]
+        people.sort(key=roster._rank, reverse=True)
+        lock = runtime.InstanceLock(self.config.lock)
+        running = not lock.acquire()
+        lock.release()
+        listed = []
+        for p in people:
+            item = dict(number=p['number'], name=clean(p['name'], 96) or '未命名联系人',
+                        groups=sorted(p['groups']), time=p['time'],
+                        facts={k: clean(v.get('value'), 300) for k, v in p.get('up', {}).get('details', {}).items()
+                               if k in upstream.FIELDS and isinstance(v, dict)},
+                        upSummary=clean(p.get('up', {}).get('summary'), 100),
+                        downSummary=clean(p['down'][0]['reason'] or p['down'][0]['evidence'], 100) if 'down' in p else '',
+                        username=p['username'], up='up' in p, down='down' in p, contacted=p['contacted'])
+            item['relayHidden'] = bool(p.get('relay_hidden'))
+            item['relayReason'] = clean(p.get('relay_reason'), 140) if p.get('relay_hidden') else ''
+            if item['relayHidden']:
+                item['upSummary'] = '疑似代发上游已隐藏 · ' + (item['relayReason'] or '命中已知标识')
+            if role == 'readonly':
+                item = readonly_view(item, [p.get('username'), *p.get('groups', ())])
+            listed.append(item)
+        return dict(running=running, relayHiddenCount=hidden_count, people=listed)
 
     def display_person(self, person):
         visible = dict(person)
@@ -462,38 +507,40 @@ class Directory:
         return visible
 
     def person(self, number, action, context=None, role='admin'):
-        with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
-            db.row_factory = sqlite3.Row
-            raw = self.load().get(number)
-            if not raw:
-                return None
-            p = self.display_person(raw)
-            if p is None:
-                return None
-            if not action:
+        raw = self._cached_people().get(number)
+        if not raw:
+            return None
+        p = self.display_person(raw)
+        if p is None:
+            return None
+        if not action:
+            with closing(sqlite3.connect(self.config.database, timeout=5)) as db:
+                db.row_factory = sqlite3.Row
                 result = detail(db, p, context)
-                if role == 'readonly':
-                    terms = [p.get('username'), *(p.get('groups') or ())]
-                    result = readonly_view(result, terms)
-                return result
-            contacted = action == 'contact'
+            if role == 'readonly':
+                terms = [p.get('username'), *(p.get('groups') or ())]
+                result = readonly_view(result, terms)
+            return result
+        with self.contact_lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             with db:
-                roster.set_contacts(db, {p['peer']: p['name']}, 'contacted' if contacted else 'restored')
-            self.version = None
-            return {'contacted': contacted}
+                roster.set_contacts(db, {p['peer']: p['name']},
+                                    'contacted' if action == 'contact' else 'restored')
+        self.invalidate()
+        return {'contacted': action == 'contact'}
 
     def bulk_contact(self, numbers, action):
-        with self.lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
-            people = self.load()
-            selected = [self.display_person(people[number]) if number in people else None for number in numbers]
-            if not selected or any(p is None for p in selected):
-                return None
-            contacted = action == 'contact'
-            peers = {p['peer']: p['name'] for p in selected}
+        people = self._cached_people()
+        selected = [self.display_person(people[number]) if number in people else None for number in numbers]
+        if not selected or any(p is None for p in selected):
+            return None
+        contacted = action == 'contact'
+        peers = {p['peer']: p['name'] for p in selected}
+        with self.contact_lock, closing(sqlite3.connect(self.config.database, timeout=5)) as db:
             with db:
                 roster.set_contacts(db, peers, 'contacted' if contacted else 'restored')
-            self.version = None
-            return {'contacted': contacted, 'numbers': numbers}
+        self.invalidate()
+        return {'contacted': contacted, 'numbers': numbers}
+
 
 
 class Panel:
@@ -507,6 +554,34 @@ class Panel:
         self.sessions = {}
         self.attempts = deque()
         self.lock = threading.Lock()
+        self.snapshots = operator_snapshot_cache.SnapshotCache()
+        self.group_lock = threading.Lock()
+        self.discovery = None
+
+    def _running(self):
+        lock = runtime.InstanceLock(self.directory.config.lock)
+        try:
+            return not lock.acquire()
+        finally:
+            lock.release()
+
+    def _discover(self):
+        # @ADR-0007 停机时串行使用登录客户端。若运行器已启动，交由它消费刷新请求。
+        config = self.directory.config
+        with self.telegram.lock:
+            gate = runtime.InstanceLock(config.data / 'directory.lock')
+            if not gate.acquire():
+                return
+            try:
+                if self._running() or operator_groups.refresh_status(config).get('status') != 'queued':
+                    return
+                def discover():
+                    self.telegram._available()
+                    argv = operator_telegram_login.command(config)
+                    return runtime.gotd_collector.GotdCollector(argv[0], prefix=argv[1:]).discover()
+                operator_groups.refresh(config, discover, runtime.read_telegram_folders)
+            finally:
+                gate.release()
 
     def __call__(self, env, start):
         public = self.cloudflare_host and env.get('HTTP_HOST', '').split(':')[0].lower() not in ('localhost', '127.0.0.1')
@@ -637,6 +712,39 @@ class Panel:
                     return send(403)
                 with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                     return send(200, {'events': operator_audit.recent(box.db)})
+            if path == '/api/revision' and method == 'GET':
+                return send(200, {'revision': self.directory.change_token()})
+            if path in ('/api/groups', '/api/groups/config', '/api/groups/refresh'):
+                if user['role'] != 'admin':
+                    return send(403)
+                if method != ('GET' if path == '/api/groups' else 'POST'):
+                    return send(405)
+                try:
+                    if path == '/api/groups':
+                        period = parse_qs(env.get('QUERY_STRING',''), keep_blank_values=True).get('period',['7'])[0]
+                        if period not in ('7','30','all'):
+                            return send(400, {'error':'统计周期无效'})
+                        ranking = self.snapshots.get(('group-rank',period,'admin'), self.directory.metrics_token(),
+                            lambda: operator_group_rank.snapshot(self.directory, period, True))
+                        return send(200, operator_groups.snapshot(self.directory, period, ranking, self._running()))
+                    with self.group_lock:
+                        if path == '/api/groups/refresh':
+                            result = operator_groups.request_inventory_refresh(self.directory.config, user['username'])
+                            if not self._running() and not (self.discovery and self.discovery.is_alive()):
+                                self.discovery = threading.Thread(target=self._discover, daemon=True)
+                                self.discovery.start()
+                            return send(202, result)
+                        size = int(env.get('CONTENT_LENGTH') or 0)
+                        if not 0 < size <= 128 * 1024:
+                            return send(400)
+                        payload = json.loads(env['wsgi.input'].read(size))
+                        return send(200, operator_groups.save(self.directory, payload, user['username']))
+                except operator_groups.Conflict as exc:
+                    return send(409, {'error':str(exc)})
+                except (TypeError, ValueError, RecursionError):
+                    return send(400, {'error':'群配置无效或不完整，请重新打开群聊'})
+                except (OSError, sqlite3.Error):
+                    return send(503, {'error':'群目录暂时不可用，请稍后重试'})
             if path == '/api/people/bulk' and method == 'POST':
                 if user['role'] != 'admin':
                     return send(403)
@@ -657,7 +765,11 @@ class Panel:
                 result = self.directory.bulk_contact(numbers, payload['action'])
                 return send(404 if result is None else 200, result)
             if path in ('/api/group-rank/7', '/api/group-rank/30', '/api/group-rank/all') and method == 'GET':
-                return send(200, operator_group_rank.snapshot(self.directory, path.split('/')[-1], user['role'] == 'admin'))
+                period = path.rsplit('/', 1)[-1]
+                key = ('group-rank', period, user['role'])
+                result = self.snapshots.get(key, self.directory.metrics_token(),
+                    lambda: operator_group_rank.snapshot(self.directory, period, user['role'] == 'admin'))
+                return send(200, result)
             if path == '/api/group-grade' and method == 'POST':
                 if user['role'] != 'admin':
                     return send(403)
@@ -666,13 +778,20 @@ class Panel:
                     if not 0 < size <= 1024:
                         return send(400)
                     payload = json.loads(env['wsgi.input'].read(size))
-                    return send(200, operator_group_rank.save(self.directory, payload, user['username']))
+                    result = operator_group_rank.save(self.directory, payload, user['username'])
+                    for period in ('7', '30', 'all'):
+                        self.snapshots.invalidate(('group-rank', period, user['role']))
+                    return send(200, result)
                 except (ValueError, TypeError, RecursionError):
                     return send(400, {'error': '群聊或等级无效'})
             if path in ('/api/statistics', '/api/statistics/30', '/api/statistics/all') and method == 'GET':
                 period = {'/api/statistics': '7', '/api/statistics/30': '30', '/api/statistics/all': 'all'}[path]
-                result = operator_statistics.snapshot(self.directory, period)
-                return send(200, readonly_groups(result) if user['role'] == 'readonly' else result)
+                key = ('statistics', period, user['role'])
+                result = self.snapshots.get(key, self.directory.metrics_token(),
+                    lambda: operator_statistics.snapshot(self.directory, period))
+                if user['role'] == 'readonly':
+                    result = readonly_groups(result)
+                return send(200, result)
             if path in ('/api/runtime/config', '/api/runtime/models'):
                 if path.endswith('/models') and method != 'POST':
                     return send(405)
@@ -843,7 +962,7 @@ def main():
     if not users_file.exists():
         raise RuntimeError(f'请先初始化面板账号: python operator_auth.py --init "{users_file}"')
     users = operator_auth.UserStore.load(users_file)
-    serve(Panel(directory, users, args.cloudflare_host), host='127.0.0.1', port=args.port, max_request_body_size=8192,
+    serve(Panel(directory, users, args.cloudflare_host), host='127.0.0.1', port=args.port, max_request_body_size=128 * 1024,
           max_request_header_size=16384, expose_tracebacks=False, channel_timeout=30)
 
 

@@ -2,6 +2,7 @@
 import io
 import json
 import tempfile
+import time
 from contextlib import closing
 import unittest
 from unittest.mock import patch
@@ -59,7 +60,16 @@ class PanelRoleTests(unittest.TestCase):
                "wsgi.input": io.BytesIO(body or b"")}
         result = b"".join(self.app(env, start))
         self.assertEqual(headers["status"], status, path)
-        return json.loads(result), headers
+        payload = json.loads(result)
+        if status == 200 and (path.startswith("statistics") or path.startswith("group-rank/")):
+            deadline = time.monotonic() + 20
+            while payload.get("_cache", {}).get("ready") is not True or payload["_cache"].get("stale"):
+                if time.monotonic() >= deadline:
+                    self.fail(f"{path} snapshot did not become current: {payload.get('_cache')}")
+                time.sleep(0.01)
+                result = b"".join(self.app(env, start))
+                payload = json.loads(result)
+        return payload, headers
 
     def login(self, username, password):
         payload = json.dumps({"username": username, "password": password}).encode()

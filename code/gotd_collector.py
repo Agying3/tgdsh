@@ -36,12 +36,21 @@ class GroupSpec:
     peer: str
     name: str = ""
     enabled: bool = True
+    identity: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
 class BatchResult:
     items: list[dict[str, Any]]
     report: list[dict[str, Any]]
+
+
+def group_spec(row):
+    ident = str(row.get('id') or '')
+    kind = row.get('type')
+    if (ident or kind) and (not ident.isdigit() or kind not in ('chat','channel')):
+        raise ValueError('invalid group identity')
+    return GroupSpec(row['peer'].strip(), str(row.get('name') or ''), identity=(kind,ident) if ident else None)
 
 
 def load_groups(path: str | Path) -> list[GroupSpec]:
@@ -56,7 +65,7 @@ def load_groups(path: str | Path) -> list[GroupSpec]:
         if not peer or peer in seen:
             continue
         seen.add(peer)
-        result.append(GroupSpec(peer, str(value.get("name") or "")))
+        result.append(group_spec(value))
     return result
 
 
@@ -233,9 +242,12 @@ class GotdCollector:
     def collect_batch(self, groups: Iterable[GroupSpec], db_path: str | Path, *, limit: int = DEFAULT_LIMIT,
                       discover: bool = True, verify_groups: bool = False) -> BatchResult:
         groups = list(groups)
-        resolved = {}
+        resolved, targets = {}, {}
         if verify_groups:
-            resolved = {group.peer: key for key, group in resolve_groups(groups, self.process.read("chats")).items()}
+            chats = self.process.read("chats")
+            resolved = {group.peer: key for key, group in resolve_groups(groups, chats).items()}
+            targets = {peer_key(c['peer']): c['peer'].get('username') or 'id:' + str(c['peer']['id'])
+                       for c in chats if peer_key(c.get('peer'))}
         elif discover:
             self.discover()
         store = TelegramStore(db_path)
@@ -249,7 +261,8 @@ class GotdCollector:
                         report.append({"peer": group.peer, "status": "failed", "error": "group_identity_not_resolved",
                                        "cursor": cursor})
                         continue
-                    raw = self.process.read("history", peer=group.peer, limit=limit, expected_peer=resolved.get(group.peer))
+                    target = targets[resolved[group.peer]] if verify_groups else group.peer
+                    raw = self.process.read("history", peer=target, limit=limit, expected_peer=resolved.get(group.peer))
                     normalized = [
                         normalize_message(row, group)
                         for row in raw
@@ -292,7 +305,7 @@ def resolve_groups(groups: Iterable[GroupSpec], chats: list[dict]) -> dict[tuple
     for row in chats:
         peer = row.get("peer")
         key = peer_key(peer)
-        if key is None:
+        if key is None or row.get('forbidden') or row.get('left') or peer.get('forbidden') or peer.get('left'):
             continue
         aliases.setdefault(f"id:{key[1]}", set()).add(key)
         username = peer.get("username")
@@ -303,6 +316,8 @@ def resolve_groups(groups: Iterable[GroupSpec], chats: list[dict]) -> dict[tuple
         # {意图：兼容本机旧配置的裸用户名，继续用原配置值写入游标和去重键。}
         alias = group.peer.casefold().removeprefix("@")
         keys = aliases.get(alias, set())
+        if group.identity:
+            keys = {group.identity} & aliases.get(f"id:{group.identity[1]}", set())
         if len(keys) == 1:
             mapping.setdefault(next(iter(keys)), group)
     return mapping
@@ -339,8 +354,7 @@ class GotdWatchService:
             self.on_status(group.peer, status, error)
 
     def _read_events(self, proc):
-        seen = False
-        rejected_peers = set()
+        seen = set()
         for line in proc.stdout:
             for event in parse_jsonl(line):
                 peer = event.get("peer")
@@ -366,17 +380,13 @@ class GotdWatchService:
                     item = normalize_message(message, group)
                 except TgCliProtocolError as exc:
                     self.on_status(group.peer, "event_rejected", str(exc))
-                    rejected_peers.add(peer_key(peer))
+                    seen.discard(peer_key(peer))
                     continue
-                if not seen:
+                if peer_key(peer) not in seen:
                     self.on_status(group.peer, "watching", None)
-                    seen = True
-                    rejected_peers.discard(peer_key(peer))
-                elif peer_key(peer) in rejected_peers:
-                    self.on_status(group.peer, "watching", None)
-                    rejected_peers.discard(peer_key(peer))
+                    seen.add(peer_key(peer))
                 self.on_message(item)
-        return seen
+        return bool(seen)
 
     def _run(self):
         delay = self.reconnect_delay

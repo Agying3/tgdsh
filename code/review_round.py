@@ -43,10 +43,12 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-def queue_candidates(conn: sqlite3.Connection, queue, *, threshold: float = 0.50) -> int:
+def queue_candidates(conn: sqlite3.Connection, queue, *, threshold: float = 0.50, allowed_groups=None) -> int:
     """Persist candidates above the configured review threshold."""
     added = 0
     for candidate in candidates(conn, threshold=threshold):
+        if allowed_groups is not None and str(candidate['group_peer']).lstrip('@').casefold() not in allowed_groups:
+            continue
         key = (str(candidate["group_peer"]), str(candidate["message_id"]), str(candidate["sender_peer"]))
         queue.db.execute("BEGIN IMMEDIATE")
         try:

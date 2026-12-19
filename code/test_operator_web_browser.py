@@ -3,6 +3,7 @@ import os
 import json
 import datetime as dt
 import threading
+import time
 import unittest
 from pathlib import Path
 from wsgiref.simple_server import make_server, WSGIRequestHandler, WSGIServer
@@ -39,7 +40,8 @@ class BrowserTests(unittest.TestCase):
                 row = dict(group='first',name='资源讨论组' * 8, messages=18000, targets=22, up=18, down=4,
                            completed=17600, doneUp=17600, doneDown=None, pending=15, inputs=20000000,
                            skippedUp=13000, skippedDown=0, auto='B', grade='B', manual=None)
-                return route.fulfill(json=dict(groups=[row,dict(row,group='other',name='测试群')],unassigned=10,outside=0))
+                return route.fulfill(json=dict(groups=[row,dict(row,group='other',name='测试群')],unassigned=10,outside=0,
+                                               _cache={'ready':True,'stale':False,'refreshing':False}))
             if path.startswith('api/'):
                 return route.fulfill(status=503,json={})
             return route.fulfill(path=assets / (path or 'index.html'))
@@ -157,6 +159,60 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#toast .contactStamp')).to_have_text('已联系 ✓')
             expect(page.locator('#toast strong')).to_have_text('联系人2')
             expect(page.locator('.person strong')).to_have_text('联系人4')
+            browser.close()
+
+    def test_revision_refresh_keeps_contact_action_available_and_preserves_contact(self):
+        from playwright.sync_api import sync_playwright, expect
+        static = Path(__file__).parent / 'operator_web_static'
+        people = [dict(number=1, name='测试目标', groups=['测试群'], up=True, contacted=False,
+                       facts={}, time='2026-12-16T09:00:00Z')]
+        reads = {'people': 0, 'revision': 0}
+        stalled_roster, contact_calls = [], []
+
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/people':
+                reads['people'] += 1
+                snapshot = [dict(person) for person in people]
+                if reads['people'] == 2:
+                    stalled_roster.append((route, snapshot))
+                    return
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':snapshot})
+            if path == 'api/revision':
+                reads['revision'] += 1
+                return route.fulfill(json={'revision':'v1' if reads['revision'] == 1 else 'v2'})
+            if path == 'api/people/1/contact':
+                contact_calls.append(path)
+                people[0]['contacted'] = True
+                return route.fulfill(json={'contacted':True})
+            if path.startswith('api/people/'):
+                return route.fulfill(json={'sources':[], 'notes':[], 'fields':[]})
+            if path.startswith('api/'):
+                return route.fulfill(status=503, json={})
+            return route.fulfill(path=static / (path or 'index.html'))
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            page.set_default_timeout(7000)
+            page.route('**/*', serve)
+            page.goto('http://panel.test/')
+            expect(page.locator('#mark')).to_be_enabled()
+            # Revision is polled every two seconds; the next token causes one roster read.
+            deadline = time.monotonic() + 8
+            while not stalled_roster and time.monotonic() < deadline:
+                page.wait_for_timeout(100)
+            self.assertEqual(len(stalled_roster), 1)
+            expect(page.locator('#mark')).to_be_enabled()
+            page.click('#mark')
+            expect(page.locator('#toast .contactStamp')).to_have_text('已联系 ✓')
+            self.assertEqual(contact_calls, ['api/people/1/contact'])
+            self.assertEqual(len(stalled_roster), 1)
+            route, stale_snapshot = stalled_roster.pop()
+            self.assertFalse(stale_snapshot[0]['contacted'])
+            route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':stale_snapshot})
+            expect(page.locator('#rows .person')).to_have_count(0)
+            self.assertTrue(people[0]['contacted'])
             browser.close()
 
     def test_panel_motion_and_confirmed_states(self):
@@ -427,6 +483,7 @@ class BrowserTests(unittest.TestCase):
             db.execute('UPDATE upstream_profiles SET current_details_json=? WHERE sender_peer=?', (json.dumps(details),'101'))
             db.execute("INSERT OR REPLACE INTO telegram_sender_names(sender_peer,username) VALUES('100','sunny_cloud')")
         data.config.stop.touch()
+        expected_up_pending = web.operator_monitor.snapshot(data.config)['upPending']
         web.runtime.write_status(data.config, phase='stopping', watch_groups={'group':{'status':'watching'}},
             analysis_pipelines={'upstream':True,'downstream':True}, upstream={'pending':93,'failed':2},
             jev_backlog={'pending':12000}, review={'queue':{'pending':3}}, phase_since=1700000000)
@@ -700,11 +757,13 @@ class BrowserTests(unittest.TestCase):
                 self.assertTrue(page.locator('.stage').evaluate_all("""els => els.every(el =>
                     el.scrollWidth <= el.clientWidth+1 && el.getBoundingClientRect().right <= innerWidth)"""))
             page.locator('.stage').first.click()
-            expect(page.locator('#stageInfo')).to_contain_text('上游队列待处理：93 条')
+            expected = '未记录' if expected_up_pending is None else f"{expected_up_pending:,} 条"
+            expect(page.locator('#stageInfo')).to_contain_text(f'上游队列待处理：{expected}')
             expect(page.locator('#stageInfo')).to_contain_text('下游最近一批：未记录')
             expect(page.locator('#scope')).to_have_text('最后一次运行记录')
             expect(page.locator('.metric')).to_have_count(4)
-            expect(page.locator('#alerts')).to_contain_text('上游队列')
+            # A stopped worker's old 'failed: 2' is superseded by the current empty database queue.
+            expect(page.locator('#alerts')).to_be_hidden()
             controls = []
             running = False
             login_state = 'scan'
@@ -849,6 +908,7 @@ class BrowserTests(unittest.TestCase):
             page.locator('.other .choiceOption').first.click()
             expect(page.locator('.links a')).to_have_attribute('href','https://t.me/resgroup/1')
             page.click('#groupsTab')
+            page.get_by_text('按来源找人',exact=True).click()
             page.locator('.group').filter(has_text='AI 资源交流群').click()
             expect(page.locator('.person')).to_have_count(8)
             page.click('#settingsTab')
@@ -877,4 +937,75 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('#login')).to_be_visible()
             expect(page.locator('.person')).to_have_count(0)
             self.assertEqual(errors, [])
+            browser.close()
+
+    def test_group_desk_filters_edits_and_latency(self):
+        from playwright.sync_api import sync_playwright, expect
+        assets = Path(__file__).parent / 'operator_web_static'
+        saved, errors = [], []
+        rows = [dict(peer='group'+str(i), name='技术交流 '+str(i) if i else '小星球 AI · CCmax 交流群',
+                     folders=['常看' if i%2==0 else '合作'], readable=True, enabled=i<18,strict_prefilter=False,
+                     listening='监听中' if i<18 else '未监听',scans=['下游'] if i<18 else [],
+                     messages=4800, targets=27, up=13, down=14, completed=4600, inputs=250300, pending=2,
+                     skippedUp=14, skippedDown=43, grade='A') for i in range(40)]
+        def serve(route):
+            path=route.request.url.removeprefix('http://panel.test/')
+            if path=='api/people':
+                return route.fulfill(json={'csrf':'test','user':{'role':'admin'},'people':[]})
+            if path.startswith('api/groups?period='):
+                return route.fulfill(json=dict(groups=rows,folders=['常看','合作'],inventoryAt=1797681111,
+                    membershipKnown=True,inventoryCount=40,inventoryRefresh={},running=True,revision='abc',
+                    configReload={'status':'applied'},_cache={'ready':True}))
+            if path=='api/groups/config':
+                saved.append(route.request.post_data_json)
+                for row,update in zip(rows,saved[-1]['groups']):
+                    row.update(update)
+                return route.fulfill(json={})
+            if path.startswith('api/'):
+                return route.fulfill(status=503,json={})
+            return route.fulfill(path=assets / (path or 'index.html'))
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge',headless=True)
+            page=browser.new_page(viewport={'width':1240,'height':900})
+            page.on('pageerror',lambda error:errors.append(str(error)))
+            page.route('**/*',serve)
+            page.goto('http://panel.test/')
+            page.click('#groupsTab')
+            expect(page.locator('.gdRow')).to_have_count(40)
+            for width in [1240,390,320]:
+                page.set_viewport_size({'width':width,'height':820})
+                for dark in [False,True]:
+                    page.evaluate("dark=>document.body.classList.toggle('night',dark)",dark)
+                    expect(page.locator('.gdRow').first).to_be_visible()
+                    self.assertTrue(page.locator('#content,.groupDesk,.gdList,.gdTop,.gdRow,.gdFoot').evaluate_all(
+                        "els=>els.every(el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1)"))
+                    if os.getenv('GROUP_SCREEN_DIR') and (width,dark) in ((1240,False),(390,True)):
+                        page.screenshot(animations='disabled',path=str(Path(os.environ['GROUP_SCREEN_DIR'])/f'desk-{width}.png'))
+            page.locator('.gdTab').nth(1).click()
+            expect(page.locator('.gdRow:visible')).to_have_count(20)
+            page.locator('.gdRow:visible').first.get_by_text('严格',exact=True).click()
+            page.click('.gdControls [data-period="30"]')
+            expect(page.locator('.gdControls [data-period="30"]')).to_have_attribute('aria-pressed','true')
+            page.fill('.gdControls input','技术交流 20')
+            expect(page.locator('.gdRow:visible')).to_have_count(1)
+            page.locator('.gdRow:visible').get_by_text('监听',exact=True).click()
+            page.click('.gdFoot .primary')
+            expect(page.locator('.gdFoot .primary')).to_be_disabled()
+            page.wait_for_function("document.querySelector('.gdFoot .model-pick').hidden")
+            self.assertEqual(len(saved[0]['groups']),40)
+            self.assertTrue(saved[0]['groups'][0]['strict_prefilter'])
+            self.assertTrue(saved[0]['groups'][20]['enabled'])
+            self.assertTrue(saved[0]['groups'][1]['enabled'])
+            timings=page.evaluate("""() => {
+                const q=document.querySelector('.gdControls input'),t=[];
+                for(let i=0;i<24;i++){
+                  q.value=i%2?'技术交流':'';
+                  const start=performance.now();
+                  q.dispatchEvent(new Event('input'));
+                  t.push(performance.now()-start);
+                }
+                return t.sort((a,b)=>a-b)[22];
+            }""")
+            print('40 rows search handler p95 ms',timings)
+            self.assertFalse(errors)
             browser.close()

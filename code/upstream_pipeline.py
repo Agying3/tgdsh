@@ -362,7 +362,8 @@ class UpstreamPipeline:
     # @ADR-0006：共享采集、独立队列和账号档案，防止下游 processed 状态影响上游分析。
     """
     def __init__(self, db: str | Path, outbox: str | Path, *, threshold=DEFAULT_THRESHOLD,
-                 allowed_groups=None):
+                 allowed_groups=None, exact_peers=False):
+        self.exact_peers = exact_peers
         self.db_path, self.outbox, self.threshold = str(db), str(outbox), float(threshold)
         self.allowed_groups = None if allowed_groups is None else {str(value).lstrip("@").casefold() for value in allowed_groups}
         self.db = sqlite3.connect(self.db_path, timeout=10)
@@ -458,7 +459,7 @@ class UpstreamPipeline:
                 output.append(_format_card(profile, items))
         return "\n\n".join(output)
 
-    def process_batch(self, items, *, classify, review, limit=50, workers=1):
+    def process_batch(self, items, *, classify, review, limit=50, workers=1, strict_peers=()):
         """Persist first, retry failures later, and enqueue only evidence-backed cards."""
         for raw in items:
             if not str(raw.get("text") or "").strip():
@@ -471,7 +472,7 @@ class UpstreamPipeline:
                             (*key, json.dumps(sanitize_record(item), ensure_ascii=False)))
         self.db.commit()
         scope, params = self._scope("q.group_peer", "g.handle")
-        skipped = queue_prefilter.sweep(self.db, upstream=True, scope=scope, params=params)
+        skipped = queue_prefilter.sweep(self.db, upstream=True, scope=scope, params=params, strict_peers=strict_peers)
         queue_prefilter.expire_backlog(self.db, upstream=True, scope=scope, params=params)
         # @ADR-0006：反复失败的旧消息不能占满整批，同时给到期重试留出位置。
         limit = max(0, int(limit))
@@ -602,6 +603,8 @@ class UpstreamPipeline:
         if not self.allowed_groups:
             return " AND 0", []
         slots = ",".join("?" for _ in self.allowed_groups)
+        if self.exact_peers:
+            return f" AND lower(ltrim({peer},'@')) IN ({slots})", sorted(self.allowed_groups)
         return (f" AND (lower(ltrim({peer},'@')) IN ({slots}) OR lower(ltrim({handle},'@')) IN ({slots}))",
                 sorted(self.allowed_groups) * 2)
 

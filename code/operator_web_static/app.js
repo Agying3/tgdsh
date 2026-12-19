@@ -664,7 +664,9 @@ const lanes = [...$('lanes').children], tabs = [...$('states').children];
 const actions = document.querySelector('.actions');
 lanes.forEach(el => el.append(node('small')));
 document.querySelectorAll('.mail').forEach(el => el.append($('envelope').content.cloneNode(true)));
-let csrf = '', epoch = 0, timer, refreshing = false, saving = false;
+let csrf = '', epoch = 0, timer, refreshing = false, saving = false, refreshQueued = false;
+let revisionTimer, revisionDebounce, currentRevision = '', contactEpoch = 0, revisionChecking = false;
+const contactVersions = new Map();
 let people = [], matches = [], selected, lane = 'all', state = 'todo', readVersion = 0;
 let role = 'admin', username = 'operator', identityMode = 'all';
 const selectedNumbers = new Set();
@@ -680,7 +682,9 @@ function tick() { $('clock').textContent = new Date().toTimeString().slice(0, 5)
 tick(); setInterval(tick, 1000);
 function showLogin(message = '') {
   services = null; checking = expandedService = healthNotice = ''; renderHealth();
-  epoch++; readVersion++; recentQueries.length = 0; setBadge(0);
+  epoch++; readVersion++; clearTimeout(revisionTimer); clearTimeout(revisionDebounce);
+  revisionTimer = revisionDebounce = null; currentRevision = ''; refreshQueued = false;
+  recentQueries.length = 0; setBadge(0);
   csrf = ''; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
   newNumbers.clear(); resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
   activeStage = -1; $('petNote').hidden = $('stageInfo').hidden = true;
@@ -895,16 +899,23 @@ $('max').onclick = () => {
   $('max').textContent = max ? '❐' : '□';
 };
 function busy() {
-  $('refresh').disabled = $('close').disabled = $('mark').disabled = saving || refreshing;
+  $('refresh').disabled = $('close').disabled = saving || refreshing;
+  $('mark').disabled = saving;
   updateBulkToolbar();
 }
 async function refresh(auto = false) {
-  if (refreshing || saving) return;
-  const version = epoch, first = !csrf;
+  if (refreshing || saving) { if (auto) refreshQueued = true; return; }
+  const version = epoch, first = !csrf, contactVersionAtStart = new Map(contactVersions);
   refreshing = true; busy();
   try {
     const result = await api('people');
     if (version !== epoch) return;
+    for (const p of result.people) {
+      if ((contactVersions.get(p.number) || 0) > (contactVersionAtStart.get(p.number) || 0)) {
+        const local = people.find(old => old.number === p.number);
+        if (local) p.contacted = local.contacted;
+      }
+    }
     csrf = result.csrf;
     role = result.user?.role || 'admin'; username = result.user?.username || 'operator';
     document.body.dataset.role = role;
@@ -948,9 +959,40 @@ async function refresh(auto = false) {
       $('login').hidden = true; $('loading').hidden = false;
       $('loading').replaceChildren(e.message, button('重试', () => refresh()));
     }
-  } finally { refreshing = false; busy(); }
+  } finally {
+    refreshing = false; busy();
+    if (csrf && !revisionTimer && !revisionChecking) checkRevision();
+    if (refreshQueued && csrf) { refreshQueued = false; setTimeout(() => refresh(true), 0); }
+  }
 }
-setInterval(() => { if (csrf && !document.hidden) refresh(true); }, 30000);
+function scheduleRevisionCheck(delay = 2000) {
+  clearTimeout(revisionTimer);
+  revisionTimer = csrf ? setTimeout(() => { revisionTimer = null; checkRevision(); }, delay) : null;
+}
+async function checkRevision() {
+  if (!csrf) return;
+  if (document.hidden || revisionChecking) { scheduleRevisionCheck(); return; }
+  const version = epoch;
+  revisionChecking = true;
+  try {
+    const result = await api('revision');
+    if (version !== epoch) return;
+    if (!currentRevision) currentRevision = result.revision;
+    else if (currentRevision !== result.revision) {
+      currentRevision = result.revision;
+      window.dispatchEvent(new CustomEvent('tgdsh:revision', {detail:{revision:currentRevision}}));
+      clearTimeout(revisionDebounce);
+      revisionDebounce = setTimeout(() => refresh(true), 250);
+    }
+  } catch {}
+  finally {
+    revisionChecking = false;
+    if (csrf && version === epoch) scheduleRevisionCheck();
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && csrf) { clearTimeout(revisionTimer); revisionTimer = null; checkRevision(); }
+});
 $('sign').onsubmit = async event => {
   event.preventDefault(); const submit = $('sign').querySelector('button');
   submit.disabled = true; $('error').textContent = '';
@@ -1150,7 +1192,8 @@ $('settingsTab').onclick = () => {
   items.push(button('退出登录', () => { $('dialog').close(); $('close').click(); },'logout'));
   popup('显示设置', ...items);
 };
-$('groupsTab').onclick = () => {
+$('groupsTab').onclick = () => role === 'admin' ? groupDesk() : groupRank();
+function sourceGroups() {
   const groups = new Map();
   for (const p of people.filter(p => p.contacted === (state === 'done'))) {
     for (const g of p.groups) groups.set(g, (groups.get(g) || 0) + 1);
@@ -1161,8 +1204,8 @@ $('groupsTab').onclick = () => {
     },'group');
     row.append(node('small','',n + ' 人')); return row;
   });
-  popup('来源群聊 · ' + (state === 'done' ? '已联系' : '未联系'), button('群聊价值排行', () => groupRank(), 'primary'), ...(rows.length ? rows : ['暂无群聊记录']));
-};
+  popup('来源群聊 · ' + (state === 'done' ? '已联系' : '未联系'), button('返回群聊',groupDesk,'primary'), ...(rows.length ? rows : ['暂无群聊记录']));
+}
 function stamp(time, full = false) {
   if (!time) return '';
   const d = new Date(time), t = d.toTimeString().slice(0,5);
@@ -1260,7 +1303,7 @@ function updateBulkToolbar() {
   $('selectLabel').textContent = matches.length > maxSelected ? `选前 ${maxSelected} 位` : '选择当前结果';
   $('selectionCount').textContent = `已选 ${count} 位`;
   $('bulkAction').textContent = state === 'todo' ? '批量标记已联系' : '批量恢复未联系';
-  $('bulkAction').disabled = saving || refreshing || count === 0;
+  $('bulkAction').disabled = saving || count === 0;
   $('selectVisible').disabled = saving || !limit;
   $('selectVisible').checked = limit > 0 && count === limit;
   $('selectVisible').indeterminate = count > 0 && count < limit;
@@ -1422,7 +1465,7 @@ function mobileSwipe(container, list) {
   container.addEventListener('pointerdown', e => {
     cancel();
     if (e.pointerType !== 'touch' || !e.isPrimary || innerWidth > 720 ||
-        e.clientX < 32 || e.clientX > innerWidth-32 || saving || refreshing ||
+        e.clientX < 32 || e.clientX > innerWidth-32 || saving ||
         e.target.closest('a,input,summary,.picker,button:not(.personMain)')) return;
     const row = e.target.closest('.personMain');
     if (list && (!row || role !== 'admin' || state !== 'todo')) return;
@@ -1446,7 +1489,7 @@ function mobileSwipe(container, list) {
     if (!from) return;
     const dx = e.clientX-from.x;
     const valid = from.id === e.pointerId && from.el.isConnected && (from.offset || e.timeStamp-from.time <= 650) &&
-      window.getSelection().isCollapsed && Math.abs(e.clientY-from.y) <= 34 && !saving && !refreshing && innerWidth <= 720;
+      window.getSelection().isCollapsed && Math.abs(e.clientY-from.y) <= 34 && !saving && innerWidth <= 720;
     if (!valid || dx >= -90 || role !== 'admin' || state !== 'todo' || (!list && selected !== from.number) ||
         !matches.some(p => p.number === from.number && !p.contacted)) {
       reset(from);
@@ -1474,7 +1517,7 @@ function celebrateClear(changed) {
   empty.prepend(flag,node('b','clearTitle','ALL CLEAR!'));
 }
 async function bulkContact() {
-  if (saving || refreshing || !csrf) return;
+  if (saving || !csrf) return;
   const numbers = matches.filter(p => selectedNumbers.has(p.number)).map(p => p.number);
   if (!numbers.length) return;
   const contacted = state === 'todo';
@@ -1497,7 +1540,7 @@ async function bulkContact() {
   finally { saving = false; busy(); }
 }
 async function mark(number, contacted, undo = false) {
-  if (saving || refreshing || !csrf) return;
+  if (saving || !csrf) return;
   const version = epoch, p = people.find(x => x.number === number);
   if (!p) return;
   const row = $('rows').querySelector(`[data-number="${number}"]`);
@@ -1522,6 +1565,7 @@ async function mark(number, contacted, undo = false) {
     if (version !== epoch) return;
     const cleared = !p.contacted && result.contacted;
     p.contacted = result.contacted;
+    contactVersions.set(number, ++contactEpoch);
     // 盖章跟随本次保存的账号，切换详情不用等动画，也不会把章盖到下一位身上。
     render(undo ? number : selected === number ? nextNumber() : selected, false, true, p, preview);
     renderPipeline(lastStatus,$('flowScope').textContent);
@@ -1534,6 +1578,7 @@ async function mark(number, contacted, undo = false) {
   finally {
     row?.removeAttribute('aria-busy'); $('mark').removeAttribute('aria-busy');
     saving = false; busy();
+    if (refreshQueued && csrf) { refreshQueued = false; setTimeout(() => refresh(true), 0); }
   }
 }
 $('mark').onclick = () => mark(selected, state === 'todo');
