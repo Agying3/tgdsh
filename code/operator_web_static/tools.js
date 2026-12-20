@@ -168,7 +168,7 @@ $('smart').onclick = () => {
 $('statsTab').onclick = () => {
   const box = node('section','statistics'), periods = node('div','stat-periods'), content = node('div','stat-content');
   box.append(periods,content); popup('数据统计 / stats.exe',box);
-  let version = 0, retryTimer = null, activeSuffix = '', renderedSuffix = null;
+  let version = 0, retryTimer = null, activeSuffix = '', renderedSuffix = null, renderedSignature = '';
   const cacheMessage = meta => {
     if (!meta) return null;
     if (!meta.ready) return node('p','stat-cache pending','正在后台计算，页面会自动更新…');
@@ -207,7 +207,10 @@ $('statsTab').onclick = () => {
         showCacheNotice('正在后台计算，页面会自动更新…','pending');
         schedule(result._cache); return;
       }
-      render(result); schedule(result._cache);
+      const signature = JSON.stringify([suffix,result.days,result.groups,result.jev,result.reviews,result.total,result.contacted,
+        result.newPeople,result.newContacted,result.newWithUsername,result.groupCount,result.monthly]);
+      if (signature !== renderedSignature) { renderedSignature = signature; render(result); }
+      schedule(result._cache);
     } catch (e) {
       if (current === version && box.isConnected) {
         if (renderedSuffix === suffix) showCacheNotice(e.message,'failed');
@@ -374,7 +377,7 @@ function groupRank(initial = '7') {
   guide.append(summary,node('p','','按入库消息计算，同群同账号只算一次。每千条确认目标 ≥5 为 A，≥1 为 B，其余为 C。少于 200 条或处理不足 80% 暂列观察。待判断不计产出。处理进度取有处理记录的方向中较低的一项，未入队和过期不算完成。'),
     node('p','','输入 Token 按请求时间归给实际发起群，缓存不重复计。历史未归属用量不摊派。手动等级跨周期保存，只调整排行，不会停采或跳过消息。'),note);
   box.append(periods,guide,status,list); popup('群聊价值排行 / rank.exe',box);
-  let version = 0, saving = false, retryTimer = null, activeKey = initial, renderedKey = null;
+  let version = 0, saving = false, retryTimer = null, activeKey = initial, renderedKey = null, renderedSignature = '';
   const cacheMessage = meta => {
     if (!meta) return '';
     if (!meta.ready) return '正在后台计算，页面会自动更新…';
@@ -452,7 +455,9 @@ function groupRank(initial = '7') {
       if (!meta?.ready) { status.textContent = '正在后台计算，页面会自动更新…'; schedule(meta); return; }
       const message = cacheMessage(meta);
       status.textContent = `${message ? message+'　' : ''}共 ${data.groups.length} 个群 · 同等级按每千条产出排序`;
-      draw(data); renderedKey = key; schedule(meta);
+      const signature = JSON.stringify([key,data.groups,data.unassigned,data.outside]);
+      if (signature !== renderedSignature) { renderedSignature = signature; draw(data); }
+      renderedKey = key; schedule(meta);
     } catch (e) {
       if (current === version && box.isConnected) {
         status.textContent = e.message;
