@@ -136,6 +136,7 @@ class Follow(unittest.TestCase):
         rt.service_group_controls(state)
         rt.service_group_controls(state)
         self.assertEqual(rt.gotd.discover.call_count,2)
+        self.assertLess(rt._next_follow-wr.time.monotonic(),60)
         self.assertEqual(len(rt.watcher.groups),3)
         groups.request_inventory_refresh(self.cfg,'admin')
         rt.service_group_controls(state)

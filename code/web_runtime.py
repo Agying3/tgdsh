@@ -893,8 +893,11 @@ class WebRuntime:
             def discover():
                 with self.telegram_access():
                     return self.gotd.discover(directory=True)
-            operator_groups.refresh(self.config, discover, read_telegram_folders)
-            self._next_follow = time.monotonic() + 900
+            refreshed = operator_groups.refresh(self.config, discover, read_telegram_folders)
+            # A transient gotd timeout must not suppress folder reconciliation
+            # for a full interval. Keep the last valid watch mapping and retry
+            # soon, while successful snapshots retain the 15-minute cadence.
+            self._next_follow = time.monotonic() + (900 if refreshed.get('status') == 'done' else 30)
             self._follow = follow
         if not follow:
             self._follow = None
