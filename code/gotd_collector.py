@@ -12,6 +12,7 @@ import logging
 import subprocess
 import threading
 import time
+import gotd_folders
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -208,6 +209,17 @@ class TgCliProcess:
                 raise TgCliProtocolError("history response could not verify the peer") from exc
         return parse_jsonl(output)
 
+    def folder_directory(self):
+        argv = build_argv(self.executable, 'folders', prefix=self.prefix)
+        argv.insert(-2, '--debug-invoker')
+        try:
+            response = self.runner(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   encoding='utf-8', check=True, shell=False, timeout=30,
+                                   creationflags=BACKGROUND_FLAGS)
+            return gotd_folders.parse_directory(response.stdout)
+        except (subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            raise TgCliProtocolError('folder directory unavailable') from None
+
     def open_watch(self, peer: str | None = None):
         argv = build_argv(self.executable, "watch", peer=peer, prefix=self.prefix)
         return self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -219,7 +231,10 @@ class GotdCollector:
     def __init__(self, executable: str | Path = "tg.exe", *, process: TgCliProcess | None = None, prefix: list[str] | None = None):
         self.process = process or TgCliProcess(executable, prefix=prefix)
 
-    def discover(self) -> dict[str, list[dict[str, Any]]]:
+    def discover(self, *, directory=False) -> dict[str, Any]:
+        if directory:
+            return {"folders": self.process.folder_directory(), "chats": self.process.read("chats"),
+                    "membershipKnown": True}
         return {"folders": self.process.read("folders"), "chats": self.process.read("chats")}
 
     def watch(self, peer: str):

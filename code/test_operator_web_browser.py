@@ -955,6 +955,8 @@ class BrowserTests(unittest.TestCase):
             if path.startswith('api/groups?period='):
                 return route.fulfill(json=dict(groups=rows,folders=['常看','合作'],inventoryAt=1797681111,
                     membershipKnown=True,inventoryCount=40,inventoryRefresh={},running=True,revision='abc',
+                    followOptions=[dict(id=5,title='🤢',count=20)],
+                    followFolder=dict(id=5,title='🤢') if saved and saved[-1].get('followFolder') else None,
                     configReload={'status':'applied'},_cache={'ready':True}))
             if path=='api/groups/config':
                 saved.append(route.request.post_data_json)
@@ -972,6 +974,13 @@ class BrowserTests(unittest.TestCase):
             page.goto('http://panel.test/')
             page.click('#groupsTab')
             expect(page.locator('.gdRow')).to_have_count(40)
+            page.click('.gdFollow .choiceTrigger')
+            page.locator('.gdFollow .choiceOption').last.click()
+            expect(page.locator('.gdFoot .primary')).to_be_enabled()
+            page.click('.gdFoot .model-pick')
+            expect(page.locator('.gdFollow .choiceTrigger')).to_have_text('手动选择')
+            page.click('.gdFollow .choiceTrigger')
+            page.locator('.gdFollow .choiceOption').last.click()
             for width in [1240,390,320]:
                 page.set_viewport_size({'width':width,'height':820})
                 for dark in [False,True]:
@@ -993,6 +1002,8 @@ class BrowserTests(unittest.TestCase):
             expect(page.locator('.gdFoot .primary')).to_be_disabled()
             page.wait_for_function("document.querySelector('.gdFoot .model-pick').hidden")
             self.assertEqual(len(saved[0]['groups']),40)
+            self.assertEqual(saved[0]['followFolder'],5)
+            expect(page.locator('.gdFollow small')).to_contain_text('15 分钟')
             self.assertTrue(saved[0]['groups'][0]['strict_prefilter'])
             self.assertTrue(saved[0]['groups'][20]['enabled'])
             self.assertTrue(saved[0]['groups'][1]['enabled'])

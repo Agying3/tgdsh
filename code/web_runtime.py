@@ -501,6 +501,11 @@ def select_folder_groups(config, folder: dict, *, validate=None) -> list[dict]:
                 "groups": available, "interval_seconds": config.interval,
                 "threshold": config.threshold, "context_before": config.context,
                 "context_after": config.context, "target_profile": config.target_profile}
+    if old.get('follow_folder', {}).get('id') != folder.get('id'):
+        document.pop('follow_folder', None)
+    elif old.get('follow_folder'):
+        for group in available:
+            group['follow_managed'] = True
     if validate:
         validate(available)
     operator_groups.publish(config, document, expected=version)
@@ -577,6 +582,8 @@ class WebRuntime:
         self._group_lock = threading.Lock()
         self._failed_version = None
         self._retry_groups = 0
+        self._follow = None
+        self._next_follow = 0
         self.group_history = {}
         self._operator_events: list[dict] = []
         self._operator_events_lock = threading.Lock()
@@ -875,11 +882,22 @@ class WebRuntime:
                     self.watch_status = {g.peer: {'status':'connecting','failed':False} for g in groups}
 
     def service_group_controls(self, state):
-        if operator_groups.refresh_status(self.config).get('status') == 'queued':
+        try:
+            follow = operator_groups.document(self.config)[0].get('follow_folder')
+        except (ValueError, OSError):
+            follow = None
+        queued = operator_groups.refresh_status(self.config).get('status') == 'queued'
+        due = follow and not state.get('scans_paused') and (
+            follow != self._follow or time.monotonic() >= self._next_follow)
+        if queued or due:
             def discover():
                 with self.telegram_access():
-                    return self.gotd.discover()
+                    return self.gotd.discover(directory=True)
             operator_groups.refresh(self.config, discover, read_telegram_folders)
+            self._next_follow = time.monotonic() + 900
+            self._follow = follow
+        if not follow:
+            self._follow = None
         version = None
         try:
             if not self.config.groups.is_file():

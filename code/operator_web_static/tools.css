@@ -151,6 +151,16 @@ body[data-role="readonly"] #mark {display:none!important}
 .gdControls .period{min-width:48px}
 .gdControls .choiceTrigger{min-height:38px}
 .gdFolders{padding:4px 18px;gap:6px}
+.gdFollow{display:flex;align-items:center;gap:9px;margin:0 18px 4px;padding:5px 9px;border:1px solid var(--scroll);border-radius:6px;background:linear-gradient(110deg,var(--lilac),var(--paper));color:var(--heading);font-size:13px}
+.gdFollowSlot{width:clamp(150px,27%,260px);min-width:0}
+.gdFollow .picker{width:100%;min-width:0}
+.gdFollow .choiceTrigger{min-height:31px;font-size:13px;padding:4px 9px}
+.gdFollow small{font-size:12px;color:var(--body-ink)}
+@media(max-width:650px){
+  .gdFollow{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 8px;margin-inline:9px}
+  .gdFollowSlot{width:auto}
+  .gdFollow small{grid-column:1/-1}
+}
 .gdFolderChoices{overflow-x:auto;gap:6px;padding:2px 2px 5px}
 .gdTab{flex:none;min-height:30px;padding:3px 10px;font-size:13px;border:1px solid var(--scroll);border-radius:4px;background:var(--paper);color:var(--heading);white-space:nowrap}
 .gdTab[aria-pressed=true]{background:var(--lilac);color:var(--accent);font-weight:700;box-shadow:2px 2px var(--hard);border-color:var(--edge)}

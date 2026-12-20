@@ -101,3 +101,7 @@ python -m unittest test_operator_web_browser
 运行器先解析完整群映射，再在现有 watch 中替换映射，保留过去的游标键和身份绑定。失败时继续使用上一份已核实配置，重启需重新核实；无可用配置时暂停群处理。允许全部取消监听，仍保留运营私聊通道。群目录与运行状态单独读取，统计和排行使用分权限、分周期的后台缓存，首次计算与旧快照刷新均提供明确提示。匿名排行不提供目录、群名或标识。
 
 实现和验证见 `code/operator_groups.py`、`code/web_runtime.py`、`code/test_operator_groups.py`、`code/test_jev_prefilter.py` 和 `code/test_operator_web_browser.py`。
+
+### 2026-12-19 文件夹自动跟随补充
+
+自动跟随只处理完整、可验证的文件夹成员快照。目录刷新先写临时文件并原子替换，旧快照在失败时保留。群配置保存带目录版本，过期页面不能覆盖新设置。运行器每 15 分钟检查一次，首次启动或手动刷新立即检查。手动停用以 `follow_removed` 保留，下一次同步不会重新启用，直到管理员主动打开。自动加入的群标记为 `follow_managed`，文件夹移出后停用但不删除历史。

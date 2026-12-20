@@ -117,27 +117,38 @@ def read_inventory(config):
     return {'groups': [], 'folders': [], 'updated_at': None}
 
 
-def write_inventory(config, raw):
+def write_inventory(config, raw, *, follow=None):
     # @ADR-0007 只缓存目录所需字段，排除私聊、消息正文以及不完整的响应。
     if (not isinstance(raw, dict) or raw.get('folder_error') or
             any(not isinstance(raw.get(k), list) for k in ('chats', 'folders'))):
         raise ValueError('目录不完整')
     labels = {}
     folders = set()
+    explicit = {}
     for folder in raw['folders']:
         if not isinstance(folder, dict) or not (folder.get('title') or folder.get('name')):
             raise ValueError('文件夹响应无效')
         title = _safe(folder.get('title') or folder.get('name'))
         folders.add(title)
         members = folder.get('members', folder.get('chats', []))
+        if type(members) is int:
+            members = []
         if not isinstance(members, list):
             raise ValueError('文件夹成员无效')
+        keys = set()
         for member in members:
             peer = member.get('peer', member) if isinstance(member, dict) else None
             if not isinstance(peer, dict) or not peer.get('id'):
                 raise ValueError('文件夹成员无效')
             if peer.get('type') in ('chat','channel'):
-                labels.setdefault((peer['type'], str(peer['id'])), set()).add(title)
+                key = (peer['type'], str(peer['id']))
+                keys.add(key)
+                labels.setdefault(key, set()).add(title)
+        if folder.get('explicit') is True:
+            number = folder.get('id')
+            if type(number) is not int or number <= 0 or number in explicit:
+                raise ValueError('文件夹编号无效')
+            explicit[number] = (title, keys)
     rows, seen = [], set()
     for chat in raw['chats']:
         peer = chat.get('peer') if isinstance(chat, dict) else None
@@ -162,7 +173,12 @@ def write_inventory(config, raw):
                          folders=sorted(labels.get(key, set()))))
     if not rows and (not raw['chats'] or read_inventory(config)['groups']):
         raise ValueError('未收到有效群目录')
-    payload = dict(groups=rows, folders=sorted(folders), updated_at=int(time.time()),
+    readable = {(r['type'],r['id']) for r in rows}
+    choices = [dict(id=i, title=name, members=sorted(ids)) for i,(name,ids) in explicit.items()
+               if ids and ids <= readable]
+    if follow and not any(f['id']==follow['id'] and f['title']==follow['title'] for f in choices):
+        raise ValueError('跟随的文件夹为空、已更名或群目录不完整')
+    payload = dict(groups=rows, folders=sorted(folders), followFolders=choices, updated_at=int(time.time()),
                    membershipKnown=bool(raw.get('membershipKnown') or labels or not folders))
     _atomic(inventory_path(config), payload)
     return payload
@@ -192,8 +208,10 @@ def request_inventory_refresh(config, username):
 def refresh(config, discover, web_folders):
     refresh_status(config, {'status':'running', 'updated_at':int(time.time())})
     try:
+        doc, version = document(config)
+        follow = doc.get('follow_folder')
         raw = discover()
-        if not any(f.get('members') or f.get('chats') for f in raw['folders']):
+        if not follow and not raw.get('membershipKnown') and not any(f.get('members') or f.get('chats') for f in raw['folders']):
             try:
                 extra = web_folders(config)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
@@ -202,8 +220,10 @@ def refresh(config, discover, web_folders):
                 raw = dict(raw, folders=raw['folders'] + extra, membershipKnown=True)
             elif read_inventory(config).get('membershipKnown') and read_inventory(config)['folders']:
                 raise ValueError('文件夹来源暂时不可用')
-        write_inventory(config, raw)
+        inventory = write_inventory(config, raw, follow=follow)
         result = {'status':'done'}
+        if follow:
+            result.update(sync_follow(config, follow, version, inventory))
     except Exception as exc:
         result = {'status':'failed', 'error':type(exc).__name__}
     return refresh_status(config, dict(result, updated_at=int(time.time())))
@@ -230,8 +250,9 @@ def saved_folders(config):
         return {}
 
 
-def catalog(config):
-    inventory = read_inventory(config)
+def catalog(config, inventory=None):
+    if inventory is None:
+        inventory = read_inventory(config)
     historical = {} if inventory.get('membershipKnown') else saved_folders(config)
     raw, version = document(config)
     by_key = {alias(r['peer']): r for r in raw['groups']}
@@ -268,9 +289,39 @@ def catalog(config):
     return raw, version, revision, inventory, rows
 
 
+def sync_follow(config, follow, version, inventory):
+    # @ADR-0007 只有本次在线查全的群 ID 可以改变监听。手动停用和自动移出分开记录。
+    doc, current, _, _, rows = catalog(config, inventory)
+    if current != version:
+        raise Conflict('同步期间配置已更改')
+    folder = next(f for f in inventory['followFolders'] if f['id'] == follow['id'])
+    members = set(map(tuple, folder['members']))
+    old = {g['peer']:g for g in doc['groups']}
+    added = removed = 0
+    for item in rows:
+        key = item['peer']
+        entry = old.get(key)
+        if (item.get('type'), item.get('id')) in members:
+            if entry is None:
+                entry = {'peer':key, 'enabled':True, 'strict_prefilter':False}
+                doc['groups'].append(entry)
+                added += 1
+            elif entry.pop('follow_removed', False):
+                entry['enabled'] = True
+                added += 1
+            entry.update({k:item[k] for k in ('id','type','name')})
+            entry['follow_managed'] = True
+        elif entry and entry.get('follow_managed') and entry.get('enabled', True):
+            entry.update(enabled=False, follow_removed=True)
+            removed += 1
+    if document(config)[0] != doc:
+        publish(config, doc, expected=version)
+    return dict(folderId=follow['id'], added=added, removed=removed, total=len(members))
+
+
 def snapshot(directory, period, ranking, running):
     config = directory.config
-    _, version, revision, inventory, rows = catalog(config)
+    doc, version, revision, inventory, rows = catalog(config)
     try:
         status = json.loads(config.status_file.read_text(encoding='utf8')) if running else {}
     except (OSError, ValueError):
@@ -310,6 +361,9 @@ def snapshot(directory, period, ranking, running):
     rows.sort(key=lambda r: (('A','B','C','观察').index(r['grade']), -r['targets']/max(r['messages'],1),
                              -r['messages'], not r['enabled'], r['name'].casefold()))
     return dict(period=period, groups=rows, folders=sorted(folders), inventoryAt=inventory['updated_at'],
+                followFolder=doc.get('follow_folder'),
+                followOptions=[dict(id=f['id'],title=f['title'],count=len(f['members']))
+                               for f in inventory.get('followFolders',[])],
                 membershipKnown=inventory.get('membershipKnown',False), inventoryCount=len(inventory['groups']),
                 revision=revision, running=running, inventoryRefresh=refresh_status(config),
                 configReload=applied if applied.get('version') == version else {}, _cache=ranking.get('_cache'))
@@ -320,14 +374,26 @@ class Conflict(ValueError):
 
 
 def save(directory, payload, username):
-    if not isinstance(payload,dict) or set(payload) != {'revision','groups'} or not isinstance(payload['groups'], list):
+    if (not isinstance(payload,dict) or set(payload)-{'followFolder'} != {'revision','groups'}
+            or not isinstance(payload['groups'], list)):
         raise ValueError('群配置格式无效')
     config = directory.config
-    doc, version, revision, _, rows = catalog(config)
+    doc, version, revision, inventory, rows = catalog(config)
     if revision != payload['revision']:
         raise Conflict('目录或配置已变化，请重新打开群聊后再保存')
     known = {r['peer']:r for r in rows}
     old = {r['peer']:r for r in doc['groups']}
+    if 'followFolder' in payload:
+        selected = payload['followFolder']
+        if selected is None:
+            doc.pop('follow_folder', None)
+        elif type(selected) is not int:
+            raise ValueError('文件夹编号无效')
+        elif selected != doc.get('follow_folder',{}).get('id'):
+            option = next((f for f in inventory.get('followFolders',[]) if f['id']==selected), None)
+            if not option:
+                raise ValueError('请刷新目录并选择完整的文件夹')
+            doc['follow_folder'] = dict(id=selected,title=option['title'])
     seen, saved = set(), []
     for row in payload['groups']:
         if (not isinstance(row,dict) or set(row) != {'peer','enabled','strict_prefilter'}
@@ -340,7 +406,12 @@ def save(directory, payload, username):
         if row['enabled'] and not (item['readable'] or item['enabled']):
             raise ValueError('请先刷新群目录并确认该群可读')
         if key in old or row['enabled'] or row['strict_prefilter']:
-            saved.append({**old.get(key,{'folder':''}), **{k:item[k] for k in ('name','id','type') if k in item}, **row})
+            entry = {**old.get(key,{'folder':''}), **{k:item[k] for k in ('name','id','type') if k in item}, **row}
+            if item['enabled'] != row['enabled']:
+                entry.pop('follow_removed', None)
+                if row['enabled']:
+                    entry.pop('follow_managed', None)
+            saved.append(entry)
     if seen != set(known):
         raise ValueError('群列表不完整，请重新加载')
     doc['groups'] = saved

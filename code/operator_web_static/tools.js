@@ -486,6 +486,30 @@ function groupDesk() {
   const time = n => stamp(n*1000,true);
   const live = () => ['queued','running'].includes(data?.inventoryRefresh?.status);
   const folderChoices = node('div','gdFolderChoices');
+  const followBar=node('div','gdFollow'), followSlot=node('div','gdFollowSlot'), hint=node('small');
+  followBar.append(node('strong','','自动跟随'),followSlot,hint);
+  let followDraft;
+  const editedFollow=()=>followDraft!==undefined && followDraft!==(data?.followFolder?.id ?? null);
+  const dirty=()=>changes.size>0 || editedFollow();
+  function drawFollow(){
+    const selected=followDraft===undefined?(data.followFolder?.id ?? null):followDraft;
+    const entries=[[null,'手动选择'],...(data.followOptions||[]).map(f=>[f.id,f.title+' · '+f.count+' 群'])];
+    if(data.followFolder && !entries.some(([id])=>id===data.followFolder.id))
+      entries.push([data.followFolder.id,data.followFolder.title+' · 待核实']);
+    const picker=choicePicker('自动跟随文件夹',entries,selected,id=>{
+      followDraft=id; drawFollow(); summary();
+      followSlot.querySelector('button').focus({preventScroll:true});
+    });
+    picker.querySelector('button').disabled=busy;
+    followSlot.replaceChildren(picker);
+    const last=data.inventoryRefresh;
+    hint.textContent=!selected?(entries.length===1?'刷新目录获取可跟随的文件夹':'只监听手动勾选的群'):
+      editedFollow()?'保存后跟随新群，保留手动停用':
+      last.status==='failed'?'同步失败 · 保留原监听范围':
+      live()?'正在核对群成员…':
+      (data.running?'运行中每 15 分钟同步':'下次启动同步')+
+      (last.folderId===selected?' · 上次新增 '+last.added+'，移出 '+last.removed:'');
+  }
   const filters = choicePicker('显示范围',[['all','全部群聊'],['on','已勾选'],['off','未勾选'],['low','低产出 · C 级']],
     mode,key=>{mode=key; filterRows();});
   query.type='search'; query.placeholder='搜索群名或 @账号'; query.setAttribute('aria-label',query.placeholder);
@@ -502,13 +526,13 @@ function groupDesk() {
   const links=node('div','gdLinks');
   links.append(rank,sources);
   const help=node('details','gdHelp');
-  help.append(node('summary','','筛选说明'),node('div','','少于 200 条或完成不足 80% 时先观察。C 级可勾选严格，优先在本地过滤无关闲聊。长期无产出可取消监听，保留群和历史。评级本身不会停采。'));
+  help.append(node('summary','','筛选说明'),node('div','','文件夹标签只切换视图。开启跟随后，新增群自动监听，移出的群自动停用，手动停用优先。切回手动保留当前勾选。仅可跟随成员明确且完整可读的文件夹。少于 200 条或完成不足 80% 时先观察。C 级可勾选严格，优先在本地过滤无关闲聊。评级本身不会停采。'));
   links.append(help);
-  desk.append(top,controls,folders,links,note,list,foot);
+  desk.append(top,controls,folders,followBar,links,note,list,foot);
   popup('群聊工作台 / groups.exe',desk);
   $('dialog').addEventListener('close',()=>{clearTimeout(timer); serial++;},{once:true});
   function summary(message='') {
-    const edited = changes.size>0;
+    const edited = dirty();
     reset.hidden=!edited; reset.disabled=busy;
     save.disabled=!edited || busy || conflict; sources.disabled=rank.disabled=busy || edited;
     refresh.disabled=busy || edited || (!!data && live() && Date.now()/1000-data.inventoryRefresh.updated_at<120);
@@ -520,7 +544,7 @@ function groupDesk() {
       const cell=node('span','',label);cell.append(node('b','',String(n)));return cell;
     }));
     const reload=data.configReload?.status;
-    status.textContent=message || (conflict?'配置已变化，请撤销后重新读取':edited?'有 '+changes.size+' 个群待保存':
+    status.textContent=message || (conflict?'配置已变化，请撤销后重新读取':editedFollow()?'跟随设置待保存':edited?'有 '+changes.size+' 个群待保存':
       live()?'正在同步 Telegram…':!data.running?'已停机 · 下次启动生效':reload==='failed'?'应用失败 · 保留原监听，稍后重试':
       reload==='applied'?'已应用 · '+(data.inventoryAt?time(data.inventoryAt):'未同步目录'):'等待机器人应用');
   }
@@ -537,6 +561,7 @@ function groupDesk() {
     if (empty) empty.hidden=count>0;
   }
   function draw() {
+    drawFollow();
     const old=list.scrollTop, fragment=document.createDocumentFragment();
     if (!data.folders.includes(folder)) folder='';
     const choices=[['','全部文件夹'],...data.folders.map(title=>{
@@ -605,11 +630,11 @@ function groupDesk() {
     try {
       const next=await api('groups?period='+key);
       if (!open() || ticket!==serial) return;
-      if (changes.size && next.revision!==data.revision) {conflict=true; summary(); return;}
+      if (dirty() && next.revision!==data.revision) {conflict=true; summary(); return;}
       data=next;period=key;
       for (const b of periods.children)b.setAttribute('aria-pressed',String(b.dataset.period===key));
       draw();
-      if (live() || data._cache?.retryAfterMs || !changes.size) {
+      if (live() || data._cache?.retryAfterMs || !dirty()) {
         timer=setTimeout(()=>{if(open() && !busy) load();},data._cache?.retryAfterMs || (live() || (data.running && !data.configReload?.status)?2000:15000));
       }
     } catch (e) {
@@ -620,7 +645,7 @@ function groupDesk() {
       }
     }
   }
-  function discard(){ changes.clear();conflict=false;draw();load(); }
+  function discard(){ changes.clear();followDraft=undefined;conflict=false;draw();load(); }
   async function discover(){
     busy=true;serial++;clearTimeout(timer);if(data)draw();summary('正在请求刷新…');
     let message;
@@ -636,9 +661,9 @@ function groupDesk() {
         const {peer,enabled,strict_prefilter}=current(g);
         return {peer,enabled,strict_prefilter};
       });
-      await api('groups/config',JSON.stringify({revision:data.revision,groups}));
+      await api('groups/config',JSON.stringify({revision:data.revision,groups,followFolder:followDraft}));
       for(const [index,row] of data.groups.entries())Object.assign(row,groups[index]);
-      changes.clear();
+      changes.clear();followDraft=undefined;
       if(open() && await load()) message='已保存，状态刷新失败，请重新打开群聊核实';
     } catch(e) {message=e.message;}
     finally {busy=false;if(open()){draw();if(message)summary(message);}}

@@ -578,7 +578,7 @@ class Panel:
                 def discover():
                     self.telegram._available()
                     argv = operator_telegram_login.command(config)
-                    return runtime.gotd_collector.GotdCollector(argv[0], prefix=argv[1:]).discover()
+                    return runtime.gotd_collector.GotdCollector(argv[0], prefix=argv[1:]).discover(directory=True)
                 operator_groups.refresh(config, discover, runtime.read_telegram_folders)
             finally:
                 gate.release()
