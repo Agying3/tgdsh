@@ -653,7 +653,10 @@ async function updateStatus(force = false) {
   } finally {
     if (ticket === monitoring) {
       monitoring = null;
-      if (awaitingControl && Date.now() < awaitingControl.deadline) syncTimer = setTimeout(() => updateStatus(), 2000);
+      if (awaitingControl && Date.now() < awaitingControl.deadline) {
+        const delay = awaitingControl.polls++ < 5 ? 500 : 1500;
+        syncTimer = setTimeout(() => updateStatus(), delay);
+      }
     }
   }
 }
@@ -861,7 +864,7 @@ async function controlRuntime(action, confirmedMode) {
       return;
     }
     if (mode) savedMode = mode;
-    awaitingControl = {action, mode, after:(lastStatus?.heartbeat || 0) + 1, deadline:Date.now() + 60000};
+    awaitingControl = {action, mode, polls:0, after:(lastStatus?.heartbeat || 0) + 1, deadline:Date.now() + 60000};
     toast(result.message || '控制请求已完成');
     if (action === 'start') {
       $('tgState').textContent = '已登录';

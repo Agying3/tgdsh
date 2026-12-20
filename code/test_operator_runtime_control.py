@@ -36,8 +36,9 @@ class RuntimeControlTests(unittest.TestCase):
             launched["args"] = args
             launched["kwargs"] = kwargs
             return Child()
+        delays = []
         with patch.object(control.operator_monitor, "snapshot", return_value={"running": False}):
-            code, result = control.start(self.data.config, popen=popen, wait=lambda _: None)
+            code, result = control.start(self.data.config, popen=popen, wait=delays.append)
         self.assertEqual(code, 202)
         self.assertTrue(result["started"])
         args = launched["args"]
@@ -47,6 +48,7 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertIn(str(self.data.config.groups), args)
         self.assertIsNot(launched["kwargs"].get("shell"), True)
         self.assertTrue(launched["kwargs"].get("start_new_session") or launched["kwargs"].get("creationflags"))
+        self.assertEqual(delays, [0.15])
 
     def test_child_that_exits_immediately_reports_diagnostic_without_secrets(self):
         class Child:

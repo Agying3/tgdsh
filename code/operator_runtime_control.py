@@ -143,7 +143,8 @@ def start(config, *, mode=None, popen=subprocess.Popen, wait=time.sleep):
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
         options.update(stdout=log, stderr=subprocess.STDOUT)
         process = popen(command, **options)
-    wait(2)
+    # Let the panel return immediately. The worker heartbeat is authoritative.
+    wait(0.15)
     if process.poll() is not None:
         raise RuntimeError(_startup_error(log_path))
     return 202, {"started": True, "message": "启动请求已发送，正在连接 Telegram 并加载筛选任务。"}

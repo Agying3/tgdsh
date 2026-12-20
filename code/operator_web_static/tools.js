@@ -478,7 +478,7 @@ function groupDesk() {
   refresh.prepend(icon('refresh'));
   const rank = button('群聊价值排行',()=>groupRank(period),'link');
   const sources = button('按来源找人',sourceGroups,'link');
-  let period = '7', folder = '', mode = 'all', data, serial = 0, timer, busy = false, conflict = false;
+  let period = '7', folder = '', mode = 'all', data, serial = 0, timer, busy = false, conflict = false, filterTimer, renderedSignature = '';
   const changes = new Map();
   const open = () => desk.isConnected && $('dialog').open;
   const current = g => changes.get(g.peer) || g;
@@ -513,7 +513,7 @@ function groupDesk() {
   const filters = choicePicker('显示范围',[['all','全部群聊'],['on','已勾选'],['off','未勾选'],['low','低产出 · C 级']],
     mode,key=>{mode=key; filterRows();});
   query.type='search'; query.placeholder='搜索群名或 @账号'; query.setAttribute('aria-label',query.placeholder);
-  query.oninput=filterRows;
+  query.oninput=()=>{clearTimeout(filterTimer);filterTimer=setTimeout(filterRows,60);};
   for (const [key,label] of [['7','7 天'],['30','30 天'],['all','全部']]) {
     const item = button(label,()=>{if (key!==period) load(key);},'period');
     item.dataset.period=key; periods.append(item);
@@ -623,6 +623,11 @@ function groupDesk() {
     fragment.append(node('div','gdEmpty',data.groups.length?'没有匹配的群聊':'暂无目录，请点击刷新目录'));
     list.replaceChildren(fragment);filterRows();list.scrollTop=old;summary();
   }
+  function renderSignature(next,key) {
+    return JSON.stringify([key,next.revision,next.folders,next.followFolder,next.followOptions,next._cache?.ready,
+      next.groups.map(g=>[g.peer,g.enabled,g.strict_prefilter,g.listening,g.scans,g.messages,g.targets,g.completed,
+        g.grade,g.lastScan,g.folders])]);
+  }
   async function load(key=period) {
     clearTimeout(timer);
     const ticket=++serial;
@@ -633,9 +638,10 @@ function groupDesk() {
       if (dirty() && next.revision!==data.revision) {conflict=true; summary(); return;}
       data=next;period=key;
       for (const b of periods.children)b.setAttribute('aria-pressed',String(b.dataset.period===key));
-      draw();
+      const signature=renderSignature(next,key);
+      if (signature!==renderedSignature) { renderedSignature=signature; draw(); }
       if (live() || data._cache?.retryAfterMs || !dirty()) {
-        timer=setTimeout(()=>{if(open() && !busy) load();},data._cache?.retryAfterMs || (live() || (data.running && !data.configReload?.status)?2000:15000));
+        timer=setTimeout(()=>{if(open() && !busy) load();},data._cache?.retryAfterMs || (live() || (data.running && !data.configReload?.status)?5000:15000));
       }
     } catch (e) {
       if (open() && ticket===serial) {

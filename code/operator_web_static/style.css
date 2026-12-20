@@ -242,7 +242,7 @@ main {
   border-radius: 5px;
   overflow: hidden;
   box-shadow: 5px 5px 0 var(--hard);
-  animation: appear .3s ease-out;
+  animation: appear .18s ease-out;
 }
 #desk {
   width: min(90%,1200px);
@@ -1527,7 +1527,7 @@ dialog::backdrop {
 #filters[hidden] { display:none; }
 #filters .chip { border:1px solid var(--line); border-radius:12px; padding:2px 9px; color:var(--accent); background:var(--blush); font-size:12px; }
 mark { color:var(--ink); background:var(--selection); border-radius:2px; box-shadow:0 0 0 1px var(--selection); }
-.person.fresh { animation: fresh-in 1.4s ease-out; }
+.person.fresh { animation: fresh-in .32s ease-out; }
 .emptyCat { display:block; width:56px; height:40px; margin:0 auto 10px; }
 .identity-menu {transform-origin:top; animation:menuIn .14s ease-out}
 .choiceMenu[data-side=above] {transform-origin:bottom}
