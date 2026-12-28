@@ -442,7 +442,7 @@ class Directory:
     def metrics_token(self):
         return hashlib.sha256(repr(self.metrics_stamp()).encode('ascii')).hexdigest()[:20]
 
-    def load(self):
+    def load(self, *, wait_for_fresh=False):
         # @ADR-0007：只复用 #list 的身份与历史联系规则，网页不创建 WebRuntime 或投递通知。
         stamp = self.stamp()
         with self.lock:
@@ -481,8 +481,8 @@ class Directory:
             self.version = None
             self.contact_revision += 1
 
-    def listing(self, role="admin"):
-        all_people = list(self.load().values())
+    def listing(self, role="admin", *, wait_for_fresh=False):
+        all_people = list(self.load(wait_for_fresh=wait_for_fresh).values())
         hidden_count = len(getattr(self, 'hidden_upstream_peers', ()))
         people = [self.display_person(p) for p in all_people]
         people = [p for p in people if p is not None]
@@ -940,7 +940,7 @@ class Panel:
                 role = user['role']
                 if env.get('HTTP_X_ROSTER_SNAPSHOT') == '1':
                     listing = self.snapshots.get(('people', role), self.directory.change_token(),
-                                                 lambda: self.directory.listing(role))
+                                                 lambda: self.directory.listing(role, wait_for_fresh=True))
                 else:
                     listing = self.directory.listing(role)
                 return send(200, dict(listing, csrf=csrf, user=user))
