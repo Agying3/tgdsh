@@ -365,8 +365,9 @@ def detail(db, person, context=None):
                 fields.append([label, clean(entry['value']), attribution(entry.get('source_kind')), clean(entry.get('time'), 45)])
                 proof[label] = dict(quote=clean(entry.get('evidence'), 700),
                                     group='' if entry.get('group_peer') == '__operator__' else clean(entry.get('group_name'), 100))
+        # Start with reviews for this contact, then look up matching source payloads by key.
         rows = db.execute('''SELECT r.group_peer,r.message_id,r.reason,r.evidence,q.payload_json FROM upstream_reviews r
-            JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
+            CROSS JOIN upstream_review_queue q USING(group_peer,message_id,sender_peer)
             WHERE r.sender_peer=? AND r.decision!='not_supplier' ORDER BY (r.decision='supplier') DESC, r.reviewed_at DESC, r.rowid DESC LIMIT 30''', (person['peer'],))
         for row in rows:
             payload = roster.parse_object(row['payload_json'])

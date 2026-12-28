@@ -24,6 +24,45 @@ class Quiet(WSGIRequestHandler):
 
 @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
 class BrowserTests(unittest.TestCase):
+    def test_lead_summary_survives_delayed_and_failed_detail(self):
+        from playwright.sync_api import sync_playwright, expect
+        assets = Path(__file__).parent / 'operator_web_static'
+        pending = []
+
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf': 'test', 'user': {'role': 'admin'}})
+            if path == 'api/people':
+                return route.fulfill(json={'people': [dict(number=1, name='测试联系人',
+                    down=True, contacted=False, downSummary='测试采购摘要', groups=[], facts={})]})
+            if path == 'api/people/1':
+                pending.append(route)
+                return
+            if path.startswith('api/'):
+                return route.fulfill(json={})
+            return route.fulfill(path=assets / (path or 'index.html'))
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            page.route('**/*', serve)
+            with page.expect_request('**/api/people/1'):
+                page.goto('http://panel.test/', wait_until='domcontentloaded')
+            detail = page.locator('#detail')
+            expect(detail).to_contain_text('测试联系人')
+            expect(detail).to_contain_text('测试采购摘要')
+            expect(detail.get_by_role('status')).to_have_text('正在加载原文和来源…')
+            pending[0].fulfill(status=503, json={'error': '暂时无法读取原文'})
+            expect(detail).to_contain_text('测试采购摘要')
+            expect(detail.get_by_role('button', name='重试')).to_be_visible()
+            with page.expect_request('**/api/people/1'):
+                detail.get_by_role('button', name='重试').click()
+            pending[1].fulfill(json={'notes': [['下游客户', '完整复核说明']], 'sources': [dict(
+                lane='下游', group='测试来源群', quote='完整采购原文', full='完整采购原文', reason='完整复核说明')], 'fields': []})
+            expect(detail).to_contain_text('完整采购原文')
+            browser.close()
+
     def test_session_and_runtime_controls_open_before_roster_snapshot(self):
         from playwright.sync_api import sync_playwright, expect
         assets = Path(__file__).parent / 'operator_web_static'
