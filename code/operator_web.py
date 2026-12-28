@@ -406,6 +406,9 @@ class Directory:
         self.contact_lock = threading.Lock()
         self.people = None
         self.version = None
+        self.contact_revision = 0
+        self.polled_stamp = None
+        self.poll_after = 0.0
 
     def _file_stamp(self, databases):
         def modified(path):
@@ -428,7 +431,13 @@ class Directory:
 
     def change_token(self):
         # Opaque, cheap revision for browser invalidation; it never loads the roster.
-        return hashlib.sha256(repr(self.stamp()).encode('ascii')).hexdigest()[:20]
+        with self.lock:
+            # {意图：合并高频入库写入，短时间内不为每次 WAL 变化刷新完整名单。}
+            if time.monotonic() >= self.poll_after:
+                self.polled_stamp = self.stamp()
+                self.poll_after = time.monotonic() + 30
+            revision = (self.polled_stamp, self.contact_revision)
+        return hashlib.sha256(repr(revision).encode('ascii')).hexdigest()[:20]
 
     def metrics_token(self):
         return hashlib.sha256(repr(self.metrics_stamp()).encode('ascii')).hexdigest()[:20]
@@ -444,6 +453,7 @@ class Directory:
         with self.load_lock:
             stamp = self.stamp()
             with self.lock:
+                generation = self.contact_revision
                 if self.version == stamp and self.people is not None:
                     return self.people
             with closing(upstream.UpstreamPipeline(self.config.database, self.config.outbox, threshold=self.config.threshold)) as pipeline, \
@@ -456,7 +466,8 @@ class Directory:
                 self.people = people
                 self.hidden_upstream_peers = hidden_upstream_peers
                 self.hidden_peers = hidden_upstream_peers
-                self.version = stamp
+                if generation == self.contact_revision:
+                    self.version = stamp
                 return self.people
 
     def _cached_people(self):
@@ -468,6 +479,7 @@ class Directory:
     def invalidate(self):
         with self.lock:
             self.version = None
+            self.contact_revision += 1
 
     def listing(self, role="admin"):
         all_people = list(self.load().values())
@@ -557,6 +569,10 @@ class Panel:
         self.snapshots = operator_snapshot_cache.SnapshotCache()
         self.group_lock = threading.Lock()
         self.discovery = None
+
+    def _invalidate_people_snapshots(self):
+        for role in ('admin', 'readonly'):
+            self.snapshots.invalidate(('people', role))
 
     def _running(self):
         lock = runtime.InstanceLock(self.directory.config.lock)
@@ -659,7 +675,7 @@ class Panel:
                 if len(self.sessions) >= 32:
                     self.sessions.pop(next(iter(self.sessions)))
                 self.sessions[token] = (now + 43200, secrets.token_urlsafe(32), user)
-                return send(200, {'user': user}, cookie=token)
+                return send(200, {'user': user, 'csrf': self.sessions[token][1]}, cookie=token)
             if token not in self.sessions:
                 return send(401)
             session = self.sessions[token]
@@ -763,6 +779,8 @@ class Panel:
                     return send(400)
                 numbers = list(dict.fromkeys(payload['numbers']))
                 result = self.directory.bulk_contact(numbers, payload['action'])
+                if result is not None:
+                    self._invalidate_people_snapshots()
                 return send(404 if result is None else 200, result)
             if path in ('/api/group-rank/7', '/api/group-rank/30', '/api/group-rank/all') and method == 'GET':
                 period = path.rsplit('/', 1)[-1]
@@ -916,8 +934,16 @@ class Panel:
                     operator_audit.record(box.db, user['username'], 'runtime.' + action,
                                           'login_required' if result.get('loginRequired') else str(mode or result.get('stopping') or result.get('started') or 'updated'))
                 return send(code, result)
+            if path == '/api/session' and method == 'GET':
+                return send(200, {'csrf': csrf, 'user': user})
             if path == '/api/people' and method == 'GET':
-                return send(200, dict(self.directory.listing(user['role']), csrf=csrf, user=user))
+                role = user['role']
+                if env.get('HTTP_X_ROSTER_SNAPSHOT') == '1':
+                    listing = self.snapshots.get(('people', role), self.directory.change_token(),
+                                                 lambda: self.directory.listing(role))
+                else:
+                    listing = self.directory.listing(role)
+                return send(200, dict(listing, csrf=csrf, user=user))
             context = re.fullmatch(r'/api/people/([1-9][0-9]{0,17})/context/([a-f0-9]{24})', path)
             if context and method == 'GET':
                 data = self.directory.person(int(context[1]), None, context[2], user['role'])
@@ -930,6 +956,8 @@ class Panel:
                 if match[2] and user['role'] != 'admin':
                     return send(403)
                 data = self.directory.person(int(match[1]), match[2] if method == 'POST' else None, role=user['role'])
+                if data is not None and method == 'POST':
+                    self._invalidate_people_snapshots()
                 if data is not None and method == 'GET':
                     with closing(NotificationOutbox(self.directory.config.outbox)) as box:
                         # 预取也留痕，不能把用户还没打开的下一位记为已查看。
@@ -955,7 +983,6 @@ def main():
     settings = runtime.load_runtime_settings(args.data, groups)
     config = runtime.Config(args.data, groups, threshold=settings.get('threshold', .50))
     directory = Directory(config)
-    directory.listing()
     private = args.data.parent / 'web-panel'
     private.mkdir(mode=0o700, exist_ok=True)
     users_file = private / 'users.json'

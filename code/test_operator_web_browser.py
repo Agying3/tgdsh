@@ -24,12 +24,43 @@ class Quiet(WSGIRequestHandler):
 
 @unittest.skipUnless(os.getenv('PANEL_BROWSER_TEST'), 'opt-in browser integration')
 class BrowserTests(unittest.TestCase):
+    def test_session_and_runtime_controls_open_before_roster_snapshot(self):
+        from playwright.sync_api import sync_playwright, expect
+        assets = Path(__file__).parent / 'operator_web_static'
+        pending = []
+
+        def serve(route):
+            path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf': 'test', 'user': {'role': 'admin'}})
+            if path == 'api/people':
+                pending.append(route)
+                return
+            if path.startswith('api/'):
+                return route.fulfill(json={})
+            return route.fulfill(path=assets / (path or 'index.html'))
+
+        with sync_playwright() as engine:
+            browser = engine.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            page.route('**/*', serve)
+            page.goto('http://panel.test/', wait_until='domcontentloaded')
+            expect(page.locator('#statusTab')).to_be_visible()
+            expect(page.locator('#sync')).to_have_text('名单加载中…')
+            page.locator('#statusTab').click()
+            expect(page.locator('#monitor')).to_be_visible()
+            self.assertEqual(len(pending), 1)
+            pending[0].fulfill(json={'people': [], '_cache': {'ready': True}})
+            browser.close()
+
     def test_group_rank_controls_and_layout(self):
         from playwright.sync_api import sync_playwright, expect
         assets = Path(__file__).parent / 'operator_web_static'
         saved, periods = [], []
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}})
             if path == 'api/people':
                 return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':[]})
             if path == 'api/group-grade':
@@ -82,6 +113,8 @@ class BrowserTests(unittest.TestCase):
 
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}})
             if path == 'api/people':
                 return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':people})
             if path.endswith('/contact'):
@@ -171,6 +204,8 @@ class BrowserTests(unittest.TestCase):
 
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}})
             if path == 'api/people':
                 reads['people'] += 1
                 snapshot = [dict(person) for person in people]
@@ -225,6 +260,8 @@ class BrowserTests(unittest.TestCase):
 
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}})
             if path == 'api/people':
                 return route.fulfill(json={'csrf':'test', 'user':{'role':'admin'}, 'people':people})
             if path == 'api/status':
@@ -299,6 +336,8 @@ class BrowserTests(unittest.TestCase):
 
         def serve(route):
             path = route.request.url.removeprefix('http://panel.test/')
+            if path == 'api/session':
+                return route.fulfill(json={'csrf': 'demo', 'user': account})
             if path == 'api/people':
                 return route.fulfill(json={'csrf': 'demo', 'user': account, 'people': []})
             if path == 'api/notifications':
@@ -508,7 +547,7 @@ class BrowserTests(unittest.TestCase):
             page.locator('input[name=loginAccount][value=admin]').check()
             page.fill('#key', 'test-pass')
             page.click('#sign button')
-            expect(page.locator('.person')).to_have_count(19)
+            expect(page.locator('.person')).to_have_count(19, timeout=20000)
             expect(page.locator('#relayNote')).to_contain_text('1 个')
             page.set_viewport_size({'width':390,'height':820})
             page.emulate_media(reduced_motion='no-preference')
@@ -758,6 +797,10 @@ class BrowserTests(unittest.TestCase):
                     el.scrollWidth <= el.clientWidth+1 && el.getBoundingClientRect().right <= innerWidth)"""))
             page.locator('.stage').first.click()
             expected = '未记录' if expected_up_pending is None else f"{expected_up_pending:,} 条"
+            # The first status response can precede the background queue snapshot.
+            if expected_up_pending is not None:
+                page.wait_for_function('''expected => document.querySelector('#stageInfo').textContent
+                    .includes('上游队列待处理：' + expected)''', arg=expected, timeout=18000)
             expect(page.locator('#stageInfo')).to_contain_text(f'上游队列待处理：{expected}')
             expect(page.locator('#stageInfo')).to_contain_text('下游最近一批：未记录')
             expect(page.locator('#scope')).to_have_text('最后一次运行记录')
@@ -924,7 +967,8 @@ class BrowserTests(unittest.TestCase):
             with data.pipeline.db as db:
                 web.roster.set_contacts(db, {str(n):f'测试{n}' for n in range(1000,1102)}, 'restored')
             page.reload()
-            expect(page.locator('.person')).to_have_count(120)
+            # A database write from another process is picked up on the next coalesced refresh.
+            expect(page.locator('.person')).to_have_count(120, timeout=45000)
             page.check('#selectVisible')
             expect(page.locator('.personSelect:checked')).to_have_count(100)
             expect(page.locator('.personSelect:disabled')).to_have_count(20)
@@ -950,7 +994,7 @@ class BrowserTests(unittest.TestCase):
                      skippedUp=14, skippedDown=43, grade='A') for i in range(40)]
         def serve(route):
             path=route.request.url.removeprefix('http://panel.test/')
-            if path=='api/people':
+            if path in ('api/session', 'api/people'):
                 return route.fulfill(json={'csrf':'test','user':{'role':'admin'},'people':[]})
             if path.startswith('api/groups?period='):
                 return route.fulfill(json=dict(groups=rows,folders=['常看','合作'],inventoryAt=1797681111,

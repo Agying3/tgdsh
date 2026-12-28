@@ -184,6 +184,7 @@ function toast(message, undo) {
 async function api(path, body) {
   const version = epoch;
   const headers = {'X-Panel':'1'};
+  if (path === 'people') headers['X-Roster-Snapshot'] = '1';
   if (csrf) headers['X-CSRF'] = csrf;
   let response;
   try {
@@ -669,6 +670,7 @@ lanes.forEach(el => el.append(node('small')));
 document.querySelectorAll('.mail').forEach(el => el.append($('envelope').content.cloneNode(true)));
 let csrf = '', epoch = 0, timer, refreshing = false, saving = false, refreshQueued = false;
 let revisionTimer, revisionDebounce, currentRevision = '', contactEpoch = 0, revisionChecking = false;
+let rosterReady = false, rosterRetry;
 const contactVersions = new Map();
 let people = [], matches = [], selected, lane = 'all', state = 'todo', readVersion = 0;
 let role = 'admin', username = 'operator', identityMode = 'all';
@@ -687,8 +689,9 @@ function showLogin(message = '') {
   services = null; checking = expandedService = healthNotice = ''; renderHealth();
   epoch++; readVersion++; clearTimeout(revisionTimer); clearTimeout(revisionDebounce);
   revisionTimer = revisionDebounce = null; currentRevision = ''; refreshQueued = false;
+  clearTimeout(rosterRetry); rosterRetry = undefined;
   recentQueries.length = 0; setBadge(0);
-  csrf = ''; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
+  csrf = ''; rosterReady = false; people = []; matches = []; selected = null; displayed = ''; selectedNumbers.clear();
   newNumbers.clear(); resetMonitor(); clearTimeout(newsTimer); news = false; updatePet('sleep');
   activeStage = -1; $('petNote').hidden = $('stageInfo').hidden = true;
   for (const id of ['stages','stageInfo','filters','queueLanes']) $(id).replaceChildren();
@@ -906,28 +909,52 @@ function busy() {
   $('mark').disabled = saving;
   updateBulkToolbar();
 }
+function enterSession(result) {
+  csrf = result.csrf;
+  role = result.user?.role || 'admin'; username = result.user?.username || 'operator';
+  document.body.dataset.role = role;
+  $('login').hidden = $('loading').hidden = true;
+  $('tools').hidden = $('pet').hidden = false;
+  selectView(location.hash === '#status');
+  $('sync').textContent = '名单加载中…';
+  updateStatus();
+}
+async function openWorkbench() {
+  const version = epoch;
+  try {
+    const session = await api('session');
+    if (epoch !== version) return;
+    enterSession(session);
+    await refresh();
+  } catch (e) {
+    if (epoch !== version) return;
+    $('loading').hidden = false;
+    $('loading').replaceChildren(e.message, button('重试', openWorkbench));
+  }
+}
 async function refresh(auto = false) {
   if (refreshing || saving) { if (auto) refreshQueued = true; return; }
-  const version = epoch, first = !csrf, contactVersionAtStart = new Map(contactVersions);
+  const version = epoch, first = !rosterReady, contactVersionAtStart = new Map(contactVersions);
   refreshing = true; busy();
   try {
+    clearTimeout(rosterRetry); rosterRetry = undefined;
     const result = await api('people');
     if (version !== epoch) return;
+    const cache = result._cache;
+    if (cache && (!cache.ready || cache.stale)) {
+      $('sync').textContent = cache.refreshFailed ? '名单同步失败，稍后重试' : '名单加载中…';
+      rosterRetry = setTimeout(() => { if (epoch === version) refresh(true); },
+        Math.max(3000, cache.retryAfterMs || 3000));
+      if (!cache.ready) return;
+    }
     for (const p of result.people) {
       if ((contactVersions.get(p.number) || 0) > (contactVersionAtStart.get(p.number) || 0)) {
         const local = people.find(old => old.number === p.number);
         if (local) p.contacted = local.contacted;
       }
     }
-    csrf = result.csrf;
-    role = result.user?.role || 'admin'; username = result.user?.username || 'operator';
-    document.body.dataset.role = role;
-    updateBadge();
-    if (first) {
-      $('login').hidden = $('loading').hidden = true;
-      $('tools').hidden = $('pet').hidden = false;
-      selectView(location.hash === '#status');
-    } else {
+    rosterReady = true;
+    if (!first) {
       const known = new Set(people.map(p => p.number));
       for (const p of result.people) if (!known.has(p.number) && !p.contacted) newNumbers.add(p.number);
       const added = newNumbers.size;
@@ -939,7 +966,8 @@ async function refresh(auto = false) {
         if ($('toast').hidden || $('toast').textContent.startsWith('收到')) toast(`收到 ${added} 位新线索`);
       }
     }
-    $('sync').textContent = '名单同步 ' + new Date().toTimeString().slice(0, 8);
+    if (!cache?.stale) $('sync').textContent = '名单同步 ' + new Date().toTimeString().slice(0, 8);
+    updateBadge();
     $('relayNote').textContent = result.relayHiddenCount ? `已过滤疑似代发账号 ${result.relayHiddenCount} 个` : '';
     $('relayNote').hidden = !result.relayHiddenCount;
     if (!auto) updateStatus();
@@ -999,7 +1027,12 @@ document.addEventListener('visibilitychange', () => {
 $('sign').onsubmit = async event => {
   event.preventDefault(); const submit = $('sign').querySelector('button');
   submit.disabled = true; $('error').textContent = '';
-  try { await api('login', JSON.stringify({username:document.querySelector('input[name=loginAccount]:checked')?.value || '', password:$('key').value})); $('key').value = ''; await refresh(); }
+  try {
+    const session = await api('login', JSON.stringify({username:document.querySelector('input[name=loginAccount]:checked')?.value || '', password:$('key').value}));
+    $('key').value = '';
+    enterSession(session);
+    refresh();
+  }
   catch (e) { $('error').textContent = e.message; }
   finally { submit.disabled = false; }
 };
@@ -1690,4 +1723,4 @@ function renderDetail(p, data, sheet = node('div','sheet')) {
   }
   if (!sheet.isConnected) $('detail').replaceChildren(sheet);
 }
-window.addEventListener('DOMContentLoaded', () => refresh());
+window.addEventListener('DOMContentLoaded', openWorkbench);
