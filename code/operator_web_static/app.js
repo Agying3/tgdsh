@@ -361,7 +361,9 @@ function renderPipeline(s, scope) {
   const stages = [
     ['JEV 初筛', '下游待筛',fmt(s?.jevPending), `下游最近一批：${fmt(s?.batch)}。上游队列待处理：${fmt(s?.upPending)}（含初筛与复核）。`],
     ['LLM 复核','下游待复核',fmt(s?.reviewPending), `上游近 24 小时复核：${fmt(s?.upReviewed)}。上游处理失败：${fmt(s?.upFailed)}。`],
-    ['目标名单','未联系',fmt(users.length,' 人'), `当前名单：上游 ${users.filter(p=>p.up).length} 人，下游 ${users.filter(p=>p.down).length} 人，双向账号只计一次。下游上批新增通知：${fmt(s?.leads)}。`]
+    ['目标名单','未联系',rosterReady ? fmt(users.length,' 人') : '待同步', rosterReady
+      ? `当前名单：上游 ${users.filter(p=>p.up).length} 人，下游 ${users.filter(p=>p.down).length} 人，双向账号只计一次。下游上批新增通知：${fmt(s?.leads)}。`
+      : '名单还未同步，当前人数未知。']
   ];
   $('flowScope').textContent = scope;
   const box = $('stages'), info = $('stageInfo');
@@ -917,6 +919,7 @@ function enterSession(result) {
   $('tools').hidden = $('pet').hidden = false;
   selectView(location.hash === '#status');
   $('sync').textContent = '名单加载中…';
+  $('rows').replaceChildren(node('div','empty','名单正在同步，尚未取得数据。'));
   updateStatus();
 }
 async function openWorkbench() {
@@ -945,7 +948,12 @@ async function refresh(auto = false) {
       $('sync').textContent = cache.refreshFailed ? '名单同步失败，稍后重试' : '名单加载中…';
       rosterRetry = setTimeout(() => { if (epoch === version) refresh(true); },
         Math.max(3000, cache.retryAfterMs || 3000));
-      if (!cache.ready) return;
+      if (!cache.ready) {
+        if (!rosterReady && cache.refreshFailed) {
+          $('rows').replaceChildren(node('div','empty','名单同步失败，正在自动重试。'));
+        }
+        return;
+      }
     }
     for (const p of result.people) {
       if ((contactVersions.get(p.number) || 0) > (contactVersionAtStart.get(p.number) || 0)) {
@@ -971,7 +979,7 @@ async function refresh(auto = false) {
     $('relayNote').textContent = result.relayHiddenCount ? `已过滤疑似代发账号 ${result.relayHiddenCount} 个` : '';
     $('relayNote').hidden = !result.relayHiddenCount;
     if (!auto) updateStatus();
-    if (auto && JSON.stringify(people) === JSON.stringify(result.people)) {
+    if (auto && !first && JSON.stringify(people) === JSON.stringify(result.people)) {
       // 供货条件、补充材料可单独变化。相同内容不重绘，避免打断阅读或切换来源。
       const version = readVersion, person = matches.find(p => p.number === selected);
       if (person && !$('dialog').open && !$('contacts').hidden && !$('desk').hidden) {
@@ -1405,6 +1413,7 @@ function rowMotion(rows, index, leaving) {
   };
 }
 function render(preferred, open = false, preserve = false, changed = null, preview = null) {
+  if (!rosterReady) return;
   const before = matches;
   const query = $('query').value.trim().replace(/^@/, '').toLowerCase();
   const {match:searchMatch,tokens,terms} = compileSearch(query);
