@@ -1475,16 +1475,13 @@ function choose(number, open = false, preserve = false, advancing = false, previ
   $('mark').replaceChildren(icon(p.contacted ? 'refresh' : 'check'), p.contacted ? '恢复未联系' : '标为已联系');
   if (keep) return;
   $('detail').scrollTop = 0;
-  const sheet = node('div', advancing ? 'sheet advancing' : 'sheet');
-  const head = node('div','personHead'); head.append(node('h1','',p.name));
-  if (p.up) head.append(node('span','tag','上游'));
-  if (p.down) head.append(node('span','tag down','下游'));
-  const summary = node('div');
-  for (const text of [p.upSummary, p.downSummary]) if (text) summary.append(node('p','',text));
-  const loading = node('div','empty loadingPixels','正在加载原文和来源…');
-  loading.setAttribute('role','status');
-  sheet.append(head, summary, loading);
-  $('detail').replaceChildren(sheet);
+  const loading = node('div','empty loadingPixels','正在读取线索…');
+  const sheet = advancing ? node('div','sheet advancing') : undefined;
+  if (sheet) {
+    const head = node('div','personHead'); head.append(node('h1','',p.name));
+    sheet.append(head, loading);
+  }
+  $('detail').replaceChildren(sheet || loading);
   // 预览仅在这次保存中有效。实际打开时仍核对最新详情并记录访问。
   if (preview && preview.number === number) preview.load.then(data => {
     if (data && version === readVersion && !displayed && sheet?.isConnected) renderDetail(p, data, sheet);
@@ -1492,14 +1489,7 @@ function choose(number, open = false, preserve = false, advancing = false, previ
   api('people/' + number).then(data => {
     if (version === readVersion && JSON.stringify(data) !== displayed) renderDetail(p, data, sheet);
   }).catch(e => {
-    if (version !== readVersion) return;
-    const retry = button('重试', () => choose(number));
-    if (loading.isConnected) {
-      loading.classList.remove('loadingPixels');
-      loading.replaceChildren(e.message || '原文和来源暂时无法加载。', retry);
-    } else {
-      toast(e.message || '原文和来源刷新失败');
-    }
+    if (version === readVersion) $('detail').replaceChildren(e.message,button('重试', () => choose(number)));
   });
 }
 $('back').onclick = () => { $('desk').classList.remove('reading'); $('rows').querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'}); };
